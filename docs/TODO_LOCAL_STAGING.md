@@ -14371,3 +14371,56 @@ Repro: `tools/localfuzz/findings/20260916-133539-run-crash-f851576f2e/repro.vani
 Fix attempt: `tools/localfuzz/findings/20260916-133539-run-crash-f851576f2e/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260916-155501-backend-divergence-0c70b238dd
+
+Repro: `tools/localfuzz/findings/20260916-155501-backend-divergence-0c70b238dd/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260916-155501-backend-divergence-0c70b238dd/fix_attempt.md`
+
+**STAGING ENTRY**
+
+### Build and Execution Result
+
+The provided code has been executed with the `llvm` backend and the JIT via `lli`. The results are as follows:
+
+#### LLVM Backend, JIT via LLI
+```json
+{
+  "kind": "backend-divergence",
+  "c": {
+    "rc": 0,
+    "stdout": "result: 16 + 16\n",
+    "stderr": "",
+    "timed_out": false
+  },
+  "llvm": {
+    "rc": 1,
+    "stdout": "",
+    "stderr": "PHI node entries do not match predecessors!\n  %t46 = phi i1 [ false, %ok8 ], [ %t45, %sc_rhs10 ]\nlabel %sc_rhs10\nlabel %entry\nBad module: 0x560cf1c62c10\n",
+    "timed_out": false
+  },
+  "features": [
+    "closures capturing by ref",
+    "requires/ensures SMT contracts"
+  ],
+  "coverage_score": 100
+}
+```
+
+#### C Backend, gcc
+```json
+{
+  "kind": "backend-divergence",
+  "c": {
+    "rc": 0,
+    "stdout": "result: 16 + 16\n",
+    "stderr": "",
+    "timed_out": false
+  },
+  "llvm": {
+    "rc": 1,
+    "stdout": "",
+    "stderr": "PHI node entries do not match predecessors!\n  %t46 = phi i1 [ false, %ok8 ], [ %t45, %sc_rhs10 ]\nlabel %sc_rhs10\nlabel %entry\nBad module: 0x560cf1c62c10\n",
+    "tim
