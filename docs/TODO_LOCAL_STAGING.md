@@ -14424,3 +14424,34 @@ The provided code has been executed with the `llvm` backend and the JIT via `lli
     "stdout": "",
     "stderr": "PHI node entries do not match predecessors!\n  %t46 = phi i1 [ false, %ok8 ], [ %t45, %sc_rhs10 ]\nlabel %sc_rhs10\nlabel %entry\nBad module: 0x560cf1c62c10\n",
     "tim
+
+---
+
+### Candidate: 20260916-171429-run-crash-40506d3c6f
+
+Repro: `tools/localfuzz/findings/20260916-171429-run-crash-40506d3c6f/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260916-171429-run-crash-40506d3c6f/fix_attempt.md`
+
+Staging Entry:
+---
+
+**Bug Report: Phase 2.1a — Suspend in Conditional Branch**
+
+**Description:**
+The provided VANI compiler bug report details a crash encountered during the compilation process of a VANI program named `tcp_echo_async_branched.vani`. The reported issue is related to the compiler's ability to handle conditional branches within asynchronous functions.
+
+**Steps Executed:**
+1. **Base Corpus File:** `/home/virgo/source/vani-compiler-localfuzz/examples/language/english/tcp_echo_async_branched.vani`
+2. **Mutant/generated Source:** The provided code snippet is a simplified version of the original VANI program with modifications to demonstrate the issue.
+
+**Observed Symptom:**
+Upon running the program, it crashes with an error indicating a warning related to identical `then` and `else` branches in the conditional statement. Specifically, the compiler reports that the condition `mode > 0` has no effect on behavior due to both branches executing exactly the same code.
+
+**Backend Affected:**
+The bug is reported for both LLVM and C backends.
+
+**Status:** needs human/frontier root-cause review.
+
+---
+
+This staging entry summarizes the key points of the bug report, including the steps executed, the observed symptom, and the backend affected.
