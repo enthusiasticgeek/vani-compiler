@@ -14455,3 +14455,12 @@ The bug is reported for both LLVM and C backends.
 ---
 
 This staging entry summarizes the key points of the bug report, including the steps executed, the observed symptom, and the backend affected.
+
+---
+
+### Candidate: 20260917-042057-backend-divergence-a7325f388d
+
+Repro: `tools/localfuzz/findings/20260917-042057-backend-divergence-a7325f388d/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260917-042057-backend-divergence-a7325f388d/fix_attempt.md`
+
+STATUS: needs human/frontier root-cause review.
