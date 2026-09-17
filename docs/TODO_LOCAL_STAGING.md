@@ -14558,3 +14558,32 @@ The backend(s) affected by this bug are LLVM and C.
 
 STATUS: needs human/frontier root-cause review.
 ```
+
+---
+
+### Candidate: 20260917-173431-run-crash-c0a7c3ee27
+
+Repro: `tools/localfuzz/findings/20260917-173431-run-crash-c0a7c3ee27/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260917-173431-run-crash-c0a7c3ee27/fix_attempt.md`
+
+(ollama unavailable -- raw finding only)
+
+```json
+{
+  "kind": "run-crash",
+  "c": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "",
+    "timed_out": true
+  },
+  "llvm": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "",
+    "timed_out": true
+  },
+  "coverage_score": 100
+}
+```
+
