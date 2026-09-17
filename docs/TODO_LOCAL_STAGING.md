@@ -14464,3 +14464,12 @@ Repro: `tools/localfuzz/findings/20260917-042057-backend-divergence-a7325f388d/r
 Fix attempt: `tools/localfuzz/findings/20260917-042057-backend-divergence-a7325f388d/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260917-053240-run-crash-1fa5999c7c
+
+Repro: `tools/localfuzz/findings/20260917-053240-run-crash-1fa5999c7c/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260917-053240-run-crash-1fa5999c7c/fix_attempt.md`
+
+STATUS: needs human/frontier root-cause review.
