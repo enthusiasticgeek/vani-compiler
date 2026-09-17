@@ -14482,3 +14482,32 @@ Repro: `tools/localfuzz/findings/20260917-105049-run-crash-398c46eb5a/repro.vani
 Fix attempt: `tools/localfuzz/findings/20260917-105049-run-crash-398c46eb5a/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260917-121507-run-crash-78fd4c1f63
+
+Repro: `tools/localfuzz/findings/20260917-121507-run-crash-78fd4c1f63/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260917-121507-run-crash-78fd4c1f63/fix_attempt.md`
+
+(ollama unavailable -- raw finding only)
+
+```json
+{
+  "kind": "run-crash",
+  "c": {
+    "rc": 0,
+    "stdout": "Box<Vec<i64>> nagawa\nSupot nagawa\nBox<OwnedStr> nagawa\n",
+    "stderr": "/tmp/localfuzz/candidate.vani:15:3: warning: unused variable 'b' -- never referenced after its declaration\n  hayaan b: Box<Vec<i64>> = box(v);\n  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  help: 1. 'b' is declared here but never read or otherwise referenced again in this scope.\n  help: 2. If this is intentional -- e.g. a lock guard (Guard<T>/ReadGuard<T>/WriteGuard<T>) kept alive only for its scope-exit unlock, never read directly -- prefix the name with an underscore ('_name') to silence this warning.\n/tmp/localfuzz/candidate.vani:19:3: warning: unused variable 'supot' -- never referenced after its declaration\n  hayaan supot: Supot = Supot { nilalaman: box(v2) };\n  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  help: 1. 'supot' is declared here but never read or otherwise referenced again in this scope.\n  help: 2. If this is intentional -- e.g. a lock guard (Guard<T>/ReadGuard<T>/WriteGuard<T>) kept alive only for its scope-exit unlock, never read directly -- prefix the name with an underscore ('_name') to silence this warning.\n/tmp/localfuzz/candidate.vani:23:3: warning: unused variable 'bs' -- never referenced after its declaration\n  hayaan bs: Box<OwnedStr> = box(s);\n  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  help: 1. 'bs' is declared here but never read or otherwise referenced again in this scope.\n  help: 2. If this is intentional -- e.g. a lock guard (Guard<T>/ReadGuard<T>/WriteGuard<T>) kept alive only for its scope-exit unlock, never read directly -- prefix the name with an underscore ('_name') to silence this warning.\n",
+    "timed_out": false
+  },
+  "llvm": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "/tmp/localfuzz/candidate.vani:15:3: warning: unused variable 'b' -- never referenced after its declaration\n  hayaan b: Box<Vec<i64>> = box(v);\n  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  help: 1. 'b' is declared here but never read or otherwise referenced again in this scope.\n  help: 2. If this is intentional -- e.g. a lock guard (Guard<T>/ReadGuard<T>/WriteGuard<T>) kept alive only for its scope-exit unlock, never read directly -- prefix the name with an underscore ('_name') to silence this warning.\n/tmp/localfuzz/candidate.vani:19:3: warning: unused variable 'supot' -- never referenced after its declaration\n  hayaan supot: Supot = Supot { nilalaman: box(v2) };\n  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  help: 1. 'supot' is declared here but never read or otherwise referenced again in this scope.\n  help: 2. If this is intentional -- e.g. a lock guard (Guard<T>/ReadGuard<T>/WriteGuard<T>) kept alive only for its scope-exit unlock, never read directly -- prefix the name with an underscore ('_name') to silence this warning.\n/tmp/localfuzz/candidate.vani:23:3: warning: unused variable 'bs' -- never referenced after its declaration\n  hayaan bs: Box<OwnedStr> = box(s);\n  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  help: 1. 'bs' is declared here but never read or otherwise referenced again in this scope.\n  help: 2. If this is intentional -- e.g. a lock guard (Guard<T>/ReadGuard<T>/WriteGuard<T>) kept alive only for its scope-exit unlock, never read directly -- prefix the name with an underscore ('_name') to silence this warning.\n",
+    "timed_out": true
+  },
+  "coverage_score": 100
+}
+```
+
