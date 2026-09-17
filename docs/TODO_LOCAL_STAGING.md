@@ -14511,3 +14511,50 @@ Fix attempt: `tools/localfuzz/findings/20260917-121507-run-crash-78fd4c1f63/fix_
 }
 ```
 
+
+---
+
+### Candidate: 20260917-122235-run-crash-34760f0fae
+
+Repro: `tools/localfuzz/findings/20260917-122235-run-crash-34760f0fae/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260917-122235-run-crash-34760f0fae/fix_attempt.md`
+
+```plaintext
+vani-compiler-localfuzz: Bug Report for vani-lang: khmer
+
+A crash occurred during the execution of a candidate program for the vani-lang compiler with the khmer language. The observed symptom was a runtime warning about an unused variable 'c' being silenced, indicating that it was never referenced after its declaration.
+
+The candidate code is as follows:
+```vani
+// vani-lang: khmer
+//
+// build & run:
+//   vanic run examples/language/khmer/keywords.vani              # LLVM
+//   vanic run examples/language/khmer/keywords.vani --backend=c  # C
+
+គោលបំណង "Khmer keyword smoke-test";
+
+រចនាសម្ព័ន្ធ Chnuot {
+  x: i64,
+  y: i64,
+}
+
+ការរាប់បញ្ចូល Poa { Red, Green, Blue }
+
+មុខងារ បូក(ក: i64, ខ: i64) -> i64 {
+  ត្រលប់ ក + ខ;
+}
+
+មុខងារ main() -> i64 {
+  អោយ p: Chnuot = Chnuot { x: 3, y: 4 };
+  អោយ c: Poa = Poa.Red;
+  អោយ s: i64 = បូក(p.x, p.y);
+  បញ្ជាក់ s == 7;
+  ត្រលប់ 0;
+}
+```
+
+The backend(s) affected by this bug are LLVM and C.
+
+STATUS: needs human/frontier root-cause review.
+```
