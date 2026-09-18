@@ -14605,3 +14605,32 @@ Repro: `tools/localfuzz/findings/20260918-122321-run-crash-16426fbe53/repro.vani
 Fix attempt: `tools/localfuzz/findings/20260918-122321-run-crash-16426fbe53/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260918-124037-run-crash-f2a8c187c6
+
+Repro: `tools/localfuzz/findings/20260918-124037-run-crash-f2a8c187c6/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260918-124037-run-crash-f2a8c187c6/fix_attempt.md`
+
+(ollama unavailable -- raw finding only)
+
+```json
+{
+  "kind": "run-crash",
+  "c": {
+    "rc": 0,
+    "stdout": "42\n",
+    "stderr": "",
+    "timed_out": false
+  },
+  "llvm": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "",
+    "timed_out": true
+  },
+  "coverage_score": 100
+}
+```
+
