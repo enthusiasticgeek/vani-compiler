@@ -14596,3 +14596,12 @@ Repro: `tools/localfuzz/findings/20260918-095726-run-crash-8da729a763/repro.vani
 Fix attempt: `tools/localfuzz/findings/20260918-095726-run-crash-8da729a763/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260918-122321-run-crash-16426fbe53
+
+Repro: `tools/localfuzz/findings/20260918-122321-run-crash-16426fbe53/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260918-122321-run-crash-16426fbe53/fix_attempt.md`
+
+STATUS: needs human/frontier root-cause review.
