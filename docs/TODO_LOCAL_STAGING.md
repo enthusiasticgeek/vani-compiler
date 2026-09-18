@@ -14634,3 +14634,32 @@ Fix attempt: `tools/localfuzz/findings/20260918-124037-run-crash-f2a8c187c6/fix_
 }
 ```
 
+
+---
+
+### Candidate: 20260918-152056-run-crash-e396ad7f29
+
+Repro: `tools/localfuzz/findings/20260918-152056-run-crash-e396ad7f29/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260918-152056-run-crash-e396ad7f29/fix_attempt.md`
+
+(ollama unavailable -- raw finding only)
+
+```json
+{
+  "kind": "run-crash",
+  "c": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "",
+    "timed_out": true
+  },
+  "llvm": {
+    "rc": 0,
+    "stdout": "\u09e7\u09e6\n",
+    "stderr": "",
+    "timed_out": false
+  },
+  "coverage_score": 100
+}
+```
+
