@@ -14832,3 +14832,21 @@ Fix attempt: `tools/localfuzz/findings/20260919-181720-run-crash-b7cce562d8/fix_
 }
 ```
 
+
+---
+
+### Candidate: 20260919-215511-run-crash-f2b3784928
+
+Repro: `tools/localfuzz/findings/20260919-215511-run-crash-f2b3784928/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260919-215511-run-crash-f2b3784928/fix_attempt.md`
+
+STATUS: needs human/frontier root-cause review.
+
+The vani compiler crashed during execution with a run-crash kind of error. The exact repro source was provided, and it included a test case where a negative number was placed in an array, leading to an early exit due to the `find_first_negative` function returning `-3`. This crash occurred on both LLVM and C backends.
+
+To reproduce:
+1. Clone the vani-compiler repository.
+2. Navigate to the examples/language/odia directory.
+3. Run the test with the provided mutation.
+
+The observed symptom was a crash, which indicates that the compiler encountered an issue during its execution. The backend(s) affected are LLVM and C.
