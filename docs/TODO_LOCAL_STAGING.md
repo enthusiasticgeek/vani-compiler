@@ -14803,3 +14803,32 @@ vanic run examples/language/english/echo_nested_if.vani --backend=c
     "rc": 0,
     "stdout": "server bound (port > 0): true\nnested-then result: 3\n",
     "stderr": "/tmp/localfuzz/candidate.vani:17:3: warning: this 'if' has identical 'then' and 'else' branches -- the condition has no effect on behavior\n  if mode > 0 {\n  ^^^^^^^^^^^^^\n  help: 1. Both branches execute the exact same code, so whichever way the condition evaluates, the outcome is identical.\n  help: 2. This is often a
+
+---
+
+### Candidate: 20260919-181720-run-crash-b7cce562d8
+
+Repro: `tools/localfuzz/findings/20260919-181720-run-crash-b7cce562d8/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260919-181720-run-crash-b7cce562d8/fix_attempt.md`
+
+(ollama unavailable -- raw finding only)
+
+```json
+{
+  "kind": "run-crash",
+  "c": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "/tmp/localfuzz/candidate.vani:18:3: warning: this 'if' has identical 'then' and 'else' branches -- the condition has no effect on behavior\n  if mode > 0 {\n  ^^^^^^^^^^^^^\n  help: 1. Both branches execute the exact same code, so whichever way the condition evaluates, the outcome is identical.\n  help: 2. This is often a copy-paste leftover, or a sign one branch was meant to diverge but didn't. If the duplication is intentional (e.g. a placeholder for future divergence), no fix is needed.\n",
+    "timed_out": true
+  },
+  "llvm": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "/tmp/localfuzz/candidate.vani:18:3: warning: this 'if' has identical 'then' and 'else' branches -- the condition has no effect on behavior\n  if mode > 0 {\n  ^^^^^^^^^^^^^\n  help: 1. Both branches execute the exact same code, so whichever way the condition evaluates, the outcome is identical.\n  help: 2. This is often a copy-paste leftover, or a sign one branch was meant to diverge but didn't. If the duplication is intentional (e.g. a placeholder for future divergence), no fix is needed.\n",
+    "timed_out": true
+  },
+  "coverage_score": 100
+}
+```
+
