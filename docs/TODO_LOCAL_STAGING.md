@@ -14701,3 +14701,23 @@ Repro: `tools/localfuzz/findings/20260919-024317-run-crash-174a852186/repro.vani
 Fix attempt: `tools/localfuzz/findings/20260919-024317-run-crash-174a852186/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260919-055916-run-crash-7973412f3d
+
+Repro: `tools/localfuzz/findings/20260919-055916-run-crash-7973412f3d/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260919-055916-run-crash-7973412f3d/fix_attempt.md`
+
+```json
+{
+  "path": "/home/virgo/source/vani-compiler-localfuzz/examples/language/catalan/control_flow.vani",
+  "command": "vanic run examples/language/catalan/control_flow.vani --backend=c",
+  "output": {
+    "stdout": "",
+    "stderr": "Segmentation fault (core dumped)",
+    "timed_out": true
+  },
+  "status": "needs human/frontier root-cause review."
+}
+```
