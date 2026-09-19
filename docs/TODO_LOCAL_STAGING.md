@@ -14757,3 +14757,49 @@ Repro: `tools/localfuzz/findings/20260919-120127-run-crash-a79d18ac24/repro.vani
 Fix attempt: `tools/localfuzz/findings/20260919-120127-run-crash-a79d18ac24/fix_attempt.md`
 
 STATUS: needs human/frontier root-cause review.
+
+---
+
+### Candidate: 20260919-142126-run-crash-0845be91f6
+
+Repro: `tools/localfuzz/findings/20260919-142126-run-crash-0845be91f6/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260919-142126-run-crash-0845be91f6/fix_attempt.md`
+
+**Staging Entry:**
+---
+
+### Vani Compiler Local Staging Log
+
+#### Date and Time: [Current Date and Time]
+
+#### Build Status: [Build Number or Revision]
+
+---
+
+#### Job Name:
+| **Job ID:** [Job Identifier]
+| **Project:** [Project Name]
+
+---
+
+#### Command Executed:
+```sh
+vanic run examples/language/english/echo_nested_if.vani --backend=c
+```
+
+---
+
+#### Raw Result Data:
+```json
+{
+  "kind": "run-crash",
+  "c": {
+    "rc": null,
+    "stdout": "",
+    "stderr": "/tmp/localfuzz/candidate.vani:17:3: warning: this 'if' has identical 'then' and 'else' branches -- the condition has no effect on behavior\n  if mode > 0 {\n  ^^^^^^^^^^^^^\n  help: 1. Both branches execute the exact same code, so whichever way the condition evaluates, the outcome is identical.\n  help: 2. This is often a copy-paste leftover, or a sign one branch was meant to diverge but didn't. If the duplication is intentional (e.g. a placeholder for future divergence), no fix is needed.\n",
+    "timed_out": true
+  },
+  "llvm": {
+    "rc": 0,
+    "stdout": "server bound (port > 0): true\nnested-then result: 3\n",
+    "stderr": "/tmp/localfuzz/candidate.vani:17:3: warning: this 'if' has identical 'then' and 'else' branches -- the condition has no effect on behavior\n  if mode > 0 {\n  ^^^^^^^^^^^^^\n  help: 1. Both branches execute the exact same code, so whichever way the condition evaluates, the outcome is identical.\n  help: 2. This is often a
