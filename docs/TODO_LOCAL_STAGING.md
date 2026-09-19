@@ -14721,3 +14721,12 @@ Fix attempt: `tools/localfuzz/findings/20260919-055916-run-crash-7973412f3d/fix_
   "status": "needs human/frontier root-cause review."
 }
 ```
+
+---
+
+### Candidate: 20260919-072644-run-crash-2ac79fcf31
+
+Repro: `tools/localfuzz/findings/20260919-072644-run-crash-2ac79fcf31/repro.vani`
+Fix attempt: `tools/localfuzz/findings/20260919-072644-run-crash-2ac79fcf31/fix_attempt.md`
+
+STATUS: needs human/frontier root-cause review.
