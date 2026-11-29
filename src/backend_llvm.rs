@@ -2652,7 +2652,19 @@ fn emit_function(
             llvm_mangle_ident(&param.name)
         ));
     }
-    out.push_str(&format!("){} {{\n", section_suffix));
+    // S-14 follow-up (2026-11-29): `#[inline]` is now honoured in codegen,
+    // not only in the stack analyser -- the analyser already folds an
+    // `#[inline]` fn's locals into its caller's frame, so emitting
+    // `alwaysinline` makes the generated code match what was proven.
+    // (Takes effect when the IR goes through an inliner, e.g. `opt
+    // -passes=always-inline`; llc alone never inlines.) Not applied to
+    // `#[bounded(N)]` fns, whose depth counter must stay a real frame.
+    let inline_attr = if function.inline && function.recursion_bound.is_none() {
+        " alwaysinline"
+    } else {
+        ""
+    };
+    out.push_str(&format!("){}{} {{\n", inline_attr, section_suffix));
     out.push_str("entry:\n");
 
     let mut ctx = FnCtx::new(assert_msg_indices, print_str_indices);
