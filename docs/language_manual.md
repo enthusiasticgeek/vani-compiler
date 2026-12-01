@@ -674,6 +674,22 @@ fn scratch() -> mut ref i64 { return addr_ref(ARENA); }
 fn first_byte(buf: mut ref i64) -> u32 { return mmio_read_u8(ref_addr(buf)) as u32; }
 ```
 
+Typed byte-array views and string addresses:
+
+- `addr_bytes(a, N)` gives a `mut ref [u8; N]` at address `a`. `addr_view(a, N)`
+  gives the read-only `ref [u8; N]`. `N` must be a positive integer literal,
+  because it becomes part of the type. `mut ref` does not coerce to `ref`,
+  which is why there are two builtins.
+- `str_addr(s)` gives the address of a `Str`'s first byte (`i64`).
+- `memory_barrier()` is a full hardware memory barrier. In LLVM it is
+  `fence seq_cst` (DMB); in C it is `__sync_synchronize()`. Use it to order
+  MMIO and DMA-buffer accesses, for example around a mailbox call.
+
+```vani
+fn sd_half(i: i64) -> mut ref [u8; 256] { return addr_bytes(ARENA + i * 256, 256); }
+fn view(base: mut ref i64, off: i64) -> ref [u8; 64] { return addr_view(ref_addr(base) + off, 64); }
+```
+
 A freestanding program may also define C-runtime symbols itself (`#[no_mangle]
 fn strlen`, `memcpy`, `dprintf`, ...): the LLVM prelude drops its own
 declaration of any symbol the program defines.

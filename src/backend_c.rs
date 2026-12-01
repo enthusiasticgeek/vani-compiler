@@ -20488,6 +20488,9 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         ),
         "ref_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
         "addr_ref" => format!("((int64_t*)(uintptr_t)({}))", emit_expr(&args[0])),
+        "memory_barrier" => "(__sync_synchronize(), (int64_t)0)".to_string(),
+        "str_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
+        "addr_bytes" | "addr_view" => format!("(({})(uintptr_t)({}))", c_type_name(result_ty), emit_expr(&args[0])),
         "mmio_write_u32" => format!(
             "((*((volatile uint32_t*)((uintptr_t)({})))) = ({}), (int64_t)0)",
             emit_expr(&args[0]),

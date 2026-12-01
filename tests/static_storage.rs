@@ -88,3 +88,69 @@ fn ref_addr_requires_a_reference() {
     let e = errors("fn main() -> i64 { return ref_addr(5); }\n");
     assert!(e.iter().any(|m| m.contains("ref_addr() requires")), "{e:?}");
 }
+
+/// `addr_bytes(a, N) -> mut ref [u8; N]`, `addr_view(a, N) -> ref [u8; N]`,
+/// `str_addr(s) -> i64` (2026-12-01): typed byte-array views at an address
+/// and a string's byte address -- they replaced DhruvaOS's last asm
+/// identity-cast shims (u32_to_marr256, ptr_view64/256, str_to_u32).
+const VIEWS: &str = r#"
+static ARENA: [u8; 512];
+fn view(base: mut ref i64, off: i64) -> ref [u8; 64] { return addr_view(ref_addr(base) + off, 64); }
+fn wview(off: i64) -> mut ref [u8; 256] { return addr_bytes(ARENA + off, 256); }
+fn main() -> i64 {
+  let w: mut ref [u8; 256] = wview(8);
+  w[3] = 42 as u8;
+  let b: mut ref i64 = addr_ref(ARENA);
+  let v: ref [u8; 64] = view(b, 8);
+  if mmio_read_u8(str_addr("hi")) != (104 as u8) { return 9; }
+  return v[3] as i64;
+}
+"#;
+
+#[test]
+fn addr_bytes_view_and_str_addr_lower_to_casts() {
+    let ll = compile_to_llvm(VIEWS).expect("compiles to LLVM");
+    assert!(ll.contains("to [64 x i8]*"), "addr_view lowering missing:\n{ll}");
+    assert!(ll.contains("to [256 x i8]*"), "addr_bytes lowering missing");
+    assert!(ll.contains("ptrtoint i8*"), "str_addr lowering missing");
+    let c = compile_to_c(VIEWS).expect("compiles to C");
+    assert!(c.contains("(uintptr_t)(\"hi\")") || c.contains("(uintptr_t)("), "{c}");
+}
+
+#[test]
+fn addr_bytes_length_must_be_a_positive_literal() {
+    let e = errors("fn main() -> i64 { let n: i64 = 4; let r: mut ref [u8; 4] = addr_bytes(0, n); return 0; }\n");
+    assert!(e.iter().any(|m| m.contains("positive integer literal")), "{e:?}");
+    let e = errors("fn main() -> i64 { let r: mut ref [u8; 4] = addr_bytes(0, 0); return 0; }\n");
+    assert!(e.iter().any(|m| m.contains("positive integer literal")), "{e:?}");
+    let e = errors("fn main() -> i64 { return str_addr(5); }\n");
+    assert!(!e.is_empty(), "str_addr(5) must be rejected");
+}
+
+/// Escape analysis (2026-12-01 fix): a scalar element read or a numeric
+/// cast through a borrowed array is a plain value, not an escaping ref --
+/// but returning the ref itself must still be rejected.
+#[test]
+fn scalar_reads_through_a_borrow_do_not_escape() {
+    let ok = "fn first(base: ref [u8; 8]) -> ref [u8; 8] { return base; }\n\
+              fn main() -> i64 { let a: [u8; 8] = [7 as u8; 8]; let v: ref [u8; 8] = first(ref a); return v[3] as i64; }\n";
+    assert!(errors(ok).is_empty(), "{:?}", errors(ok));
+    let bad = "fn first(base: ref [u8; 8]) -> ref [u8; 8] { return base; }\n\
+               fn leak(p: ref [u8; 8]) -> ref [u8; 8] { let a: [u8; 8] = [p[0]; 8]; let v: ref [u8; 8] = first(ref a); return v; }\n\
+               fn main() -> i64 { return 0; }\n";
+    assert!(errors(bad).iter().any(|m| m.contains("ref to local binding 'a' escapes")), "{:?}", errors(bad));
+}
+
+/// `memory_barrier() -> i64` (2026-12-01): a full hardware barrier -- LLVM
+/// `fence seq_cst` (DMB), C `__sync_synchronize()`. DhruvaOS uses it around
+/// VideoCore mailbox calls, which the asm did with cp15 c7,c10,5.
+#[test]
+fn memory_barrier_lowers_to_a_fence() {
+    let src = "fn main() -> i64 { let _ = mmio_write_u32(4096, 1 as u32); let _ = memory_barrier(); return 0; }\n";
+    let ll = compile_to_llvm(src).expect("compiles to LLVM");
+    assert!(ll.contains("fence seq_cst"), "{ll}");
+    let c = compile_to_c(src).expect("compiles to C");
+    assert!(c.contains("__sync_synchronize()"), "{c}");
+    let e = errors("fn main() -> i64 { return memory_barrier(1); }\n");
+    assert!(e.iter().any(|m| m.contains("takes no arguments")), "{e:?}");
+}

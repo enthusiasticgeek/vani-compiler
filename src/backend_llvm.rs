@@ -12319,6 +12319,22 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 out.push_str(&format!("  {} = ptrtoint {} {} to i64\n", dest, pty, p));
                 return dest;
             }
+            if name == "memory_barrier" {
+                out.push_str("  fence seq_cst\n");
+                return "0".to_string();
+            }
+            if name == "str_addr" {
+                let p = emit_expr(&args[0], ctx, out);
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = ptrtoint i8* {} to i64\n", dest, p));
+                return dest;
+            }
+            if name == "addr_bytes" || name == "addr_view" {
+                let a = emit_expr(&args[0], ctx, out);
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = inttoptr i64 {} to {}\n", dest, a, llvm_type_string(&expr.ty)));
+                return dest;
+            }
             if name == "addr_ref" {
                 let a = emit_expr(&args[0], ctx, out);
                 let dest = ctx.fresh_tmp();

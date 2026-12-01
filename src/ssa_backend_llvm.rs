@@ -5036,6 +5036,11 @@ fn emit_instr(
                 ));
                 return Ok(());
             }
+            if name == "memory_barrier" {
+                out.push_str("  fence seq_cst\n");
+                out.push_str(&format!("  %v_{} = add i64 0, 0\n", instr.result.0));
+                return Ok(());
+            }
             if name == "mmio_write_u32" {
                 let addr = operand_str(&args[0]);
                 let v = operand_str(&args[1]);

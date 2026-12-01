@@ -26,7 +26,7 @@ fn ssa_path_supports(
     // ... and so are ref_addr / addr_ref
     for f in &ir.functions {
         let body = format!("{:?}", f.body);
-        if body.contains("name: \"ref_addr\"") || body.contains("name: \"addr_ref\"") {
+        if body.contains("name: \"ref_addr\"") || body.contains("name: \"addr_ref\"") || body.contains("name: \"addr_bytes\"") || body.contains("name: \"str_addr\"") || body.contains("name: \"addr_view\"") {
             return false;
         }
     }

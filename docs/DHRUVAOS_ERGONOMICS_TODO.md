@@ -486,3 +486,27 @@ top-level const (`C = 5`) was silently accepted; it is now an error.
 
 **Known gap**: `ref_addr(&local)` on a fresh local reports a misleading
 "main must return i64" diagnostic; passing a ref parameter works.
+
+
+## 6. Typed byte views at an address; string address; memory barrier -- FIXED 2026-12-01
+
+**Found**: removing DhruvaOS's last asm identity-cast shims (u32_to_marr256,
+ptr_view64/256, arr64_to_u32, str_to_u32) and planning the port of the
+asm VideoCore-mailbox routines (which issue cp15 c7,c10,5 DMBs).
+`addr_ref` only produced `mut ref i64`; there was no way to get a
+`ref [u8; N]` / `mut ref [u8; N]` at an address, nor a `Str`'s address, nor
+a barrier.
+
+**Fix**: `addr_bytes(a, N) -> mut ref [u8; N]`, `addr_view(a, N) -> ref [u8; N]`
+(N a positive literal), `str_addr(s) -> i64`, `memory_barrier() -> i64`
+(LLVM `fence seq_cst`, C `__sync_synchronize()`, both SSA backends too).
+`ref_addr` already accepted array refs. Tests: tests/static_storage.rs.
+
+**Also fixed on the way**: escape analysis flagged `return v[3] as i64`
+(`v: ref [u8; N]` borrowing a local) as a ref escaping -- a scalar element read
+or a numeric cast yields a plain value. Real escapes (`return v`) are still
+rejected; both are locked in by `scalar_reads_through_a_borrow_do_not_escape`.
+
+**Language note**: `mut ref T` does not coerce to `ref T` (hence the two view
+builtins). A general coercion would be the cleaner fix; deferred, as it
+touches every assignability check.

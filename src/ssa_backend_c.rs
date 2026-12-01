@@ -2638,6 +2638,10 @@ fn emit_instr(
                 .unwrap();
                 return Ok(());
             }
+            if name == "memory_barrier" {
+                writeln!(out, "  __sync_synchronize(); v_{} = 0;", instr.result.0).unwrap();
+                return Ok(());
+            }
             if name == "mmio_write_u32" {
                 let addr = args.first().ok_or_else(|| EmitError {
                     message: "mmio_write_u32 expects 2 args".to_string(),
