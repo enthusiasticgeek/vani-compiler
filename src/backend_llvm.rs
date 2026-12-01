@@ -841,8 +841,17 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
     LLVM_STATIC_REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         reg.clear();
-        for (name, n) in &program.statics {
-            reg.insert(name.clone(), *n);
+        for st in &program.statics {
+            reg.insert(st.name.clone(), st.bytes);
+        }
+    });
+    LLVM_EXPORTED_STATICS.with(|r| {
+        let mut reg = r.borrow_mut();
+        reg.clear();
+        for st in &program.statics {
+            if st.export {
+                reg.insert(st.name.clone());
+            }
         }
     });
     // Populate no_mangle registry for bare-symbol emission.
@@ -2590,17 +2599,42 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
 /// for a pointer and the integer the vani definition takes share a
 /// register).
 /// Symbol of a `static` storage block (internal linkage).
+thread_local! {
+    /// `#[no_mangle] static` names: emitted as global symbols named exactly NAME.
+    static LLVM_EXPORTED_STATICS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
 fn llvm_static_symbol(name: &str) -> String {
+    if LLVM_EXPORTED_STATICS.with(|r| r.borrow().contains(name)) {
+        return name.to_string();
+    }
     format!("__vani_static_{}", llvm_mangle_ident(name))
 }
 
 /// `static NAME: [u8; N];` definitions, zero-initialised, 16-aligned.
 fn emit_llvm_statics(program: &TypedProgram, out: &mut String) {
-    for (name, n) in &program.statics {
+    for st in &program.statics {
+        let linkage = if st.export { "" } else { "internal " };
+        let init = match &st.init {
+            Some(v) if v.iter().any(|b| *b != 0) => {
+                let mut full = v.clone();
+                full.resize(st.bytes as usize, 0);
+                let mut c = String::from("c\"");
+                for b in &full {
+                    c.push_str(&format!("\\{:02X}", b));
+                }
+                c.push('"');
+                c
+            }
+            _ => "zeroinitializer".to_string(),
+        };
         out.push_str(&format!(
-            "@{} = internal global [{} x i8] zeroinitializer, align 16\n",
-            llvm_static_symbol(name),
-            n
+            "@{} = {}global [{} x i8] {}, align 16\n",
+            llvm_static_symbol(&st.name),
+            linkage,
+            st.bytes,
+            init
         ));
     }
 }

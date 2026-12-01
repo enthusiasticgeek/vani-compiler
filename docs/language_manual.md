@@ -674,6 +674,16 @@ fn scratch() -> mut ref i64 { return addr_ref(ARENA); }
 fn first_byte(buf: mut ref i64) -> u32 { return mmio_read_u8(ref_addr(buf)) as u32; }
 ```
 
+A static may have initial bytes, and may be exported:
+
+- `static FONT: [u8; 4096] = [0x00, 0x18, ...];` gives the storage
+  initial contents. Every element is an integer literal from 0 to 255.
+  There can be at most N of them, and the rest stay zero.
+- `#[no_mangle] static NAME: [u8; N];` emits the storage as a global
+  symbol named exactly `NAME` instead of a private one. Assembly can
+  then address vani-owned memory. One example is a fault handler that
+  must clear a flag before any stack exists.
+
 Typed byte-array views and string addresses:
 
 - `addr_bytes(a, N)` gives a `mut ref [u8; N]` at address `a`. `addr_view(a, N)`

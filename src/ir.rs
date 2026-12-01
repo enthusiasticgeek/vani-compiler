@@ -21,7 +21,7 @@ pub struct TypedProgram {
     /// Validated enum declarations. T1.3.
     pub enums: Vec<TypedEnumDecl>,
     /// `static NAME: [u8; N];` storage, (name, N bytes). 2026-12-01.
-    pub statics: Vec<(String, u64)>,
+    pub statics: Vec<StaticDecl>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -812,4 +812,15 @@ pub fn owned_str_consumed_at_concat(expr: &TypedExpr) -> bool {
         return false;
     }
     matches!(expr.kind, TypedExprKind::Var(_)) || is_fresh_non_copy_expr(expr)
+}
+
+/// `static NAME: [u8; N] (= [..])?;` storage (2026-12-01).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticDecl {
+    pub name: String,
+    pub bytes: u64,
+    /// initial bytes (at most `bytes`; the rest zero); None = all zero
+    pub init: Option<Vec<u8>>,
+    /// `#[no_mangle]`: a global symbol named exactly `name`
+    pub export: bool,
 }

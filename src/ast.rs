@@ -587,6 +587,12 @@ pub struct ConstDecl {
     /// storage; `NAME` reads as the storage's address (i64), used with
     /// the mmio_read/write builtins. `None` for an ordinary const.
     pub static_bytes: Option<u64>,
+    /// `static NAME: [u8; N] = [b0, b1, ...];` (2026-12-01): initial bytes
+    /// (at most N; the rest are zero). None = zero-initialised.
+    pub static_init: Option<Vec<u8>>,
+    /// `#[no_mangle] static NAME: ...` (2026-12-01): the storage is a
+    /// global symbol named exactly NAME, so assembly can address it.
+    pub static_export: bool,
 }
 
 /// `#[repr(...)]` layout attribute on a struct declaration.

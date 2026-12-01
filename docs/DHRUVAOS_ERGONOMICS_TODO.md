@@ -510,3 +510,16 @@ rejected; both are locked in by `scalar_reads_through_a_borrow_do_not_escape`.
 **Language note**: `mut ref T` does not coerce to `ref T` (hence the two view
 builtins). A general coercion would be the cleaner fix; deferred, as it
 touches every assignability check.
+
+
+## 7. Statics could not hold initial data or be shared with asm -- FIXED 2026-12-01
+
+**Found**: DhruvaOS's console font (boot/font8x16.S, 4 KB of `.byte` rows)
+needs initial contents, and a few asm state variables are written directly by
+code that has no stack to call through (the fault handlers in vectors.S clear
+`uart_capture_active` first thing). With only zeroed, private statics, both
+had to stay in asm.
+
+**Fix**: `static NAME: [u8; N] = [b0, b1, ...];` (literal bytes, at most N,
+the rest zero) and `#[no_mangle] static NAME: [u8; N];` (a global symbol
+named exactly NAME). Both tree backends. Tests: tests/static_storage.rs.

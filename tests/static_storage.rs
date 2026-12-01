@@ -154,3 +154,31 @@ fn memory_barrier_lowers_to_a_fence() {
     let e = errors("fn main() -> i64 { return memory_barrier(1); }\n");
     assert!(e.iter().any(|m| m.contains("takes no arguments")), "{e:?}");
 }
+
+/// `static NAME: [u8; N] = [..];` (2026-12-01): initial bytes (at most N,
+/// rest zero) -- e.g. DhruvaOS's console font, formerly .byte tables in asm.
+#[test]
+fn static_initializer_emits_constant_bytes() {
+    let src = "static T: [u8; 4] = [1, 0x41, 255];\nfn main() -> i64 { return mmio_read_u8(T + 1) as i64; }\n";
+    let ll = compile_to_llvm(src).expect("compiles to LLVM");
+    assert!(ll.contains(r#"@__vani_static_T = internal global [4 x i8] c"\01\41\FF\00", align 16"#), "{ll}");
+    let c = compile_to_c(src).expect("compiles to C");
+    assert!(c.contains("static unsigned char __vani_static_T[4] __attribute__((aligned(16))) = {1,65,255};"), "{c}");
+    let e = errors("static T: [u8; 2] = [1, 2, 3];\nfn main() -> i64 { return 0; }\n");
+    assert!(e.iter().any(|m| m.contains("initializer has 3 bytes")), "{e:?}");
+    let e = errors("static T: [u8; 2] = [256];\nfn main() -> i64 { return 0; }\n");
+    assert!(e.iter().any(|m| m.contains("0..=255")), "{e:?}");
+}
+
+/// `#[no_mangle] static NAME: ...` (2026-12-01): a global symbol named
+/// exactly NAME, so assembly (e.g. a fault handler with no usable stack)
+/// can address vani-owned storage directly.
+#[test]
+fn no_mangle_static_is_a_global_symbol() {
+    let src = "#[no_mangle]\nstatic capture_flag: [u8; 16];\nfn main() -> i64 { return mmio_read_u32(capture_flag) as i64; }\n";
+    let ll = compile_to_llvm(src).expect("compiles to LLVM");
+    assert!(ll.contains("@capture_flag = global [16 x i8] zeroinitializer, align 16"), "{ll}");
+    assert!(ll.contains("ptrtoint [16 x i8]* @capture_flag to i64"), "{ll}");
+    let c = compile_to_c(src).expect("compiles to C");
+    assert!(c.contains("\nunsigned char capture_flag[16] __attribute__((aligned(16)));"), "{c}");
+}

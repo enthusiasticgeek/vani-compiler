@@ -1945,12 +1945,20 @@ pub fn emit_c(program: &TypedProgram) -> String {
 
     // `static NAME: [u8; N];` (2026-12-01): zeroed, 16-aligned storage;
     // a read of NAME (emitted as its local name) is the storage address.
-    for (name, n) in &program.statics {
-        let sym = format!("__vani_static_{}", sanitize_ident(name));
+    for st in &program.statics {
+        let (name, n) = (&st.name, st.bytes);
+        let sym = if st.export { sanitize_ident(name) } else { format!("__vani_static_{}", sanitize_ident(name)) };
+        let storage = if st.export { "" } else { "static " };
+        let init = match &st.init {
+            Some(v) if !v.is_empty() => format!(" = {{{}}}", v.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")),
+            _ => String::new(),
+        };
         body.push_str(&format!(
-            "static unsigned char {}[{}] __attribute__((aligned(16)));\n#define {} ((int64_t)(uintptr_t){})\n",
+            "{}unsigned char {}[{}] __attribute__((aligned(16))){};\n#define {} ((int64_t)(uintptr_t){})\n",
+            storage,
             sym,
             n,
+            init,
             local_name(name),
             sym
         ));

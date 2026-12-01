@@ -229,6 +229,14 @@ impl Parser {
                         self.sync_to_top_level();
                     }
                 }
+            } else if self.looks_like_no_mangle_static() {
+                match self.parse_no_mangle_static() {
+                    Ok(c) => consts.push(c),
+                    Err(err) => {
+                        self.errors.push(err);
+                        self.sync_to_top_level();
+                    }
+                }
             } else if self.check(|k| matches!(k, TokenKind::Static)) {
                 match self.parse_static_decl() {
                     Ok(c) => consts.push(c),
@@ -646,6 +654,15 @@ impl Parser {
                     }
                     Err(e) => { self.errors.push(e); self.sync_past_brace(); }
                 }
+            } else if self.looks_like_no_mangle_static() {
+                match self.parse_no_mangle_static() {
+                    Ok(c) => {
+                        consts.push(c);
+                        vis.consts_pub.push(is_pub);
+                        vis.consts_kosh_only.push(is_kosh_only);
+                    }
+                    Err(e) => { self.errors.push(e); self.sync_past_brace(); }
+                }
             } else if self.check(|k| matches!(k, TokenKind::Static)) {
                 match self.parse_static_decl() {
                     Ok(c) => {
@@ -858,6 +875,8 @@ impl Parser {
             mmio_size: None,
             mmio_attr_span: None,
             static_bytes: None,
+            static_init: None,
+            static_export: false,
         })
     }
 
@@ -866,6 +885,24 @@ impl Parser {
     /// with `static_bytes: Some(N)` and type i64: `NAME` evaluates to
     /// the storage's address. Only byte arrays: element-typed views are
     /// the program's business (mmio_read_u32(NAME + 8), ...).
+    /// `#[no_mangle] static NAME: [u8; N] ...;` (2026-12-01)
+    fn looks_like_no_mangle_static(&self) -> bool {
+        self.check(|k| matches!(k, TokenKind::Hash))
+            && self.next_attr_name_is("no_mangle")
+            && matches!(self.tokens.get(self.pos + 3).map(|t| &t.kind), Some(TokenKind::RBracket))
+            && matches!(self.tokens.get(self.pos + 4).map(|t| &t.kind), Some(TokenKind::Static))
+    }
+
+    fn parse_no_mangle_static(&mut self) -> Result<ConstDecl, Diagnostic> {
+        self.bump(); // #
+        self.bump(); // [
+        self.bump(); // no_mangle
+        self.bump(); // ]
+        let mut c = self.parse_static_decl()?;
+        c.static_export = true;
+        Ok(c)
+    }
+
     fn parse_static_decl(&mut self) -> Result<ConstDecl, Diagnostic> {
         let start = self.expect_keyword("'static'", |k| matches!(k, TokenKind::Static))?;
         let name_tok = self.expect_ident()?;
@@ -874,7 +911,29 @@ impl Parser {
         self.expect_keyword("':'", |k| matches!(k, TokenKind::Colon))?;
         let ty_span = self.current().span;
         let ty = self.parse_type()?;
-        let semi = self.expect_keyword("';' (a static has no initializer: it starts zeroed)", |k| matches!(k, TokenKind::Semicolon))?;
+        // optional `= [b0, b1, ...]` byte initializer (2026-12-01)
+        let mut init: Option<Vec<u8>> = None;
+        if self.match_token(|k| matches!(k, TokenKind::Equal)).is_some() {
+            self.expect_keyword("'[' (a static initializer is a list of byte literals)", |k| matches!(k, TokenKind::LBracket))?;
+            let mut v: Vec<u8> = Vec::new();
+            loop {
+                if self.check(|k| matches!(k, TokenKind::RBracket)) { break; }
+                let tok = self.current().clone();
+                match tok.kind {
+                    TokenKind::Int(x) if (0..=255).contains(&x) => { self.bump(); v.push(x as u8); }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            tok.span,
+                            format!("static '{}': initializer elements must be integer literals 0..=255", name),
+                        ));
+                    }
+                }
+                if self.match_token(|k| matches!(k, TokenKind::Comma)).is_none() { break; }
+            }
+            self.expect_keyword("']'", |k| matches!(k, TokenKind::RBracket))?;
+            init = Some(v);
+        }
+        let semi = self.expect_keyword("';'", |k| matches!(k, TokenKind::Semicolon))?;
         let bytes = match &ty {
             Type::Array { element, length } if matches!(**element, Type::U8) && *length > 0 => *length as u64,
             _ => {
@@ -884,6 +943,14 @@ impl Parser {
                 ));
             }
         };
+        if let Some(v) = &init {
+            if v.len() as u64 > bytes {
+                return Err(Diagnostic::new(
+                    ty_span,
+                    format!("static '{}': initializer has {} bytes but the array holds {}", name, v.len(), bytes),
+                ));
+            }
+        }
         Ok(ConstDecl {
             name,
             name_span,
@@ -893,6 +960,8 @@ impl Parser {
             mmio_size: None,
             mmio_attr_span: None,
             static_bytes: Some(bytes),
+            static_init: init,
+            static_export: false,
         })
     }
 

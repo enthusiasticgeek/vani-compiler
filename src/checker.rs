@@ -2320,10 +2320,15 @@ fn check_impl(
                     .collect(),
             })
             .collect();
-        let statics: Vec<(String, u64)> = program
+        let statics: Vec<crate::ir::StaticDecl> = program
             .consts
             .iter()
-            .filter_map(|c| c.static_bytes.map(|n| (c.name.clone(), n)))
+            .filter_map(|c| c.static_bytes.map(|n| crate::ir::StaticDecl {
+                name: c.name.clone(),
+                bytes: n,
+                init: c.static_init.clone(),
+                export: c.static_export,
+            }))
             .collect();
         Ok(CheckedProgram {
             program,
