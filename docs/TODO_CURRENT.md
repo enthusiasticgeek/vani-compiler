@@ -18368,4 +18368,46 @@ real, substantial scope (a new attribute, not a bugfix), tracked as
 its own follow-up item, not attempted here. Recorded honestly as a
 known limitation of this fix, not silently left unfixed either.
 
-Next free bug number is **BUG-238**.
+## BUG-238: LLVM backend emitted a nested `for` loop's induction-variable alloca inside the outer loop -- stack grew every outer iteration (2026-12-01) -- FIXED
+
+Found on real hardware by DhruvaOS (kernel/rtprobe.vani). A priority-0
+task of the shape
+
+```
+while true {
+  for t from 0 to 16 { ... }
+  ...
+}
+```
+
+overflowed its 8 KB stack in about a second: Data Abort on the guard
+page below the task's user stack, pc inside libgcc's `__clzdi2` (just the
+frame that crossed it). `vanic stack-depth` reported 260 bytes for the
+same entry -- static frame analysis is blind to this.
+
+Cause: `src/backend_llvm.rs`, `TypedStmt::For` arm (~line 4716): the loop
+variable's `%<tmp>.<var>.addr = alloca` was written to `out` at the
+current insertion point, i.e. the for-header predecessor block, which for
+a nested `for` is inside the enclosing loop's body. LLVM's `mem2reg`
+(DhruvaOS runs `opt -passes=always-inline,mem2reg`) only promotes
+entry-block allocas, so the alloca stayed a dynamic stack allocation
+executed once per outer iteration. `TypedStmt::Let` already routes
+allocas through `ctx.alloca_preamble` when `!ctx.loops.is_empty()`; the
+`for` variable simply didn't.
+
+Fix: same hoisting for the `for` induction variable (preamble when inside
+a loop and `!ctx.skip_alloca_hoisting`); the start-value store stays in
+place so each outer iteration re-initializes it. Regression test:
+`tests/nested_for_alloca_hoist.rs` (for-in-while, for-in-for; both fail
+on the old backend, pass now).
+
+Scope found in DhruvaOS before the fix: 398 non-entry allocas in 203
+functions (mostly harmless -- reclaimed on return -- but any of them
+inside a function that loops for a long time without returning leaks;
+e.g. `task_f`'s serial-kernelupload force-drain path, 16 B per
+occurrence). Other non-entry allocas remain from other constructs
+(struct temporaries such as `%Struct_Sha256Ctx` in long functions) --
+not addressed here; worth a follow-up audit of every alloca emission
+site against `alloca_preamble`.
+
+Next free bug number is **BUG-239**.

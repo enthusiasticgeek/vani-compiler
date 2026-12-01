@@ -4718,7 +4718,20 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             // variable (`for i in 0..n { … } parallel for i in
             // 0..m { … }`) don't collide on `%i.addr`.
             let i_addr = format!("{}.{}.addr", ctx.fresh_tmp(), llvm_mangle_ident(var));
-            out.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
+            // BUG-238 (2026-12-01): a `for` nested inside another loop used
+            // to emit its induction-variable alloca at the loop header, i.e.
+            // inside the outer loop body. LLVM's mem2reg only promotes
+            // entry-block allocas, so every outer iteration grew the stack
+            // (DhruvaOS: a task's `while true { for t from 0 to 16 {..} }`
+            // overflowed its 8 KB stack in ~1 s). Hoist it to the function's
+            // alloca preamble exactly like `TypedStmt::Let` does; the store of
+            // the start value stays here, so each outer iteration still
+            // re-initializes the variable.
+            if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
+                ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
+            } else {
+                out.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
+            }
             out.push_str(&format!("  store {} {}, {}* {}\n", lty, start_v, lty, i_addr));
             // Save and restore the previous binding for `var` so
             // the loop variable scope properly nests with any
