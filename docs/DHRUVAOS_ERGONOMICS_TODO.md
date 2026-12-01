@@ -523,3 +523,26 @@ had to stay in asm.
 **Fix**: `static NAME: [u8; N] = [b0, b1, ...];` (literal bytes, at most N,
 the rest zero) and `#[no_mangle] static NAME: [u8; N];` (a global symbol
 named exactly NAME). Both tree backends. Tests: tests/static_storage.rs.
+
+
+## 8. No atomic read-modify-write on an address -- FIXED 2026-12-01
+
+**Found**: DhruvaOS's console mirror ring is fed from task, IRQ and FIQ
+context; its slot reservation was an LDREX/STREX loop with the capacity
+check inside it, in boot/ui_state.S.
+
+**Fix**: `atomic_cas_u32(addr, expected, desired) -> u32` (LLVM cmpxchg seq_cst,
+C __sync_val_compare_and_swap; tree and SSA backends). The reservation is now
+vani with a bounded retry count (WCET-gated). Tests: static_storage.rs.
+
+
+## 9. Function values could not be stored and called back -- FIXED 2026-12-01
+
+**Found**: DhruvaOS's DHDL registry (boot/dhdl_state.S) and the WiFi/BLE
+radio driver tables (boot/{wifi,ble}_radio_state.S) store callbacks
+registered from vani and tail-call them later; vani had `fn(..) -> R` values
+but no way to put one in storage and get it back.
+
+**Fix**: `f as i64` and `a as fn(..) -> R` casts (both tree backends:
+ptrtoint/inttoptr, `(int64_t)(uintptr_t)` / `(fn_t)(uintptr_t)`). Tests:
+static_storage.rs `fn_values_cast_to_and_from_i64`.

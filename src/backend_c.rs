@@ -16863,6 +16863,13 @@ fn emit_expr(expr: &TypedExpr) -> String {
             if matches!(expr.ty, Type::F32 | Type::F64) && ty.is_integer() {
                 return format!("({}({}))", float_to_int_helper(ty), emit_expr(expr));
             }
+            // 2026-12-01: function value <-> code address
+            if matches!(expr.ty, Type::FnPtr(_, _)) && matches!(ty, Type::I64) {
+                return format!("((int64_t)(uintptr_t)({}))", emit_expr(expr));
+            }
+            if matches!(expr.ty, Type::I64) && matches!(ty, Type::FnPtr(_, _)) {
+                return format!("(({})(uintptr_t)({}))", c_type_name(ty), emit_expr(expr));
+            }
             // Raw-pointer-target casts (`&x as *const T`,
             // `&mut x as *mut T`) — Layer 1.1+ of `unsafe.md`.
             // The target type's C spelling has a `*` after the
@@ -20497,6 +20504,10 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         "ref_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
         "addr_ref" => format!("((int64_t*)(uintptr_t)({}))", emit_expr(&args[0])),
         "memory_barrier" => "(__sync_synchronize(), (int64_t)0)".to_string(),
+        "atomic_cas_u32" => format!(
+            "__sync_val_compare_and_swap((volatile uint32_t*)((uintptr_t)({})), (uint32_t)({}), (uint32_t)({}))",
+            emit_expr(&args[0]), emit_expr(&args[1]), emit_expr(&args[2])
+        ),
         "str_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
         "addr_bytes" | "addr_view" => format!("(({})(uintptr_t)({}))", c_type_name(result_ty), emit_expr(&args[0])),
         "mmio_write_u32" => format!(

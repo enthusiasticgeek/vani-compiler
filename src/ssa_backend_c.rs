@@ -2642,6 +2642,14 @@ fn emit_instr(
                 writeln!(out, "  __sync_synchronize(); v_{} = 0;", instr.result.0).unwrap();
                 return Ok(());
             }
+            if name == "atomic_cas_u32" {
+                writeln!(
+                    out,
+                    "  v_{} = __sync_val_compare_and_swap((volatile uint32_t*)((uintptr_t)({})), (uint32_t)({}), (uint32_t)({}));",
+                    instr.result.0, c_operand(&args[0]), c_operand(&args[1]), c_operand(&args[2])
+                ).unwrap();
+                return Ok(());
+            }
             if name == "mmio_write_u32" {
                 let addr = args.first().ok_or_else(|| EmitError {
                     message: "mmio_write_u32 expects 2 args".to_string(),

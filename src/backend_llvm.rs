@@ -6500,6 +6500,17 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
         TypedExprKind::Cast { expr: inner, ty } => {
             let src_ty = inner.ty.clone();
             let v = emit_expr(inner, ctx, out);
+            // 2026-12-01: function value <-> code address
+            if matches!(src_ty, Type::FnPtr(_, _)) && matches!(ty, Type::I64) {
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = ptrtoint {} {} to i64\n", dest, llvm_type_string(&src_ty), v));
+                return dest;
+            }
+            if matches!(src_ty, Type::I64) && matches!(ty, Type::FnPtr(_, _)) {
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = inttoptr i64 {} to {}\n", dest, v, llvm_type_string(ty)));
+                return dest;
+            }
             let op = cast_opcode(&src_ty, ty);
             // Early-out before calling `llvm_type` — for
             // Ref→Ptr / RefMut→Ptr / RefMut→PtrMut casts
@@ -12356,6 +12367,18 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             if name == "memory_barrier" {
                 out.push_str("  fence seq_cst\n");
                 return "0".to_string();
+            }
+            if name == "atomic_cas_u32" {
+                let a = emit_expr(&args[0], ctx, out);
+                let e = emit_expr(&args[1], ctx, out);
+                let d = emit_expr(&args[2], ctx, out);
+                let p = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = inttoptr i64 {} to i32*\n", p, a));
+                let pair = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = cmpxchg volatile i32* {}, i32 {}, i32 {} seq_cst seq_cst\n", pair, p, e, d));
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {{ i32, i1 }} {}, 0\n", dest, pair));
+                return dest;
             }
             if name == "str_addr" {
                 let p = emit_expr(&args[0], ctx, out);

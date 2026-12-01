@@ -691,6 +691,18 @@ Typed byte-array views and string addresses:
   because it becomes part of the type. `mut ref` does not coerce to `ref`,
   which is why there are two builtins.
 - `str_addr(s)` gives the address of a `Str`'s first byte (`i64`).
+- `atomic_cas_u32(a, expected, desired)` is an atomic compare-and-swap on
+  the 32-bit word at `a`. It returns the old value, and the store happened
+  exactly when that value equals `expected`. It is sequentially
+  consistent: LLVM `cmpxchg` (an LDREX/STREX loop on ARMv6K and later) or
+  C `__sync_val_compare_and_swap`.
+- `f as i64` gives a function value's code address, and
+  `a as fn(u32) -> i64` turns an address back into a callable function
+  value. Together they let a freestanding program keep callbacks in
+  `static` storage, such as driver tables and registries. The cast trusts
+  the address: calling an address that is not a function with that exact
+  signature is undefined. Only `i64` converts; other integer casts on
+  function values are rejected.
 - `memory_barrier()` is a full hardware memory barrier. In LLVM it is
   `fence seq_cst` (DMB); in C it is `__sync_synchronize()`. Use it to order
   MMIO and DMA-buffer accesses, for example around a mailbox call.

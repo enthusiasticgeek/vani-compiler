@@ -5041,6 +5041,16 @@ fn emit_instr(
                 out.push_str(&format!("  %v_{} = add i64 0, 0\n", instr.result.0));
                 return Ok(());
             }
+            if name == "atomic_cas_u32" {
+                let a = operand_str(&args[0]);
+                let e = operand_str(&args[1]);
+                let d = operand_str(&args[2]);
+                let r = instr.result.0;
+                out.push_str(&format!("  %v_{r}.ptr = inttoptr i64 {a} to i32*\n"));
+                out.push_str(&format!("  %v_{r}.pair = cmpxchg volatile i32* %v_{r}.ptr, i32 {e}, i32 {d} seq_cst seq_cst\n"));
+                out.push_str(&format!("  %v_{r} = extractvalue {{ i32, i1 }} %v_{r}.pair, 0\n"));
+                return Ok(());
+            }
             if name == "mmio_write_u32" {
                 let addr = operand_str(&args[0]);
                 let v = operand_str(&args[1]);

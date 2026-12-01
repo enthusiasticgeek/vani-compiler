@@ -1467,7 +1467,7 @@ fn wcet_builtin_cycles(name: &str) -> u64 {
 
         // ── Memory / unsafe ops ───────────────────────────────────────
         "raw_load" | "raw_store" | "aref_load" | "aref_store"
-        | "mmio_read_u32" | "mmio_write_u32" | "memory_barrier"
+        | "mmio_read_u32" | "mmio_write_u32" | "memory_barrier" | "atomic_cas_u32"
         | "mmio_read_u8" | "mmio_write_u8"
         | "mmio_read_u16" | "mmio_write_u16"
         | "bptr_get" | "bptr_set" | "bptr_len"

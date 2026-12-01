@@ -182,3 +182,44 @@ fn no_mangle_static_is_a_global_symbol() {
     let c = compile_to_c(src).expect("compiles to C");
     assert!(c.contains("\nunsigned char capture_flag[16] __attribute__((aligned(16)));"), "{c}");
 }
+
+/// `atomic_cas_u32(addr, expected, desired) -> u32` (2026-12-01): returns
+/// the old value; stores `desired` iff old == expected. LLVM cmpxchg
+/// (LDREX/STREX on ARMv6K), C __sync_val_compare_and_swap. DhruvaOS's
+/// lock-free console-ring reservation (formerly asm) uses it.
+#[test]
+fn atomic_cas_u32_lowers_to_cmpxchg() {
+    let src = "static C: [u8; 16];\nfn main() -> i64 { return atomic_cas_u32(C, 0 as u32, 7 as u32) as i64; }\n";
+    let ll = compile_to_llvm(src).expect("compiles to LLVM");
+    assert!(ll.contains("cmpxchg volatile i32*") && ll.contains("seq_cst seq_cst"), "{ll}");
+    assert!(ll.contains("extractvalue { i32, i1 }"), "{ll}");
+    let c = compile_to_c(src).expect("compiles to C");
+    assert!(c.contains("__sync_val_compare_and_swap((volatile uint32_t*)"), "{c}");
+    let e = errors("fn main() -> i64 { return atomic_cas_u32(0, 1 as u32) as i64; }\n");
+    assert!(e.iter().any(|m| m.contains("expects 3 arguments")), "{e:?}");
+}
+
+/// `f as i64` / `a as fn(..) -> R` (2026-12-01): a function value and its
+/// code address convert both ways, so a freestanding program can keep
+/// callbacks in static storage (DhruvaOS's DHDL registry and radio driver
+/// tables, formerly asm) and call them back with the right type.
+#[test]
+fn fn_values_cast_to_and_from_i64() {
+    let src = r#"
+fn twice(x: u32) -> i64 { return (x as i64) * 2; }
+fn via(f: fn(u32) -> i64, v: u32) -> i64 {
+  let a: i64 = f as i64;
+  let g: fn(u32) -> i64 = a as fn(u32) -> i64;
+  return g(v);
+}
+fn main() -> i64 { return via(twice, 21 as u32); }
+"#;
+    let ll = compile_to_llvm(src).expect("compiles to LLVM");
+    assert!(ll.contains("ptrtoint i64 (i32)*"), "{ll}");
+    assert!(ll.contains("to i64 (i32)*"), "{ll}");
+    let c = compile_to_c(src).expect("compiles to C");
+    assert!(c.contains("((int64_t)(uintptr_t)("), "{c}");
+    // other non-numeric casts stay rejected
+    let e = errors("fn f() -> i64 { return 1; }\nfn main() -> i64 { let a: i32 = f as i32; return a as i64; }\n");
+    assert!(e.iter().any(|m| m.contains("cannot cast")), "{e:?}");
+}
