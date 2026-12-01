@@ -823,4 +823,6 @@ pub struct StaticDecl {
     pub init: Option<Vec<u8>>,
     /// `#[no_mangle]`: a global symbol named exactly `name`
     pub export: bool,
+    /// alignment in bytes (`#[align(N)]`, at least 16)
+    pub align: u64,
 }

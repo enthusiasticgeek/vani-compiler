@@ -223,3 +223,18 @@ fn main() -> i64 { return via(twice, 21 as u32); }
     let e = errors("fn f() -> i64 { return 1; }\nfn main() -> i64 { let a: i32 = f as i32; return a as i64; }\n");
     assert!(e.iter().any(|m| m.contains("cannot cast")), "{e:?}");
 }
+
+/// `#[align(N)] static ...` (2026-12-01): alignment beyond the default 16 --
+/// e.g. a BCM2835 DMA control block must be 32-byte aligned. Combines with
+/// `#[no_mangle]`.
+#[test]
+fn align_attribute_sets_static_alignment() {
+    let src = "#[align(32)]\nstatic CB: [u8; 32];\n#[no_mangle]\n#[align(64)]\nstatic shared_cb: [u8; 64];\nfn main() -> i64 { return mmio_read_u32(CB) as i64 + mmio_read_u32(shared_cb) as i64; }\n";
+    let ll = compile_to_llvm(src).expect("compiles to LLVM");
+    assert!(ll.contains("@__vani_static_CB = internal global [32 x i8] zeroinitializer, align 32"), "{ll}");
+    assert!(ll.contains("@shared_cb = global [64 x i8] zeroinitializer, align 64"), "{ll}");
+    let c = compile_to_c(src).expect("compiles to C");
+    assert!(c.contains("__vani_static_CB[32] __attribute__((aligned(32)))"), "{c}");
+    let e = errors("#[align(24)]\nstatic X: [u8; 32];\nfn main() -> i64 { return 0; }\n");
+    assert!(e.iter().any(|m| m.contains("power of two")), "{e:?}");
+}

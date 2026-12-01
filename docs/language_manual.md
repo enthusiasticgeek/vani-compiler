@@ -686,6 +686,9 @@ A static may have initial bytes, and may be exported:
 - `static FONT: [u8; 4096] = [0x00, 0x18, ...];` gives the storage
   initial contents. Every element is an integer literal from 0 to 255.
   There can be at most N of them, and the rest stay zero.
+- `#[align(N)] static NAME: [u8; M];` asks for N-byte alignment instead
+  of the default 16. N is a power of two up to 4096; a BCM2835 DMA control
+  block, for example, needs 32. It can be combined with `#[no_mangle]`.
 - `#[no_mangle] static NAME: [u8; N];` emits the storage as a global
   symbol named exactly `NAME` instead of a private one. Assembly can
   then address vani-owned memory. One example is a fault handler that

@@ -877,6 +877,7 @@ impl Parser {
             static_bytes: None,
             static_init: None,
             static_export: false,
+            static_align: None,
         })
     }
 
@@ -886,20 +887,60 @@ impl Parser {
     /// the storage's address. Only byte arrays: element-typed views are
     /// the program's business (mmio_read_u32(NAME + 8), ...).
     /// `#[no_mangle] static NAME: [u8; N] ...;` (2026-12-01)
+    /// `#[no_mangle]` and/or `#[align(N)]` attributes, then `static`
+    /// (2026-12-01). Token shapes: `# [ no_mangle ]` and
+    /// `# [ align ( N ) ]`.
+    fn static_attr_len_at(&self, at: usize) -> Option<usize> {
+        let k = |i: usize| self.tokens.get(at + i).map(|t| &t.kind);
+        if !matches!(k(0), Some(TokenKind::Hash)) || !matches!(k(1), Some(TokenKind::LBracket)) {
+            return None;
+        }
+        match k(2) {
+            Some(TokenKind::Ident(n)) if n == "no_mangle" => {
+                if matches!(k(3), Some(TokenKind::RBracket)) { Some(4) } else { None }
+            }
+            Some(TokenKind::Ident(n)) if n == "align" => {
+                if matches!(k(3), Some(TokenKind::LParen))
+                    && matches!(k(4), Some(TokenKind::Int(_)))
+                    && matches!(k(5), Some(TokenKind::RParen))
+                    && matches!(k(6), Some(TokenKind::RBracket))
+                { Some(7) } else { None }
+            }
+            _ => None,
+        }
+    }
+
     fn looks_like_no_mangle_static(&self) -> bool {
-        self.check(|k| matches!(k, TokenKind::Hash))
-            && self.next_attr_name_is("no_mangle")
-            && matches!(self.tokens.get(self.pos + 3).map(|t| &t.kind), Some(TokenKind::RBracket))
-            && matches!(self.tokens.get(self.pos + 4).map(|t| &t.kind), Some(TokenKind::Static))
+        let mut at = self.pos;
+        let mut seen = false;
+        while let Some(n) = self.static_attr_len_at(at) {
+            at += n;
+            seen = true;
+        }
+        seen && matches!(self.tokens.get(at).map(|t| &t.kind), Some(TokenKind::Static))
     }
 
     fn parse_no_mangle_static(&mut self) -> Result<ConstDecl, Diagnostic> {
-        self.bump(); // #
-        self.bump(); // [
-        self.bump(); // no_mangle
-        self.bump(); // ]
+        let mut export = false;
+        let mut align: Option<u64> = None;
+        while let Some(n) = self.static_attr_len_at(self.pos) {
+            let is_align = matches!(self.tokens.get(self.pos + 2).map(|t| &t.kind), Some(TokenKind::Ident(x)) if x == "align");
+            if is_align {
+                let tok = self.tokens[self.pos + 4].clone();
+                if let TokenKind::Int(v) = tok.kind {
+                    if !(v >= 1 && v <= 4096 && (v & (v - 1)) == 0) {
+                        return Err(Diagnostic::new(tok.span, "#[align(N)]: N must be a power of two from 1 to 4096".to_string()));
+                    }
+                    align = Some(v as u64);
+                }
+            } else {
+                export = true;
+            }
+            for _ in 0..n { self.bump(); }
+        }
         let mut c = self.parse_static_decl()?;
-        c.static_export = true;
+        c.static_export = export;
+        c.static_align = align;
         Ok(c)
     }
 
@@ -962,6 +1003,7 @@ impl Parser {
             static_bytes: Some(bytes),
             static_init: init,
             static_export: false,
+            static_align: None,
         })
     }
 

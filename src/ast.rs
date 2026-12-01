@@ -593,6 +593,9 @@ pub struct ConstDecl {
     /// `#[no_mangle] static NAME: ...` (2026-12-01): the storage is a
     /// global symbol named exactly NAME, so assembly can address it.
     pub static_export: bool,
+    /// `#[align(N)] static ...` (2026-12-01): alignment in bytes (a power of
+    /// two); None = the default 16. E.g. a DMA control block needs 32.
+    pub static_align: Option<u64>,
 }
 
 /// `#[repr(...)]` layout attribute on a struct declaration.

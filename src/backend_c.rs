@@ -1954,10 +1954,11 @@ pub fn emit_c(program: &TypedProgram) -> String {
             _ => String::new(),
         };
         body.push_str(&format!(
-            "{}unsigned char {}[{}] __attribute__((aligned(16))){};\n#define {} ((int64_t)(uintptr_t){})\n",
+            "{}unsigned char {}[{}] __attribute__((aligned({}))){};\n#define {} ((int64_t)(uintptr_t){})\n",
             storage,
             sym,
             n,
+            st.align,
             init,
             local_name(name),
             sym

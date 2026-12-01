@@ -2630,11 +2630,12 @@ fn emit_llvm_statics(program: &TypedProgram, out: &mut String) {
             _ => "zeroinitializer".to_string(),
         };
         out.push_str(&format!(
-            "@{} = {}global [{} x i8] {}, align 16\n",
+            "@{} = {}global [{} x i8] {}, align {}\n",
             llvm_static_symbol(&st.name),
             linkage,
             st.bytes,
-            init
+            init,
+            st.align
         ));
     }
 }

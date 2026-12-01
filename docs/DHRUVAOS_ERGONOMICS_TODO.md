@@ -560,3 +560,12 @@ Match = scrutinee + max(arms) + 2, Block = statements + tail. Also
 `VANIC_WCET_DUMP=1` prints every function's estimate (stderr) for finding
 where an overrun comes from. Tests: tests/wcet_model.rs. DhruvaOS needed four
 budgets raised by 1-17% to the honest values.
+
+
+## 11. No alignment control for statics -- FIXED 2026-12-01
+
+**Found**: porting boot/dma_uart_state.S: a BCM2835 DMA control block must be
+32-byte aligned (`.align 5`); statics were always 16.
+
+**Fix**: `#[align(N)] static ...` (N a power of two, 1..4096; never below the
+default 16), combinable with `#[no_mangle]`. Tests: static_storage.rs.

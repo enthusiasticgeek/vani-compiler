@@ -2328,6 +2328,7 @@ fn check_impl(
                 bytes: n,
                 init: c.static_init.clone(),
                 export: c.static_export,
+                align: c.static_align.unwrap_or(16).max(16),
             }))
             .collect();
         Ok(CheckedProgram {
