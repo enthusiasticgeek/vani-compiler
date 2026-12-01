@@ -229,6 +229,14 @@ impl Parser {
                         self.sync_to_top_level();
                     }
                 }
+            } else if self.check(|k| matches!(k, TokenKind::Static)) {
+                match self.parse_static_decl() {
+                    Ok(c) => consts.push(c),
+                    Err(err) => {
+                        self.errors.push(err);
+                        self.sync_to_top_level();
+                    }
+                }
             } else if self.check(|k| matches!(k, TokenKind::Type)) {
                 match self.parse_type_alias() {
                     Ok(a) => type_aliases.push(a),
@@ -638,6 +646,15 @@ impl Parser {
                     }
                     Err(e) => { self.errors.push(e); self.sync_past_brace(); }
                 }
+            } else if self.check(|k| matches!(k, TokenKind::Static)) {
+                match self.parse_static_decl() {
+                    Ok(c) => {
+                        consts.push(c);
+                        vis.consts_pub.push(is_pub);
+                        vis.consts_kosh_only.push(is_kosh_only);
+                    }
+                    Err(e) => { self.errors.push(e); self.sync_past_brace(); }
+                }
             } else if self.check(|k| matches!(k, TokenKind::Type)) {
                 match self.parse_type_alias() {
                     Ok(a) => {
@@ -840,6 +857,42 @@ impl Parser {
             span: start.span.merge(semi.span),
             mmio_size: None,
             mmio_attr_span: None,
+            static_bytes: None,
+        })
+    }
+
+    /// `static NAME: [u8; N];` -- N zero-initialised bytes of
+    /// module-level storage (2026-12-01). Represented as a ConstDecl
+    /// with `static_bytes: Some(N)` and type i64: `NAME` evaluates to
+    /// the storage's address. Only byte arrays: element-typed views are
+    /// the program's business (mmio_read_u32(NAME + 8), ...).
+    fn parse_static_decl(&mut self) -> Result<ConstDecl, Diagnostic> {
+        let start = self.expect_keyword("'static'", |k| matches!(k, TokenKind::Static))?;
+        let name_tok = self.expect_ident()?;
+        let name_span = name_tok.span;
+        let name = ident_text(name_tok);
+        self.expect_keyword("':'", |k| matches!(k, TokenKind::Colon))?;
+        let ty_span = self.current().span;
+        let ty = self.parse_type()?;
+        let semi = self.expect_keyword("';' (a static has no initializer: it starts zeroed)", |k| matches!(k, TokenKind::Semicolon))?;
+        let bytes = match &ty {
+            Type::Array { element, length } if matches!(**element, Type::U8) && *length > 0 => *length as u64,
+            _ => {
+                return Err(Diagnostic::new(
+                    ty_span,
+                    format!("static '{}': type must be a byte array `[u8; N]` with N > 0, got {}", name, ty),
+                ));
+            }
+        };
+        Ok(ConstDecl {
+            name,
+            name_span,
+            ty: Type::I64,
+            value: Expr { kind: ExprKind::Int(0), span: name_span },
+            span: start.span.merge(semi.span),
+            mmio_size: None,
+            mmio_attr_span: None,
+            static_bytes: Some(bytes),
         })
     }
 

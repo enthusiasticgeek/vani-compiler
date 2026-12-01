@@ -93,6 +93,8 @@ pub enum TokenKind {
     /// constant. v1 restricts the initializer to a literal
     /// expression and the type to Copy. T4.15.
     Const,
+    /// `static NAME: [u8; N];` -- zero-initialised module-level storage (2026-12-01)
+    Static,
     /// `type Name = Type;` — top-level type alias. v1
     /// rejects recursive aliases. T4.15 (type-alias half).
     Type,
@@ -7253,6 +7255,7 @@ impl<'a> Lexer<'a> {
             "where" => TokenKind::Where,
             "is" => TokenKind::Is,
             "const" => TokenKind::Const,
+            "static" => TokenKind::Static,
             "type" => TokenKind::Type,
             "methods" => TokenKind::Methods,
             "intent" => TokenKind::Intent,

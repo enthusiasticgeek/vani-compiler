@@ -582,6 +582,11 @@ pub struct ConstDecl {
     /// overlap diagnostics point at the attribute rather than
     /// the whole const declaration.
     pub mmio_attr_span: Option<Span>,
+    /// `static NAME: [u8; N];` (2026-12-01): `Some(N)` -- not a value
+    /// but N bytes of zero-initialised, 16-byte-aligned module-level
+    /// storage; `NAME` reads as the storage's address (i64), used with
+    /// the mmio_read/write builtins. `None` for an ordinary const.
+    pub static_bytes: Option<u64>,
 }
 
 /// `#[repr(...)]` layout attribute on a struct declaration.

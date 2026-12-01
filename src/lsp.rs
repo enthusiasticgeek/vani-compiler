@@ -1071,7 +1071,7 @@ fn stmt_first_span(stmt: &TypedStmt) -> Option<crate::span::Span> {
 /// document doesn't compile.
 const KEYWORDS: &[&str] = &[
     // Declarations + visibility.
-    "fn", "let", "const", "struct", "enum", "type",
+    "fn", "let", "const", "static", "struct", "enum", "type",
     "pub", "module", "use",
     // Control flow.
     "return", "if", "else", "while", "break", "continue",

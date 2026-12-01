@@ -20,6 +20,8 @@ pub struct TypedProgram {
     pub structs: Vec<TypedStructDecl>,
     /// Validated enum declarations. T1.3.
     pub enums: Vec<TypedEnumDecl>,
+    /// `static NAME: [u8; N];` storage, (name, N bytes). 2026-12-01.
+    pub statics: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

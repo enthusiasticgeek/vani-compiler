@@ -19,6 +19,17 @@ fn ssa_path_supports(
     ir: &TypedProgram,
     extra_reject: impl Fn(&TypedStmt) -> bool,
 ) -> bool {
+    // `static` storage is emitted by the tree backends only (2026-12-01).
+    if !ir.statics.is_empty() {
+        return false;
+    }
+    // ... and so are ref_addr / addr_ref
+    for f in &ir.functions {
+        let body = format!("{:?}", f.body);
+        if body.contains("name: \"ref_addr\"") || body.contains("name: \"addr_ref\"") {
+            return false;
+        }
+    }
     for f in &ir.functions {
         // BUG-44 (2026-07-30): neither SSA backend implements
         // `#[no_mangle]` bare-symbol emission (only the tree

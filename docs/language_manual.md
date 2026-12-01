@@ -648,6 +648,38 @@ error: MMIO region 'BAD' (0x20201000..0x20201004) overlaps region 'UART_DR' (0x2
 
 ---
 
+### Module-level storage and buffer addresses (2026-12-01)
+
+`static NAME: [u8; N];` declares N bytes of zero-initialised, 16-byte-aligned
+module-level storage. `NAME` evaluates to the storage's address (`i64`), used
+with the MMIO builtins; it cannot be assigned or shadowed.
+
+`ref_addr(r)` gives the address a `ref T` / `mut ref T` points at (`i64`);
+`addr_ref(a)` gives a `mut ref i64` to address `a`. Together they let a
+program hand out typed buffers from static storage and do byte-level work on
+a buffer it was passed -- no C or assembly shim needed. They add no capability
+the address-based MMIO builtins don't already have.
+
+```vani
+static COUNTERS: [u8; 64];
+static ARENA: [u8; 4096];
+
+fn bump(i: i64) -> u32 {
+    let a: i64 = COUNTERS + i * 4;
+    let v: u32 = mmio_read_u32(a) + (1 as u32);
+    let _ = mmio_write_u32(a, v);
+    return v;
+}
+fn scratch() -> mut ref i64 { return addr_ref(ARENA); }
+fn first_byte(buf: mut ref i64) -> u32 { return mmio_read_u8(ref_addr(buf)) as u32; }
+```
+
+A freestanding program may also define C-runtime symbols itself (`#[no_mangle]
+fn strlen`, `memcpy`, `dprintf`, ...): the LLVM prelude drops its own
+declaration of any symbol the program defines.
+
+---
+
 ## Tooling reference
 
 ```bash

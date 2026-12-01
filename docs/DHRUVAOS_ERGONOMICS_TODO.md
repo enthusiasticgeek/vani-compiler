@@ -463,3 +463,26 @@ session that found it.
 "found in round N" provenance and a real DhruvaOS commit/file
 reference on each — that's what makes these actionable instead of
 just a wishlist.)*
+
+
+## 5. No module-level storage; no reference <-> address conversion -- FIXED 2026-12-01
+
+**Found**: porting DhruvaOS's C runtime (boot/rpi1/runtime_stubs.c) and
+DharaFS's runtime/*.c to vani. Every piece of runtime state was a C static;
+every buffer primitive turned a `mut ref i64` into a byte address. The kernel
+worked around it with fixed RAM addresses + one-instruction asm identity
+casts (ptr_to_u32/u32_to_ptr), which a hosted program (DharaFS's host tests)
+cannot do.
+
+**Fix**: `static NAME: [u8; N];` (zeroed, 16-aligned storage; NAME is its
+address) and the `ref_addr` / `addr_ref` builtins. Both tree backends; the SSA
+paths defer to them for programs using these. Tests: tests/static_storage.rs.
+
+**Also fixed on the way**: (1) the LLVM prelude declared strlen/exit/dprintf/
+memcpy unconditionally, so a program defining them (a kernel's own runtime)
+failed with "invalid redefinition" -- prelude declares of user-defined symbols
+are now dropped (tests/runtime_symbol_override.rs). (2) assigning to a
+top-level const (`C = 5`) was silently accepted; it is now an error.
+
+**Known gap**: `ref_addr(&local)` on a fresh local reports a misleading
+"main must return i64" diagnostic; passing a ref parameter works.

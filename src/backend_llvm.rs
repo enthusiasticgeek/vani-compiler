@@ -372,6 +372,11 @@ thread_local! {
     static LLVM_NO_MANGLE_FN_REGISTRY:
         std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// `static NAME: [u8; N];` storage (name -> N bytes), populated at
+    /// the start of `emit_llvm`. A read of NAME is the storage address.
+    static LLVM_STATIC_REGISTRY:
+        std::cell::RefCell<std::collections::HashMap<String, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     pub(crate) static LLVM_USER_DROP_REGISTRY:
         std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
@@ -831,6 +836,13 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
             if f.is_extern {
                 reg.insert(f.name.clone());
             }
+        }
+    });
+    LLVM_STATIC_REGISTRY.with(|r| {
+        let mut reg = r.borrow_mut();
+        reg.clear();
+        for (name, n) in &program.statics {
+            reg.insert(name.clone(), *n);
         }
     });
     // Populate no_mangle registry for bare-symbol emission.
@@ -2538,6 +2550,7 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
     // `@fn_<T>_<method>` functions defined above; global
     // constants reference the trampolines by their `@`-name.
     emit_dyn_iface_llvm_vtables(&mut out, &used_dyn_ifaces_llvm);
+    emit_llvm_statics(program, &mut out);
     if !used_dyn_ifaces_llvm.is_empty() {
         out.push('\n');
     }
@@ -2564,7 +2577,62 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
     out.push_str("  %t = trunc i64 %r to i32\n");
     out.push_str("  ret i32 %t\n");
     out.push_str("}\n");
-    out
+    drop_declares_shadowed_by_defines(out)
+}
+
+/// A freestanding program may supply its own C-runtime symbols in vani
+/// (`#[no_mangle] fn strlen`, `exit`, `dprintf`, `memcpy`, ...), e.g. a
+/// kernel with no libc. The prelude above declares those symbols
+/// unconditionally, and LLVM rejects a `declare` + `define` pair for the
+/// same name ("invalid redefinition"). Drop every prelude `declare` whose
+/// symbol the module itself defines; calls keep working (opaque pointers:
+/// a call carries its own function type, and on the targets this is used
+/// for a pointer and the integer the vani definition takes share a
+/// register).
+/// Symbol of a `static` storage block (internal linkage).
+fn llvm_static_symbol(name: &str) -> String {
+    format!("__vani_static_{}", llvm_mangle_ident(name))
+}
+
+/// `static NAME: [u8; N];` definitions, zero-initialised, 16-aligned.
+fn emit_llvm_statics(program: &TypedProgram, out: &mut String) {
+    for (name, n) in &program.statics {
+        out.push_str(&format!(
+            "@{} = internal global [{} x i8] zeroinitializer, align 16\n",
+            llvm_static_symbol(name),
+            n
+        ));
+    }
+}
+
+fn drop_declares_shadowed_by_defines(out: String) -> String {
+    fn sym_of(line: &str) -> Option<&str> {
+        let at = line.find('@')?;
+        let rest = &line[at + 1..];
+        let end = rest.find('(')?;
+        Some(&rest[..end])
+    }
+    let defined: std::collections::HashSet<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("define "))
+        .filter_map(sym_of)
+        .collect();
+    if defined.is_empty() {
+        return out;
+    }
+    let mut kept = String::with_capacity(out.len());
+    for line in out.lines() {
+        if line.starts_with("declare ") {
+            if let Some(name) = sym_of(line) {
+                if defined.contains(name) {
+                    continue;
+                }
+            }
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
 }
 
 fn emit_function(
@@ -5790,6 +5858,13 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let lty = llvm_type_string(&ty);
                 let dest = ctx.fresh_tmp();
                 out.push_str(&format!("  {} = load {}, {}* {}\n", dest, lty, lty, addr));
+                dest
+            } else if let Some(n) = LLVM_STATIC_REGISTRY.with(|r| r.borrow().get(name).copied()) {
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  {} = ptrtoint [{} x i8]* @{} to i64\n",
+                    dest, n, llvm_static_symbol(name)
+                ));
                 dest
             } else {
                 format!("%{}", name)
@@ -12237,6 +12312,19 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             // preserves volatile across optimization passes —
             // no coalescing, no reordering across other volatile
             // ops, no elision. `align 4` matches the u32 width.
+            if name == "ref_addr" {
+                let p = emit_expr(&args[0], ctx, out);
+                let pty = format!("{}*", llvm_type_string(args[0].ty.deref()));
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = ptrtoint {} {} to i64\n", dest, pty, p));
+                return dest;
+            }
+            if name == "addr_ref" {
+                let a = emit_expr(&args[0], ctx, out);
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = inttoptr i64 {} to i64*\n", dest, a));
+                return dest;
+            }
             if name == "mmio_read_u32" {
                 let addr = emit_expr(&args[0], ctx, out);
                 let ptr = ctx.fresh_tmp();

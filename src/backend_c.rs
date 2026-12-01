@@ -227,6 +227,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
             }
         }
     });
+    // (static storage is emitted by emit_c_statics, called from the preamble)
     // Populate no_mangle registry so Call emitter uses bare names.
     NO_MANGLE_FN_REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
@@ -1942,6 +1943,18 @@ pub fn emit_c(program: &TypedProgram) -> String {
         &rwlock_specs,
     );
 
+    // `static NAME: [u8; N];` (2026-12-01): zeroed, 16-aligned storage;
+    // a read of NAME (emitted as its local name) is the storage address.
+    for (name, n) in &program.statics {
+        let sym = format!("__vani_static_{}", sanitize_ident(name));
+        body.push_str(&format!(
+            "static unsigned char {}[{}] __attribute__((aligned(16)));\n#define {} ((int64_t)(uintptr_t){})\n",
+            sym,
+            n,
+            local_name(name),
+            sym
+        ));
+    }
     body.push_str(&prototypes);
     body.push('\n');
 
@@ -20473,6 +20486,8 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
             "(*((const volatile uint32_t*)((uintptr_t)({}))))",
             emit_expr(&args[0])
         ),
+        "ref_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
+        "addr_ref" => format!("((int64_t*)(uintptr_t)({}))", emit_expr(&args[0])),
         "mmio_write_u32" => format!(
             "((*((volatile uint32_t*)((uintptr_t)({})))) = ({}), (int64_t)0)",
             emit_expr(&args[0]),
