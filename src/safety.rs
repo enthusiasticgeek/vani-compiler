@@ -1148,6 +1148,18 @@ pub fn enforce_wcet(program: &TypedProgram, diagnostics: &mut Vec<Diagnostic>) {
     for f in &program.functions {
         fn_map.insert(f.name.clone(), f);
     }
+    // VANIC_WCET_DUMP=1 (2026-12-01): print every function's estimate to
+    // stderr -- for finding where a budget overrun comes from.
+    if std::env::var("VANIC_WCET_DUMP").map(|v| v == "1").unwrap_or(false) {
+        for f in &program.functions {
+            let mut visiting: std::collections::HashSet<String> = std::collections::HashSet::new();
+            visiting.insert(f.name.clone());
+            match wcet_body(&f.body, &fn_map, &mut visiting, f.recursion_bound) {
+                Some(n) => eprintln!("wcet {} {}", f.name, n),
+                None => eprintln!("wcet {} UNBOUNDED", f.name),
+            }
+        }
+    }
     for f in &program.functions {
         let Some(budget) = f.wcet_cycles else {
             continue;
@@ -1657,12 +1669,35 @@ fn wcet_expr(
             }
             Some(total)
         }
+        // 2026-12-01 soundness fix: these used to fall through to the
+        // flat 5-cycle arm below, so a call inside `if c { f() } else
+        // { g() }` (or a match arm / block expression) was never costed --
+        // a silent WCET underestimate. Same rule as the `if` statement:
+        // condition + the costlier branch + 2.
+        E::IfExpr { cond, then_value, else_value } => {
+            let c = wcet_expr(cond, fn_map, visiting, None)?;
+            let t = wcet_expr(then_value, fn_map, visiting, None)?;
+            let e = wcet_expr(else_value, fn_map, visiting, None)?;
+            Some(c.saturating_add(t.max(e)).saturating_add(2))
+        }
+        E::Match { scrutinee, arms } => {
+            let mut worst: u64 = 0;
+            for arm in arms {
+                worst = worst.max(wcet_expr(&arm.body, fn_map, visiting, None)?);
+            }
+            Some(wcet_expr(scrutinee, fn_map, visiting, None)?.saturating_add(worst).saturating_add(2))
+        }
+        E::Block { stmts, tail } => {
+            let mut total: u64 = wcet_expr(tail, fn_map, visiting, None)?;
+            for st in stmts {
+                total = total.saturating_add(wcet_stmt(st, fn_map, visiting, None)?);
+            }
+            Some(total)
+        }
         _ => {
-            // Block / IfExpr / Match / etc. — fall back to a
-            // walk via a more comprehensive visitor in future.
-            // V1: 5-cycle flat estimate so we don't return None
-            // (which would mark the whole fn UNBOUNDED for any
-            // expression form not yet itemized).
+            // Remaining forms (struct literals, closures, ...) -- v1
+            // 5-cycle flat estimate so we don't return None (which would
+            // mark the whole fn UNBOUNDED for any form not yet itemized).
             Some(5)
         }
     }

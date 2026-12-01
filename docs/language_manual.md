@@ -564,6 +564,13 @@ repeats.
 See [tutorials/src/advanced/12_safety_standards.md](../tutorials/src/advanced/12_safety_standards.md)
 for the full compliance matrix.
 
+`#[wcet]` estimates come from a conservative static cycle model. Calls are
+followed into their bodies, a callee with its own `#[wcet]` costs its
+budget, and an `if` (statement or expression) or `match` costs its costliest
+branch. Since 2026-12-01, calls inside `if`/`match`/block *expressions* are
+counted; they used to be charged a flat 5 cycles. To see every function's
+estimate, set `VANIC_WCET_DUMP=1` while compiling; the list goes to stderr.
+
 ---
 
 ## SIMD and vectorization

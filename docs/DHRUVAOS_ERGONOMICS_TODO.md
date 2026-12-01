@@ -546,3 +546,17 @@ but no way to put one in storage and get it back.
 **Fix**: `f as i64` and `a as fn(..) -> R` casts (both tree backends:
 ptrtoint/inttoptr, `(int64_t)(uintptr_t)` / `(fn_t)(uintptr_t)`). Tests:
 static_storage.rs `fn_values_cast_to_and_from_i64`.
+
+
+## 10. WCET model ignored calls inside if/match/block expressions -- FIXED 2026-12-01
+
+**Found**: porting DhruvaOS's UART TX queue, a budgeted function's real
+work sat in `let rc = if usr { a() } else { b() };` and the estimate did not
+move when b() changed. safety.rs's `wcet_expr` sent IfExpr/Match/Block to a
+flat 5-cycle fallback -- a silent underestimate in a safety gate.
+
+**Fix**: IfExpr = cond + max(branches) + 2 (the `if` statement's rule),
+Match = scrutinee + max(arms) + 2, Block = statements + tail. Also
+`VANIC_WCET_DUMP=1` prints every function's estimate (stderr) for finding
+where an overrun comes from. Tests: tests/wcet_model.rs. DhruvaOS needed four
+budgets raised by 1-17% to the honest values.
