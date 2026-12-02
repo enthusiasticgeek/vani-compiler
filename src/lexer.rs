@@ -7363,6 +7363,37 @@ impl<'a> Lexer<'a> {
                 pragma_match.unwrap_or_else(|| TokenKind::Ident(text.to_owned()))
             }
         };
+        // 2026-12-01: `len` is a contextual keyword -- the builtin only when
+        // a `(` follows (`len(xs)`, `x.len()`). Anywhere else (`let len: i64`,
+        // a parameter `len`, `len + 1`, a field `x.len`) it is an ordinary
+        // identifier. It used to be reserved everywhere, so `let len` failed
+        // with a cascade of "expected identifier" parse errors.
+        let kind = if matches!(kind, TokenKind::Len) {
+            let mut i = self.pos;
+            while matches!(self.bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                i += 1;
+            }
+            if self.bytes.get(i) == Some(&b'(') { kind } else { TokenKind::Ident(text.to_owned()) }
+        } else if matches!(kind, TokenKind::Join | TokenKind::Detach | TokenKind::Cancel) {
+            // 2026-12-01: `join` / `detach` / `cancel` are contextual too --
+            // task operations only in the `<kw> <task-name>` shape (an
+            // identifier follows, other than the `as` operator). Otherwise
+            // (`let cancel: ..`, `cancel;`, `f(cancel)`, `cancel as u32`)
+            // they are ordinary identifiers.
+            let mut i = self.pos;
+            while matches!(self.bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                i += 1;
+            }
+            let w0 = i;
+            while matches!(self.bytes.get(i), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')) {
+                i += 1;
+            }
+            let starts_ident = matches!(self.bytes.get(w0), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'));
+            let word = &self.source[w0..i];
+            if starts_ident && word != "as" { kind } else { TokenKind::Ident(text.to_owned()) }
+        } else {
+            kind
+        };
 
         self.tokens.push(Token {
             kind,
