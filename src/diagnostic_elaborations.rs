@@ -1192,24 +1192,17 @@ pub fn const_type_not_scalar(name: &str, ty: &str) -> Vec<String> {
 pub fn const_literal_required(name: &str) -> Vec<String> {
     vec![
         format!(
-            "Constant `{}` must be initialized with a literal \
-             value (e.g. `42`, `-1`, `3.14`, `true`). Arithmetic \
-             expressions and function calls are not supported in \
-             const initializers in v1.",
+            "Constant `{}` must be computable at compile time: integer, \
+             float or bool literals, other consts, integer arithmetic \
+             (`+ - * / %`), bitwise ops and shifts (`& | ^ << >>`), and \
+             `as` casts between integer types.",
             name,
         ),
-        "v1 const-folding uses a simple literal evaluator — it \
-         handles negated integer/float literals but not general \
-         expressions. Full const-expression evaluation (like \
-         Rust's `const fn`) is planned for a future release."
+        "Every intermediate result must fit its type (as the same \
+         operation would trap at run time), shift amounts must be below \
+         the type's width, and a cast must not truncate. Function calls \
+         and `static` addresses are not compile-time constants."
             .to_string(),
-        format!(
-            "Replace the expression with a pre-computed literal. \
-             If the value is derived from arithmetic, compute it \
-             by hand and write the result directly as `const {}: \
-             <T> = <literal>;`.",
-            name,
-        ),
     ]
 }
 

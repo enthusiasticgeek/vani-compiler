@@ -1665,7 +1665,12 @@ fn wcet_expr(
                 let body_estimate = wcet_body(&callee.body, fn_map, visiting, callee.recursion_bound);
                 visiting.remove(name);
                 let body = body_estimate?;
-                Some(args_cost.saturating_add(body).saturating_add(5))
+                // 2026-12-01: an #[inline] callee is emitted `alwaysinline`,
+                // so there is no call: charge its body only (no CALL/RET +
+                // marshaling overhead). Lets thin HAL wrappers cost what
+                // they really cost.
+                let call_overhead: u64 = if callee.inline { 0 } else { 5 };
+                Some(args_cost.saturating_add(body).saturating_add(call_overhead))
             } else {
                 // Builtin or extern — use the architecture-calibrated
                 // cost table (S-11). Falls back to 10 cycles for

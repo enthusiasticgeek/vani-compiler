@@ -1914,10 +1914,16 @@ fn check_impl(
     // gets rejected with a clear diagnostic so users learn
     // the constraint instead of meeting a runtime surprise.
     let mut const_registry: BTreeMap<String, (Type, TypedConst, Span)> = BTreeMap::new();
+    // 2026-12-02: consts may reference consts declared later (vani resolves
+    // names program-wide; with `use`, declaration order is just module
+    // order). Initializers that don't fold yet are retried after the first
+    // pass until no more resolve.
+    let mut const_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut const_pending: Vec<&crate::ast::ConstDecl> = Vec::new();
     for decl in &program.consts {
         // Reject duplicates and name collisions with existing
         // type-level declarations.
-        if const_registry.contains_key(&decl.name) {
+        if !const_seen.insert(decl.name.clone()) {
             diagnostics.push(Diagnostic::new(
                 decl.name_span,
                 format!("const '{}' is already declared", decl.name),
@@ -1967,37 +1973,49 @@ fn check_impl(
         let value_const = match literal_const_value(&decl.value, &decl.ty, &const_registry) {
             Some(v) => v,
             None => {
-                diagnostics.push(Diagnostic::new(
-                    decl.value.span,
-                    format!(
-                        "const '{}': v1 initializers must be a literal value \
-                         (e.g. 42, -1, 3.14, true); arithmetic + function calls \
-                         land in a later phase",
-                        decl.name
-                    ),
-                ).with_elaboration(crate::diagnostic_elaborations::const_literal_required(&decl.name)));
+                const_pending.push(decl);
                 continue;
             }
         };
         // Range-check integer literals against the
         // declared type so e.g. `const X: i8 = 200;`
         // doesn't silently truncate at codegen.
-        if let TypedConst::Int(v) = &value_const {
-            if !value_fits_type(*v, &decl.ty) {
-                diagnostics.push(Diagnostic::new(
-                    decl.value.span,
-                    format!(
-                        "const '{}': literal {} does not fit in {}",
-                        decl.name, v, decl.ty
-                    ),
-                ).with_elaboration(crate::diagnostic_elaborations::const_value_out_of_range(&decl.name, &decl.ty.to_string())));
-                continue;
+        if const_value_in_range(decl, &value_const, &mut diagnostics) {
+            const_registry.insert(
+                decl.name.clone(),
+                (decl.ty.clone(), value_const, decl.name_span),
+            );
+        }
+    }
+    loop {
+        let before = const_pending.len();
+        let mut still: Vec<&crate::ast::ConstDecl> = Vec::new();
+        for decl in const_pending.drain(..) {
+            match literal_const_value(&decl.value, &decl.ty, &const_registry) {
+                Some(value_const) => {
+                    if const_value_in_range(decl, &value_const, &mut diagnostics) {
+                        const_registry.insert(decl.name.clone(), (decl.ty.clone(), value_const, decl.name_span));
+                    }
+                }
+                None => still.push(decl),
             }
         }
-        const_registry.insert(
-            decl.name.clone(),
-            (decl.ty.clone(), value_const, decl.name_span),
-        );
+        const_pending = still;
+        if const_pending.is_empty() || const_pending.len() == before {
+            break;
+        }
+    }
+    for decl in const_pending {
+        diagnostics.push(Diagnostic::new(
+            decl.value.span,
+            format!(
+                "const '{}': initializer must be a compile-time constant \
+                 (literals, other consts, + - * / % & | ^ << >>, integer \
+                 `as` casts that keep the value in range); function \
+                 calls and statics are not constant",
+                decl.name
+            ),
+        ).with_elaboration(crate::diagnostic_elaborations::const_literal_required(&decl.name)));
     }
 
     // DHDL v0.1 MVP: `#[mmio(size=N)]` on a const declares that
@@ -11601,7 +11619,26 @@ fn literal_const_value(
             if other_ty != ty {
                 return None;
             }
+            // 2026-12-02: a `static` binding's value is its link-time
+            // address -- not a compile-time constant, never foldable.
+            if matches!(other_val, TypedConst::Int(v) if *v == STATIC_ADDR_SENTINEL) {
+                return None;
+            }
             Some(other_val.clone())
+        }
+        // 2026-12-02: `expr as T` between integer types. The value must
+        // fit T: a const cast that would truncate is rejected rather than
+        // silently wrapped. The inner expression is folded at the type its
+        // own operands carry (a typed const or an inner cast), else i64.
+        ExprKind::Cast { expr: inner, ty: cast_ty } => {
+            if cast_ty != ty || !is_const_int_type(cast_ty) {
+                return None;
+            }
+            let inner_ty = const_expr_int_type(inner, prior_consts).unwrap_or(Type::I64);
+            let TypedConst::Int(v) = literal_const_value(inner, &inner_ty, prior_consts)? else {
+                return None;
+            };
+            value_fits_type(v, cast_ty).then_some(TypedConst::Int(v))
         }
         ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
             match literal_const_value(inner, ty, prior_consts)? {
@@ -11630,16 +11667,84 @@ fn literal_const_value(
             let TypedConst::Int(r) = literal_const_value(right, ty, prior_consts)? else {
                 return None;
             };
+            let bits: i128 = match ty {
+                Type::I8 | Type::U8 => 8,
+                Type::I16 | Type::U16 => 16,
+                Type::I32 | Type::U32 => 32,
+                _ => 64,
+            };
             let result = match op {
                 BinaryOp::Add => l.checked_add(r),
                 BinaryOp::Sub => l.checked_sub(r),
                 BinaryOp::Mul => l.checked_mul(r),
                 BinaryOp::Div if r != 0 => l.checked_div(r),
                 BinaryOp::Rem if r != 0 => l.checked_rem(r),
+                // 2026-12-02: bitwise ops and shifts (register masks, field
+                // positions). Shift amounts must be in 0..width.
+                BinaryOp::BitAnd => Some(l & r),
+                BinaryOp::BitOr => Some(l | r),
+                BinaryOp::BitXor => Some(l ^ r),
+                BinaryOp::Shl if (0..bits).contains(&r) => l.checked_mul(1i128 << r),
+                BinaryOp::Shr if (0..bits).contains(&r) => Some(l >> r),
                 _ => None,
             }?;
+            // Every intermediate must fit the type, exactly as the run-time
+            // operation would trap on overflow (a shift that drops set bits
+            // is rejected too) -- a compile error instead of a surprise.
+            if !value_fits_type(result, ty) {
+                return None;
+            }
             Some(TypedConst::Int(result))
         }
+        _ => None,
+    }
+}
+
+/// Range-check a folded integer const against its declared type (pushes the
+/// diagnostic); true if it fits or is not an integer.
+fn const_value_in_range(
+    decl: &crate::ast::ConstDecl,
+    value_const: &TypedConst,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    if let TypedConst::Int(v) = value_const {
+        if !value_fits_type(*v, &decl.ty) {
+            diagnostics.push(Diagnostic::new(
+                decl.value.span,
+                format!(
+                    "const '{}': literal {} does not fit in {}",
+                    decl.name, v, decl.ty
+                ),
+            ).with_elaboration(crate::diagnostic_elaborations::const_value_out_of_range(&decl.name, &decl.ty.to_string())));
+            return false;
+        }
+    }
+    true
+}
+
+fn is_const_int_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64
+        | Type::U8 | Type::U16 | Type::U32 | Type::U64
+    )
+}
+
+/// The integer type a const-initializer subexpression carries on its own:
+/// that of a referenced integer const or of a cast; None for bare literals.
+fn const_expr_int_type(
+    expr: &Expr,
+    prior_consts: &BTreeMap<String, (Type, TypedConst, Span)>,
+) -> Option<Type> {
+    match &expr.kind {
+        ExprKind::Var(name) => {
+            let (t, _, _) = prior_consts.get(name)?;
+            is_const_int_type(t).then(|| t.clone())
+        }
+        ExprKind::Cast { ty, .. } => is_const_int_type(ty).then(|| ty.clone()),
+        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => const_expr_int_type(inner, prior_consts),
+        ExprKind::Binary { left, right, .. } => const_expr_int_type(left, prior_consts)
+            .or_else(|| const_expr_int_type(right, prior_consts)),
         _ => None,
     }
 }

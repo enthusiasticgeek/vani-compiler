@@ -40,3 +40,14 @@ fn cheap_if_expression_still_fits() {
     let src = "#[wcet(cycles=50)]\nfn f(c: bool) -> i64 { return if c { 1 } else { 2 }; }\nfn main() -> i64 { return f(true); }\n";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+/// 2026-12-01: an `#[inline]` callee is emitted alwaysinline, so the model
+/// charges its body without the 5-cycle call overhead -- thin hardware
+/// abstraction wrappers cost what they really cost.
+#[test]
+fn inline_callee_has_no_call_overhead() {
+    let inl = "#[inline]\nfn w() -> i64 { return 1; }\n#[wcet(cycles=12)]\nfn f() -> i64 { return w(); }\nfn main() -> i64 { return f(); }\n";
+    assert!(errors(inl).is_empty(), "{:?}", errors(inl));
+    let call = "fn w() -> i64 { return 1; }\n#[wcet(cycles=12)]\nfn f() -> i64 { return w(); }\nfn main() -> i64 { return f(); }\n";
+    assert!(errors(call).iter().any(|m| m.contains("'f' exceeds")), "{:?}", errors(call));  // inline: 11, call: 16
+}
