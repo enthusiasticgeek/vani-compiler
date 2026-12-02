@@ -52,12 +52,21 @@ jobs:
       - name: Install AArch64 cross-toolchain + QEMU user-mode
         run: |
           sudo apt-get update -q
-          sudo apt-get install -q -y gcc-aarch64-linux-gnu qemu-user-static z3
+          # 2026-12-01: newer runner images dropped qemu-user-static (now
+          # "qemu-user", binaries named qemu-<arch>); take whichever exists
+          # and point cargo's runner at the binary actually installed.
+          if apt-cache show qemu-user-static >/dev/null 2>&1 && apt-cache policy qemu-user-static | grep -q 'Candidate: [0-9]'; then
+            sudo apt-get install -q -y gcc-aarch64-linux-gnu qemu-user-static z3
+          else
+            sudo apt-get install -q -y gcc-aarch64-linux-gnu qemu-user z3
+          fi
+          QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          test -n "$QEMU_BIN"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=$QEMU_BIN -L /usr/aarch64-linux-gnu" >> "$GITHUB_ENV"
 
       - name: Run lib unit tests on AArch64 (via QEMU)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static -L /usr/aarch64-linux-gnu
         run: cargo test --lib --target aarch64-unknown-linux-gnu
 
   # ── RISC-V 64: lib unit tests via QEMU user-mode ─────────────────────────
@@ -83,12 +92,21 @@ jobs:
       - name: Install RISC-V cross-toolchain + QEMU user-mode
         run: |
           sudo apt-get update -q
-          sudo apt-get install -q -y gcc-riscv64-linux-gnu qemu-user-static z3
+          # 2026-12-01: newer runner images dropped qemu-user-static (now
+          # "qemu-user", binaries named qemu-<arch>); take whichever exists
+          # and point cargo's runner at the binary actually installed.
+          if apt-cache show qemu-user-static >/dev/null 2>&1 && apt-cache policy qemu-user-static | grep -q 'Candidate: [0-9]'; then
+            sudo apt-get install -q -y gcc-riscv64-linux-gnu qemu-user-static z3
+          else
+            sudo apt-get install -q -y gcc-riscv64-linux-gnu qemu-user z3
+          fi
+          QEMU_BIN=$(command -v qemu-riscv64-static || command -v qemu-riscv64)
+          test -n "$QEMU_BIN"
+          echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER=$QEMU_BIN -L /usr/riscv64-linux-gnu" >> "$GITHUB_ENV"
 
       - name: Run lib unit tests on RISC-V 64 (via QEMU)
         env:
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64-static -L /usr/riscv64-linux-gnu
         run: cargo test --lib --target riscv64gc-unknown-linux-gnu
 
   # ── Memory-safety sweep: ASan + LeakSanitizer + UBSan over the example corpus
