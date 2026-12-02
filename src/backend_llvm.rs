@@ -18327,6 +18327,32 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     return v;
                 }
             }
+            // 2026-12-01: any other expression of type `ref [T; N]` /
+            // `mut ref [T; N]` -- e.g. a call returning a view, `ro()[0]` --
+            // evaluates to the array pointer itself: bounds-check against
+            // N, GEP, load. (This used to hit the unreachable! below and
+            // crash the compiler.)
+            if matches!(array.ty, Type::Ref(_) | Type::RefMut(_)) {
+                if let Type::Array { element, length } = array.ty.deref().clone() {
+                    let agg = llvm_type_string(array.ty.deref());
+                    let elt_ty = llvm_type_string(&element);
+                    let base_ptr = emit_expr(array, ctx, out);
+                    let idx_v = emit_expr(index, ctx, out);
+                    let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
+                    out.push_str(&format!(
+                        "  call void @__intent_bounds_check(i64 {}, i64 {})\n",
+                        idx_i64, length
+                    ));
+                    let p = ctx.fresh_tmp();
+                    out.push_str(&format!(
+                        "  {} = getelementptr {}, {}* {}, i64 0, i64 {}\n",
+                        p, agg, agg, base_ptr, idx_i64
+                    ));
+                    let v = ctx.fresh_tmp();
+                    out.push_str(&format!("  {} = load {}, {}* {}\n", v, elt_ty, elt_ty, p));
+                    return v;
+                }
+            }
             // The Index arms above cover Var-base on Vec, Array
             // (consuming or via reference), Str, plus struct-
             // field array bases. Anything else hitting this

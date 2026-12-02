@@ -14587,11 +14587,14 @@ mod tests {
             }
             fn main() -> i64 { return 0; }
         "#;
-        let err = compile(source).expect_err("ref return with no ref param must reject");
+        // 2026-12-01: a zero-ref-param ref return is allowed in itself (it
+        // can point at static storage); returning a ref to a LOCAL is still
+        // rejected -- by the return-escape check.
+        let err = compile(source).expect_err("ref to a local must not escape");
         let combined = err.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join("\n");
         assert!(
-            combined.contains("no reference parameter to borrow from"),
-            "expected zero-ref-param diagnostic, got: {}",
+            combined.contains("ref to local binding 'f' escapes"),
+            "expected the escape diagnostic, got: {}",
             combined
         );
     }

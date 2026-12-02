@@ -1093,10 +1093,23 @@ pub fn enforce_bounded_stack(program: &TypedProgram, diagnostics: &mut Vec<Diagn
                 ));
             }
             Some(actual) if actual > bound => {
+                // 2026-12-01: annotate each frame with what it adds, so the
+                // expensive frame is visible and an `#[inline]` callee (which
+                // adds only its locals, folded into the caller) does not read
+                // like a separate call frame.
+                let frames: HashMap<&str, &crate::stack_depth::FrameReport> =
+                    report.frames.iter().map(|fr| (fr.name.as_str(), fr)).collect();
+                let label = |n: &String| -> String {
+                    match frames.get(n.as_str()) {
+                        Some(fr) if fr.inline => format!("{} (inline, +{})", n, fr.local_bytes),
+                        Some(fr) => format!("{} (+{})", n, fr.frame_bytes),
+                        None => n.clone(),
+                    }
+                };
                 let chain = if entry.chain.is_empty() {
-                    f.name.clone()
+                    label(&f.name)
                 } else {
-                    entry.chain.join(" -> ")
+                    entry.chain.iter().map(label).collect::<Vec<_>>().join(" -> ")
                 };
                 diagnostics.push(Diagnostic::new(
                     f.span,

@@ -484,8 +484,9 @@ failed with "invalid redefinition" -- prelude declares of user-defined symbols
 are now dropped (tests/runtime_symbol_override.rs). (2) assigning to a
 top-level const (`C = 5`) was silently accepted; it is now an error.
 
-**Known gap**: `ref_addr(&local)` on a fresh local reports a misleading
-"main must return i64" diagnostic; passing a ref parameter works.
+**Known gap (resolved 2026-12-01)**: `ref_addr(ref local)` used to report a
+misleading "main must return i64" diagnostic. It compiles since the
+escape-analysis fix in #6 (an integer result carries no borrow).
 
 
 ## 6. Typed byte views at an address; string address; memory barrier -- FIXED 2026-12-01
@@ -569,3 +570,32 @@ budgets raised by 1-17% to the honest values.
 
 **Fix**: `#[align(N)] static ...` (N a power of two, 1..4096; never below the
 default 16), combinable with `#[no_mangle]`. Tests: static_storage.rs.
+
+
+## 12. `mut ref` returns escaped the borrow rules; ref coercion; index on a call -- FIXED 2026-12-01
+
+**Found** while removing DhruvaOS workarounds:
+- **Soundness hole:** `validate_return_ref_elision` / `compute_elided_ref_source`
+  tested `is_ref()` (immutable only), so `mut ref` returns skipped elision.
+  `let r = pick(mut ref local); return r;` compiled and returned a dangling
+  reference; the identical code with `ref` was rejected.
+- **Soundness hole:** the return-escape check treated *any* parameter as
+  outliving the call, so `fn f(a: [u8; 4]) -> ref [u8; 4] { return ref a; }`
+  dangled.
+- **Ergonomics:** no `mut ref T` -> `ref T` coercion, so every typed view
+  needed a mut and a read-only twin builtin (addr_bytes/addr_view).
+- **Compiler crash:** indexing a call result (`view()[0]`) hit
+  `unreachable!("Index on unsupported base")` in the LLVM backend.
+
+**Fix**:
+- `mut ref` returns follow the same elision rule as `ref` returns:
+  - one ref parameter: the result borrows from it;
+  - two or more: rejected as ambiguous;
+  - zero: allowed for both kinds, provided only statics escape.
+- Only ref-typed parameters outlive the call.
+- `mut ref T` coerces to `ref T` (type-only; the borrow source is kept).
+- The LLVM backend indexes any `ref [T; N]`-typed expression.
+
+Tests: tests/ref_soundness.rs. Downstream, one DhruvaOS function returned a
+static scratch buffer as `mut ref` while taking `link: mut ref i64`, which
+the corrected rule reads as a borrow of `link`. Its API was clarified.

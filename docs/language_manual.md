@@ -698,8 +698,16 @@ Typed byte-array views and string addresses:
 
 - `addr_bytes(a, N)` gives a `mut ref [u8; N]` at address `a`. `addr_view(a, N)`
   gives the read-only `ref [u8; N]`. `N` must be a positive integer literal,
-  because it becomes part of the type. `mut ref` does not coerce to `ref`,
-  which is why there are two builtins.
+  because it becomes part of the type. Since `mut ref T` coerces to `ref T`,
+  `addr_bytes` also works wherever a `ref` is expected.
+
+References: `mut ref T` coerces to `ref T`. Giving up write access is
+always safe; the reverse direction is rejected. A function may return a
+reference with no reference parameter, but only to storage that outlives
+every call, such as a `static` or a fixed address. Returning a ref to a local
+or to a by-value parameter is rejected. With exactly one ref parameter, the
+returned `ref` or `mut ref` is treated as borrowing from it at the call site.
+With two or more ref parameters, a ref return is rejected as ambiguous.
 - `str_addr(s)` gives the address of a `Str`'s first byte (`i64`).
 - `atomic_cas_u32(a, expected, desired)` is an atomic compare-and-swap on
   the 32-bit word at `a`. It returns the old value, and the store happened

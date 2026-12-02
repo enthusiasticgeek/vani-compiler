@@ -14607,7 +14607,11 @@ fn check_one_stmt(
             // direct-ref-construction check.
             collect_var_ref_aliases(expr, env, &mut ref_sources);
             for (src_name, ref_span) in &ref_sources {
-                let is_param = function.params.iter().any(|p| p.name == *src_name);
+                // 2026-12-01: only a *reference* parameter outlives the
+                // call; a by-value parameter drops at return like a local.
+                let is_param = function.params.iter().any(|p| {
+                    p.name == *src_name && matches!(p.ty, Type::Ref(_) | Type::RefMut(_))
+                });
                 if !is_param {
                     diagnostics.push(
                         Diagnostic::new(
@@ -19004,7 +19008,11 @@ fn validate_return_ref_elision(
     function: &Function,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let returns_ref = function.return_type.is_ref();
+    // 2026-12-01: `mut ref` returns follow the same rule as `ref` returns
+    // (they used to skip it entirely -- including recording which parameter
+    // the result borrows from, so `let r = pick(mut ref local); return r;`
+    // dangled undetected).
+    let returns_ref = function.return_type.is_any_ref();
     if !returns_ref {
         return;
     }
@@ -19017,22 +19025,13 @@ fn validate_return_ref_elision(
         .collect();
     match ref_param_indices.len() {
         0 => {
-            diagnostics.push(
-                Diagnostic::new(
-                    function.span,
-                    format!(
-                        "function '{}' returns a reference but has no \
-                         reference parameter to borrow from — the returned \
-                         ref would dangle. Add a `ref T` / `mut ref T` \
-                         parameter, return by value instead, or use `Box<T>` \
-                         for owned heap allocation.",
-                        function.name,
-                    ),
-                )
-                .with_elaboration(
-                    crate::diagnostic_elaborations::ret_type_is_ref(),
-                ),
-            );
+            // 2026-12-01: allowed for both `ref` and `mut ref`. With no ref
+            // parameter the result cannot borrow from the caller, so it
+            // must point at storage that outlives every call (a `static`,
+            // a fixed address -- `addr_ref`/`addr_view`). Anything else is
+            // caught where it is returned: the return-escape check rejects
+            // refs to locals and to by-value parameters. (This used to be
+            // rejected for `ref` but silently accepted for `mut ref`.)
         }
         1 => {
             // Accept — `compute_elided_ref_source` will record
@@ -19072,7 +19071,7 @@ fn validate_return_ref_elision(
 /// returns the index instead of emitting diagnostics — used at
 /// signature-construction time.
 fn compute_elided_ref_source(function: &Function) -> Option<usize> {
-    if !function.return_type.is_ref() {
+    if !function.return_type.is_any_ref() {
         return None;
     }
     let mut found: Option<usize> = None;
@@ -37988,6 +37987,19 @@ fn coerce_checked(
 ) -> CheckedExpr {
     if checked.ty() == target {
         return checked;
+    }
+
+    // 2026-12-01: `mut ref T` -> `ref T` (giving up write access is always
+    // safe). Type-only: both lower to the same pointer (LLVM `T*`; C `T*`
+    // converts implicitly to `const T*`), and the expression tree -- with
+    // its borrow source -- is unchanged, so alias/escape analysis still
+    // sees where the reference came from.
+    if let (Type::RefMut(a), Type::Ref(b)) = (checked.ty(), target) {
+        if a == b {
+            let mut c = checked;
+            c.expr.ty = target.clone();
+            return c;
+        }
     }
 
     // Array literal element-wise coercion: when both sides are
