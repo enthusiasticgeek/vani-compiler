@@ -91,3 +91,27 @@ fn c_backends_mark_inline_fns_always_inline() {
         .unwrap_or_else(|| panic!("no clamp definition in tree C:\n{tree}"));
     assert!(tdef.contains("always_inline"), "{tdef}");
 }
+
+/// 2026-12-03: a `for` inside an `if` gets its induction alloca in the entry
+/// block (promotable by mem2reg), like a nested `for` and a scalar `let`.
+#[test]
+fn for_inside_if_has_entry_block_induction_alloca() {
+    let ll = vani::compile_to_llvm(
+        r#"
+fn f(c: bool) -> i64 {
+  let s: i64 = 0;
+  if c {
+    for i from 0 to 16 { s = s + i; }
+  }
+  return s;
+}
+fn main() -> i64 { return f(true); }
+"#,
+    )
+    .expect("compiles");
+    let body = ll.split("define i64 @fn_f(").nth(1).expect("fn f").split("\n}\n").next().unwrap();
+    // every alloca sits before the first branch, i.e. in the entry block
+    let first_br = body.find("  br ").expect("a branch");
+    let last_alloca = body.rfind(" = alloca ").expect("allocas");
+    assert!(last_alloca < first_br, "an alloca is emitted after the entry block:\n{body}");
+}

@@ -648,3 +648,32 @@ Tests: tests/const_expr.rs.
   counter needs a real frame.
 
 Tests: tests/inline_attr_codegen.rs (+2).
+
+
+## 16. A `for` inside an `if` kept its loop counter in memory -- FIXED 2026-12-03
+
+**Found** porting the DhruvaOS scheduler's task picker to vani: the port was
+2.6x slower than its asm original on the Pi 1B (15.1 vs 5.9 µs per call).
+The disassembly showed `mov r0, sp; sub r7, r0, #8; mov sp, r7` in the middle
+of the function, and an `ldrd`/`strd` of a 64-bit loop counter on every
+iteration.
+
+**Cause**: BUG-238's fix hoisted a `for` induction-variable alloca to the
+entry block only when the loop was nested inside another loop. A `for`
+inside an `if`/`match` arm also sits outside the entry block, so its alloca
+was dynamic: mem2reg can't promote it, and the counter lived in memory. On
+DhruvaOS data RAM is non-cacheable, so every access cost a full memory
+round trip.
+
+**Fix**: hoist every `for` induction alloca (unless
+`skip_alloca_hoisting`), the same rule as a scalar `let`; the start-value
+store stays at the loop. Test: tests/inline_attr_codegen.rs
+`for_inside_if_has_entry_block_induction_alloca` (fails without the fix).
+
+DhruvaOS effect on the board, whole kernel:
+
+| Measure | Before | After |
+|---|---|---|
+| timer tick average | 23-24 µs | 17 µs |
+| IRQ dispatch, worst | 67-88 µs | 42 µs |
+| scheduler picker per call | 15.1 µs | 6.7 µs |

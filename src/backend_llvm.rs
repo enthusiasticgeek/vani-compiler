@@ -4830,7 +4830,15 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             // alloca preamble exactly like `TypedStmt::Let` does; the store of
             // the start value stays here, so each outer iteration still
             // re-initializes the variable.
-            if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
+            // 2026-12-03: hoisted for EVERY `for`, not only nested ones --
+            // the same rule as a scalar `let`. A `for` inside an `if`/`match`
+            // arm also sits outside the entry block, so its alloca became a
+            // dynamic stack allocation (`sub sp` mid-function) that mem2reg
+            // cannot promote: the counter lived in memory, and every
+            // iteration loaded and stored it. On DhruvaOS (non-cacheable
+            // data RAM) that made the vani scheduler picker 2.6x slower than
+            // its asm original.
+            if !ctx.skip_alloca_hoisting {
                 ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
             } else {
                 out.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
