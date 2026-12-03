@@ -519,6 +519,11 @@ pub struct Function {
     /// through SSA so the backends can emit the depth-guard
     /// instrumentation. None for unbounded fns.
     pub recursion_bound: Option<u64>,
+    /// 2026-12-03: `#[inline]`. The SSA LLVM backend emits `alwaysinline`
+    /// (as the tree backend has since 2026-11-29), so the stack analyser's
+    /// and the WCET model's "no call" assumption holds for SSA-compiled
+    /// programs too.
+    pub inline: bool,
 }
 
 impl fmt::Display for Function {
@@ -764,6 +769,7 @@ pub fn lower_function(f: &TypedFunction) -> Result<Function, LowerError> {
     let mut built = b.build();
     // Closure #286: thread the recursion bound through.
     built.recursion_bound = f.recursion_bound;
+    built.inline = f.inline;
     Ok(built)
 }
 
@@ -2915,6 +2921,7 @@ impl FunctionBuilder {
             blocks: self.blocks,
             is_extern: false,
             recursion_bound: None,
+            inline: false,
         }
     }
 }

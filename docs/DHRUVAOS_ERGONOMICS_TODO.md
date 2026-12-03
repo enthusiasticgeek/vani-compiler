@@ -599,3 +599,52 @@ default 16), combinable with `#[no_mangle]`. Tests: static_storage.rs.
 Tests: tests/ref_soundness.rs. Downstream, one DhruvaOS function returned a
 static scratch buffer as `mut ref` while taking `link: mut ref i64`, which
 the corrected rule reads as a borrow of `link`. Its API was clarified.
+
+
+## 13. `len`, `join`, `detach`, `cancel` were reserved everywhere -- FIXED 2026-12-01
+
+**Found** writing the DhruvaOS BLE central: `let len: i64` or a variable
+named `cancel` failed with a cascade of "expected identifier" errors.
+
+**Fix**: contextual keywords. `len` is the builtin only when `(` follows;
+`join`/`detach`/`cancel` are task operations only when a task name follows.
+Tests: tests/contextual_len.rs.
+
+
+## 14. `const` initializers had to be literals -- FIXED 2026-12-02
+
+**Found** deriving DhruvaOS kernel-config values
+(`SCHED_TICK_US = 1000000 / CONFIG_TICK_HZ`) and register masks.
+
+**Fix**:
+- Integer `as` casts, `& | ^ << >>`, and consts declared later (retried to
+  a fixpoint; cycles still rejected).
+- Every intermediate must fit its type; a cast must not truncate.
+- A static's address is never folded (it used to fold to an internal
+  sentinel value).
+- 2026-12-03: a rejected initializer names the reason at the failing
+  sub-expression, for example "300 does not fit in u8", "'A' is i64, not
+  u32; convert it with `A as u32`", or "'BUF' is a static".
+
+Tests: tests/const_expr.rs.
+
+
+## 15. `#[inline]` was honoured only by the tree LLVM backend -- FIXED 2026-12-03
+
+**Found** writing the tutorial for #14 and the WCET change below:
+- The CLI's default path, the SSA LLVM backend, and both C backends
+  emitted `#[inline]` functions as ordinary calls.
+- The stack analyser (frame folding) and, since 2026-12-02, the WCET model
+  (no call overhead) both assume an inlined body. Their results were
+  therefore optimistic for programs compiled through those paths.
+- DhruvaOS was not affected: its build uses the tree LLVM backend plus
+  `opt -passes=always-inline`.
+
+**Fix**:
+- SSA LLVM backend: `alwaysinline` (`vanic build`'s `opt -O3` inlines it).
+- Both C backends: `__attribute__((always_inline))`. In the tree C
+  backend this applies to internal (`static`) functions only.
+- `#[bounded(N)]` functions are excluded everywhere, since their depth
+  counter needs a real frame.
+
+Tests: tests/inline_attr_codegen.rs (+2).

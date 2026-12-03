@@ -2005,15 +2005,19 @@ fn check_impl(
             break;
         }
     }
+    let unresolved: std::collections::BTreeSet<String> =
+        const_pending.iter().map(|d| d.name.clone()).collect();
     for decl in const_pending {
+        // 2026-12-02: say what is wrong, at the sub-expression that fails
+        // (a call, a static, a truncating cast, an overflow, ...), not
+        // just that the whole initializer is not constant.
+        let (span, why) = const_failure_reason(&decl.value, &decl.ty, &const_registry, &unresolved)
+            .unwrap_or((decl.value.span, "this expression is not a compile-time constant".to_string()));
         diagnostics.push(Diagnostic::new(
-            decl.value.span,
+            span,
             format!(
-                "const '{}': initializer must be a compile-time constant \
-                 (literals, other consts, + - * / % & | ^ << >>, integer \
-                 `as` casts that keep the value in range); function \
-                 calls and statics are not constant",
-                decl.name
+                "const '{}': initializer must be a compile-time constant -- {}",
+                decl.name, why
             ),
         ).with_elaboration(crate::diagnostic_elaborations::const_literal_required(&decl.name)));
     }
@@ -11697,6 +11701,110 @@ fn literal_const_value(
             Some(TypedConst::Int(result))
         }
         _ => None,
+    }
+}
+
+/// Why `literal_const_value` rejects `expr` at type `ty`: the span of the
+/// first failing sub-expression and a one-line reason. Mirrors the folder's
+/// rules case by case; None if the folder would accept it.
+fn const_failure_reason(
+    expr: &Expr,
+    ty: &Type,
+    prior: &BTreeMap<String, (Type, TypedConst, Span)>,
+    unresolved: &std::collections::BTreeSet<String>,
+) -> Option<(Span, String)> {
+    if literal_const_value(expr, ty, prior).is_some() {
+        return None;
+    }
+    let at = |why: String| Some((expr.span, why));
+    match &expr.kind {
+        ExprKind::Int(_) => at(format!("an integer literal cannot initialize a {} const", ty)),
+        ExprKind::Float(_) => at(format!("a float literal cannot initialize a {} const", ty)),
+        ExprKind::Bool(_) => at(format!("a bool literal cannot initialize a {} const", ty)),
+        ExprKind::Var(name) => match prior.get(name) {
+            Some((_, TypedConst::Int(v), _)) if *v == STATIC_ADDR_SENTINEL => at(format!(
+                "'{}' is a static: its address is fixed when the program is linked, not at compile time",
+                name
+            )),
+            Some((other_ty, _, _)) if other_ty != ty => at(format!(
+                "'{}' is {}, not {}; convert it with `{} as {}`",
+                name, other_ty, ty, name, ty
+            )),
+            Some(_) => at(format!("'{}' cannot be used here", name)),
+            None if unresolved.contains(name) => at(format!(
+                "'{}' is not a compile-time constant itself (or the consts depend on each other in a cycle)",
+                name
+            )),
+            None => at(format!("'{}' is not a const", name)),
+        },
+        ExprKind::Cast { expr: inner, ty: cast_ty } => {
+            if !is_const_int_type(cast_ty) {
+                return at(format!("only casts between integer types are constant (this casts to {})", cast_ty));
+            }
+            if cast_ty != ty {
+                return at(format!("this cast produces {}, but the const is {}", cast_ty, ty));
+            }
+            let inner_ty = const_expr_int_type(inner, prior).unwrap_or(Type::I64);
+            if let Some(r) = const_failure_reason(inner, &inner_ty, prior, unresolved) {
+                return Some(r);
+            }
+            match literal_const_value(inner, &inner_ty, prior) {
+                Some(TypedConst::Int(v)) => at(format!(
+                    "{} does not fit in {} (a const cast never truncates)",
+                    v, cast_ty
+                )),
+                _ => at("this cast is not a compile-time constant".to_string()),
+            }
+        }
+        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
+            if let Some(r) = const_failure_reason(inner, ty, prior, unresolved) {
+                return Some(r);
+            }
+            at(format!("negating this overflows {}", ty))
+        }
+        ExprKind::Binary { op, left, right } => {
+            if !is_const_int_type(ty) {
+                return at(format!("arithmetic is only constant for integer consts, not {}", ty));
+            }
+            if let Some(r) = const_failure_reason(left, ty, prior, unresolved) {
+                return Some(r);
+            }
+            if let Some(r) = const_failure_reason(right, ty, prior, unresolved) {
+                return Some(r);
+            }
+            let (Some(TypedConst::Int(l)), Some(TypedConst::Int(r))) = (
+                literal_const_value(left, ty, prior),
+                literal_const_value(right, ty, prior),
+            ) else {
+                return at("this expression is not a compile-time constant".to_string());
+            };
+            let bits: i128 = match ty {
+                Type::I8 | Type::U8 => 8,
+                Type::I16 | Type::U16 => 16,
+                Type::I32 | Type::U32 => 32,
+                _ => 64,
+            };
+            let sym = op.display_symbol();
+            match op {
+                BinaryOp::Div | BinaryOp::Rem if r == 0 => at("division by zero".to_string()),
+                BinaryOp::Shl | BinaryOp::Shr if !(0..bits).contains(&r) => at(format!(
+                    "shift by {}: a {} shift amount must be 0..{}",
+                    r, ty, bits - 1
+                )),
+                BinaryOp::Shl => at(format!(
+                    "{} << {} shifts set bits out of {}",
+                    l, r, ty
+                )),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+                | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shr => at(format!(
+                    "{} {} {} does not fit in {} (the same operation would trap at run time)",
+                    l, sym, r, ty
+                )),
+                _ => at(format!("`{}` is not allowed in a const initializer", sym)),
+            }
+        }
+        ExprKind::Call { .. } => at("function calls are not compile-time constants".to_string()),
+        _ => at("this expression is not a compile-time constant".to_string()),
     }
 }
 

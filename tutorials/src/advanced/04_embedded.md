@@ -455,6 +455,110 @@ fn critical_isr(x: i64) -> i64 {
 }
 ```
 
+## Module-level storage, raw buffers and callback tables
+
+A kernel or driver needs memory that exists for the whole program,
+outside any function. It also needs to reach that memory by address,
+for MMIO registers, DMA buffers and lock words. `static` declares it:
+
+| Declaration | What you get |
+|---|---|
+| `static NAME: [u8; N];` | N zeroed bytes, 16-byte aligned |
+| `static NAME: [u8; N] = [0x68, 0x69, ...];` | initial contents (byte literals 0 to 255; the rest stay zero) |
+| `#[align(N)] static NAME: [u8; M];` | N-byte alignment (a power of two up to 4096) |
+| `#[no_mangle] static NAME: [u8; M];` | a global symbol named exactly `NAME`, so assembly can address it |
+
+`NAME` evaluates to the storage's **address** (`i64`). You read and
+write it with the same builtins you use for hardware registers:
+`mmio_read_u32`, `mmio_write_u32`, `mmio_read_u8`, and so on. A static
+can't be assigned or shadowed, and it is never a compile-time constant,
+because its address is only fixed when the program is linked.
+
+More builtins for this layer:
+
+| Builtin | Purpose |
+|---|---|
+| `addr_view(a, N)` | read-only `ref [u8; N]` at address `a` |
+| `addr_bytes(a, N)` | writable `mut ref [u8; N]` at address `a` |
+| `ref_addr(r)` | the address a reference points at |
+| `addr_ref(a)` | a `mut ref i64` to address `a` |
+| `str_addr(s)` | the address of a `Str`'s first byte |
+| `atomic_cas_u32(a, expected, desired)` | compare-and-swap on the 32-bit word at `a`; returns the **old** value, and the store happened exactly when that equals `expected` |
+| `memory_barrier()` | a full hardware barrier (DMB on ARM); orders MMIO and DMA-buffer accesses |
+| `f as i64` | a function's code address |
+| `a as fn(u32) -> i64` | an address turned back into a callable function |
+
+```vani
+intent "Advanced 4 -- module-level storage, raw buffers, callback tables.";
+
+// 16 zeroed bytes of module-level storage. COUNTERS is its address (i64).
+static COUNTERS: [u8; 16];
+// Initial contents: "hi!" -- the remaining 5 bytes stay zero.
+static GREETING: [u8; 8] = [0x68, 0x69, 0x21];
+// A DMA control block on the BCM2835 must be 32-byte aligned.
+#[align(32)]
+static CONTROL_BLOCK: [u8; 32];
+
+fn bump(i: i64) -> u32 {
+  let a: i64 = COUNTERS + i * 4;
+  let v: u32 = mmio_read_u32(a) + (1 as u32);
+  let _ = mmio_write_u32(a, v);
+  return v;
+}
+
+// A whole-program-lifetime buffer can be handed out as a typed reference.
+fn greeting() -> ref [u8; 8] { return addr_view(GREETING, 8); }
+
+fn on_low(x: u32) -> i64 { return (x as i64) * 2; }
+fn on_high(x: u32) -> i64 { return (x as i64) + 100; }
+
+fn main() -> i64 {
+  let _ = bump(0);
+  let _ = bump(0);
+  let _ = bump(2);
+  print "counter 0:", mmio_read_u32(COUNTERS) as i64;
+  print "counter 2:", mmio_read_u32(COUNTERS + 8) as i64;
+
+  let g: ref [u8; 8] = greeting();
+  print "second byte:", g[1] as i64;          // 0x69 = 105
+  print "aligned:", (CONTROL_BLOCK % 32) == 0;
+
+  // A one-word lock: compare-and-swap returns the OLD value.
+  let lock: i64 = COUNTERS + 12;
+  print "first try got it:", atomic_cas_u32(lock, 0 as u32, 1 as u32) == (0 as u32);
+  print "second try got it:", atomic_cas_u32(lock, 0 as u32, 1 as u32) == (0 as u32);
+  memory_barrier();   // order the stores above before anything that follows
+
+  // A callback table: function values stored as addresses.
+  let table: [i64; 2] = [on_low as i64, on_high as i64];
+  let f: fn(u32) -> i64 = table[1] as fn(u32) -> i64;
+  print "handler 1 says:", f(5 as u32);
+  return 0;
+}
+```
+
+```
+counter 0: 2
+counter 2: 1
+second byte: 105
+aligned: true
+first try got it: true
+second try got it: false
+handler 1 says: 105
+```
+
+What to watch for:
+
+- **`as fn(...)` trusts the address.** Calling an address that is not a
+  function with exactly that signature is undefined. Keep callback
+  tables filled only from `f as i64` of matching functions.
+- **No C runtime needed.** A freestanding program may define C-runtime
+  symbols itself (`#[no_mangle] fn memcpy`, `strlen`, ...). The
+  compiler then drops its own declaration of that symbol.
+- **These are real-system tools.** DhruvaOS uses exactly these for its
+  kernel state, scheduler bookkeeping, driver tables and the VideoCore
+  mailbox buffer.
+
 ## When you'll reach for this layer
 
 - **MCU firmware** with no malloc and known memory budgets.

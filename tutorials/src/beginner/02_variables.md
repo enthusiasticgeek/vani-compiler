@@ -196,6 +196,96 @@ advanced cases: `i64_set_bit(n, pos)`, `i64_clear_bit(n, pos)`,
 `i64_count_set_bits(n)`, `i64_leading_zeros(n)`,
 `i64_trailing_zeros(n)`, `i64_rotate_left(n, by)`.
 
+## Constants (`const`)
+
+A `const` is a named value the compiler works out before the program
+runs. It is declared outside any function, and its name is usually
+written in capitals:
+
+```vani
+intent "Lesson 2 -- constants.";
+
+const SECONDS_PER_MINUTE: i64 = 60;
+const SECONDS_PER_HOUR: i64 = SECONDS_PER_MINUTE * 60;
+const TICK_US: u32 = (1000000 / TICK_HZ) as u32;   // TICK_HZ is declared below: order doesn't matter
+const TICK_HZ: i64 = 1000;
+const READY: u32 = (1 as u32) << (3 as u32);       // bit 3
+const ERROR: u32 = (1 as u32) << (7 as u32);       // bit 7
+const WATCH_MASK: u32 = READY | ERROR;
+
+fn main() -> i64 {
+  print "seconds per hour:", SECONDS_PER_HOUR;
+  print "tick length (us):", TICK_US as i64;
+  print "watch mask:", WATCH_MASK as i64;
+  return 0;
+}
+```
+
+```
+seconds per hour: 3600
+tick length (us): 1000
+watch mask: 136
+```
+
+The rules for a `const` initializer:
+
+- **Allowed:** integer, float and bool literals; other consts, in any
+  order (`TICK_US` above uses `TICK_HZ`, which comes later); integer
+  arithmetic `+ - * / %`; bitwise operators and shifts `& | ^ << >>`;
+  and `as` casts between integer types.
+- **Not allowed:** function calls, `static` storage (its address is only
+  known when the program is linked), strings, and anything else that
+  needs the program to run.
+- **Each step must fit its type.** An operation that would trap at run
+  time is a compile error here instead. That means overflow, division
+  by zero, a shift of 32 or more on a `u32`, a shift that pushes set
+  bits off the top, and a cast that would lose bits.
+
+Each mistake gets a specific message, pointing at the part that fails:
+
+```vani
+const BIG: i64 = 300;
+const SMALL: u8 = BIG as u8;
+// error: const 'SMALL': initializer must be a compile-time constant -- 300 does not fit in u8 (a const cast never truncates)
+
+const MASK: u32 = (0xFFFFFFFF as u32) << (4 as u32);
+// error: const 'MASK': ... -- 4294967295 << 4 shifts set bits out of u32
+
+const A: i64 = 5;
+const B: u32 = A + (1 as u32);
+// error: const 'B': ... -- 'A' is i64, not u32; convert it with `A as u32`
+```
+
+Why so strict? A const is often a hardware value, such as a register
+address, a bit mask or a timer rate. A value that silently wrapped at
+compile time would be a bug that no test catches.
+
+<details>
+<summary><b>Can I name a variable <code>len</code>?</b></summary>
+
+Yes. `len`, `join`, `detach` and `cancel` are *contextual* keywords.
+`len` is the length builtin only when a `(` follows it (`len(xs)`,
+`xs.len()`). `join`, `detach` and `cancel` are task operations only
+when a task name follows them (`join worker;`). Everywhere else, all
+four are ordinary names, including a function you call with `(`.
+
+```vani
+fn join(a: i64, b: i64) -> i64 { return a * 100 + b; }
+
+fn main() -> i64 {
+  let len: i64 = 5;
+  let cancel: bool = false;
+  print "len:", len;
+  print "joined:", join(len, 7);
+  if !cancel {
+    print "not cancelled";
+  }
+  return 0;
+}
+```
+
+</details>
+
 ---
 
 **Previous**: [Sec.1b -- Block comments primer ->](01b_block_comments_primer.md)

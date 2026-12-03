@@ -376,6 +376,12 @@ fn emit_function(f: &Function, out: &mut String) -> Result<(), EmitError> {
     }
     // BUG-164: see the matching comment in `emit_function_prototype`.
     let ret_c = c_declarator(&f.return_type, "")?.trim_end().to_string();
+    // 2026-12-03: `#[inline]` -> always inlined (the plain prototype
+    // emitted earlier keeps this an external definition under C99 rules).
+    // Not for `#[bounded(N)]` fns, whose depth counter needs a real frame.
+    if f.inline && f.recursion_bound.is_none() {
+        out.push_str("__attribute__((always_inline)) inline ");
+    }
     write!(out, "{} fn_{}(", ret_c, crate::backend_c::sanitize_ident(&f.name)).unwrap();
     // Closure #202: see `emit_function_prototype` for why
     // empty parens must be `(void)`.

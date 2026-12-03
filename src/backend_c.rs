@@ -13713,6 +13713,13 @@ fn emit_function(function: &TypedFunction, out: &mut String) {
     }
     if !function.no_mangle {
         out.push_str("static ");
+        // 2026-12-03: `#[inline]` is a guarantee, as in the LLVM backends
+        // (the stack analyser and the WCET model assume no call). Only on
+        // internal (static) fns: an exported #[no_mangle] fn keeps its
+        // ordinary definition.
+        if function.inline {
+            out.push_str("inline __attribute__((always_inline)) ");
+        }
     }
     out.push_str(&c_type_name(&function.return_type));
     out.push(' ');

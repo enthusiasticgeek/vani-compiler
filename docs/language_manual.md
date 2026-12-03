@@ -48,6 +48,12 @@ The compiler ships 62 dialects across 26 scripts (see §[Multilingual keywords](
 
 Comments: `//` single-line, `/* … */` block (nesting supported).
 
+Contextual keywords: `len` is the length builtin only when `(` follows
+(`len(xs)`, `xs.len()`). `join`, `detach` and `cancel` are task operations
+only when a task name follows (`join worker;`). Everywhere else, all four are
+ordinary identifiers: `let len: i64`, a parameter named `cancel`, or a
+function named `join`.
+
 Human-language aliases are enabled per file with `// vani-lang: hindi` (or any
 supported dialect). See [Language Coverage](languages.md).
 
@@ -204,6 +210,40 @@ let y: f64 = x as f64;
 let z: i32 = y as i32;   // truncates
 ```
 
+### Constants
+
+`const NAME: T = expr;` at module level. `T` is an integer, float or
+`bool` type. The initializer is evaluated at compile time and may use:
+
+- literals and other consts, in any declaration order (a const may
+  refer to one declared later, or in a later `use`d module; a cycle is
+  an error);
+- integer arithmetic `+ - * / %`, bitwise operators `& | ^` and shifts
+  `<< >>`;
+- `as` casts between integer types.
+
+```vani
+const TICK_HZ: i64 = 1000;
+const SCHED_TICK_US: u32 = (1000000 / TICK_HZ) as u32;
+const IRQ_TIMER3: u32 = (1 as u32) << (3 as u32);
+```
+
+**Range rules.**
+
+- Every intermediate result must fit its type. An operation that would
+  trap at run time is a compile error instead: overflow, division by
+  zero, a shift amount of at least the type's width, or a left shift
+  that pushes set bits out.
+- A cast must not truncate.
+- An operand of another integer type must be cast explicitly.
+
+**Not constant:** function calls, `static`s (their address is fixed at
+link time), strings, and anything else that needs the program to run.
+
+The error names the reason at the failing sub-expression. For example:
+`const 'SMALL': initializer must be a compile-time constant -- 300 does
+not fit in u8 (a const cast never truncates)`.
+
 ---
 
 ## Ownership and references
@@ -233,6 +273,16 @@ let s: i64 = sum(ref xs);
 | `Arc<T>` | shared heap pointer; ref-counted |
 | `Mutex<T>` / `Guard<T>` | mutual exclusion; RAII unlock |
 | `RwLock<T>` / `ReadGuard<T>` / `WriteGuard<T>` | reader-writer lock |
+
+### Reference coercion and reference returns
+
+`mut ref T` coerces to `ref T`. Giving up write access is
+always safe; the reverse direction is rejected. A function may return a
+reference with no reference parameter, but only to storage that outlives
+every call, such as a `static` or a fixed address. Returning a ref to a local
+or to a by-value parameter is rejected. With exactly one ref parameter, the
+returned `ref` or `mut ref` is treated as borrowing from it at the call site.
+With two or more ref parameters, a ref return is rejected as ambiguous.
 
 ---
 
@@ -568,8 +618,13 @@ for the full compliance matrix.
 followed into their bodies, a callee with its own `#[wcet]` costs its
 budget, and an `if` (statement or expression) or `match` costs its costliest
 branch. Since 2026-12-01, calls inside `if`/`match`/block *expressions* are
-counted; they used to be charged a flat 5 cycles. To see every function's
-estimate, set `VANIC_WCET_DUMP=1` while compiling; the list goes to stderr.
+counted; they used to be charged a flat 5 cycles. A `while` loop is
+unbounded to the model; use a `for` with constant bounds (`break` works).
+An `#[inline]` callee is charged its body only, with no call overhead, because
+every backend always inlines it: `alwaysinline` in LLVM (needs an inlining
+pass, which `vanic build`'s `opt -O3` provides) and
+`__attribute__((always_inline))` in C. To see every function's estimate, set
+`VANIC_WCET_DUMP=1` while compiling; the list goes to stderr.
 
 ---
 
@@ -700,14 +755,6 @@ Typed byte-array views and string addresses:
   gives the read-only `ref [u8; N]`. `N` must be a positive integer literal,
   because it becomes part of the type. Since `mut ref T` coerces to `ref T`,
   `addr_bytes` also works wherever a `ref` is expected.
-
-References: `mut ref T` coerces to `ref T`. Giving up write access is
-always safe; the reverse direction is rejected. A function may return a
-reference with no reference parameter, but only to storage that outlives
-every call, such as a `static` or a fixed address. Returning a ref to a local
-or to a by-value parameter is rejected. With exactly one ref parameter, the
-returned `ref` or `mut ref` is treated as borrowing from it at the call site.
-With two or more ref parameters, a ref return is rejected as ambiguous.
 - `str_addr(s)` gives the address of a `Str`'s first byte (`i64`).
 - `atomic_cas_u32(a, expected, desired)` is an atomic compare-and-swap on
   the 32-bit word at `a`. It returns the old value, and the store happened

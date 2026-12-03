@@ -157,6 +157,26 @@ fn brake_controller(speed: i64, pedal: i64) -> i64 {
 Required alongside `#[bounded_stack]` when using `#[asil_d]` or
 `#[do178c_level_a]`.
 
+How the estimate is built:
+
+- A call is followed into the callee's body; a callee with its own
+  `#[wcet]` is charged its budget instead.
+- An `if` or `match`, as a statement or an expression, costs its
+  costliest branch, including any calls inside it.
+- A `while` loop is unbounded to the estimator. Use a `for` loop with
+  constant bounds; `break` still works inside it.
+- An `#[inline]` callee is charged its body only, with no call overhead,
+  because it is always inlined (see `#[inline]` below).
+
+To see every function's estimate, compile with `VANIC_WCET_DUMP=1`;
+the list goes to stderr:
+
+```bash
+VANIC_WCET_DUMP=1 vanic check driver.vani --no-verify
+# wcet timer_now_us 11
+# wcet elapsed_since 27
+```
+
 ---
 
 ### `#[bounded_stack(bytes = N)]`
@@ -304,6 +324,34 @@ by name in linker scripts.
 
 Both C and LLVM backends honor this attribute.
 
+**On a `static`**, `#[no_mangle]` exports the storage under exactly its
+name, so assembly can address memory the vani program owns:
+
+```vani
+#[no_mangle]
+static IRQ_FROM_KERNEL: [u8; 16];   // asm: ldr r2, =IRQ_FROM_KERNEL
+```
+
+**C-runtime symbols.** A freestanding program may define `memcpy`,
+`strlen`, `dprintf` and similar itself as `#[no_mangle] fn`. The
+compiler then drops its own declaration of any symbol the program
+defines, so no C runtime is needed.
+
+---
+
+### `#[align(N)]`
+
+Align a `static` to N bytes instead of the default 16. N is a power of
+two up to 4096. It combines with `#[no_mangle]`.
+
+```vani
+#[align(32)]
+static DMA_CONTROL_BLOCK: [u8; 32];   // the BCM2835 DMA engine requires 32-byte alignment
+```
+
+See [Advanced 4](04_embedded.md#module-level-storage-raw-buffers-and-callback-tables)
+for statics and the address builtins.
+
 ---
 
 ### `#[link_section = "..."]`
@@ -330,10 +378,36 @@ sections to physical addresses (Flash base, RAM region, etc.).
 
 ### `#[inline]`
 
-Hint to the compiler to inline this function's body into every call
-site rather than generating a separate stack frame. The
-`vanic stack-depth` analyser merges inlined locals into the caller's
-frame, so `#[bounded_stack]` budgets account for it correctly.
+The function's body is inlined into every call site. This is a
+guarantee, not a hint. Every backend marks the function to be always
+inlined: `alwaysinline` in LLVM, `__attribute__((always_inline))` in C.
+LLVM output needs an inlining pass (`vanic build` runs `opt -O3`, and a
+custom pipeline needs `opt -passes=always-inline`).
+
+The analyses rely on it:
+
+- `vanic stack-depth` merges the callee's locals into the caller's
+  frame, so `#[bounded_stack]` budgets are right.
+- The WCET model charges the callee's body without call overhead. That
+  makes thin hardware wrappers free in both time and budget:
+
+```vani
+const TIMER_CLO: i64 = 0x20003004;
+
+#[inline]
+fn timer_now_us() -> u32 { return mmio_read_u32(TIMER_CLO); }
+
+#[wcet(cycles = 40)]
+fn elapsed_since(t0: u32) -> u32 {
+  return wrapping_sub(timer_now_us(), t0);   // estimate 27 cycles; 32 without #[inline]
+}
+```
+
+Two exceptions keep a real function:
+
+- **`#[bounded(N)]` functions.** Their depth counter needs a frame.
+- **`#[no_mangle]` functions in the C backend.** They stay an ordinary
+  exported definition.
 
 ```vani
 #[inline]
@@ -399,9 +473,10 @@ named in the diagnostic.
 | `#[deterministic_timing]` | No dynamic-dispatch / unbounded loops | None (compile-time) |
 | `#[interrupt]` | ISR calling convention | Register save/restore at entry/exit |
 | `#[bounded(N)]` | Max recursion depth (runtime abort if exceeded); also allows bounded mutual recursion in `vanic acyclicity` | 1 counter increment per call |
-| `#[inline]` | Inline body at call sites; stack merged by analyser | None |
+| `#[inline]` | Always inlined (all backends); stack merged by analyser; no WCET call overhead | None |
 | `#[vectorize]` | SIMD auto-vectorization hint (LLVM backend only) | None |
-| `#[no_mangle]` | Exact symbol name in object file | None |
+| `#[no_mangle]` | Exact symbol name in object file (fns and statics) | None |
+| `#[align(N)]` | Alignment of a `static` (power of two, up to 4096) | None |
 | `#[link_section = "..."]` | ELF section placement | None |
 | `#[asil_d]` / `#[do178c_level_a]` | Composite: no_heap+no_recursion+no_float+no_nan+det_timing | None |
 | `#[iec_62304_class_c]` | Composite: no_heap+no_recursion | None |

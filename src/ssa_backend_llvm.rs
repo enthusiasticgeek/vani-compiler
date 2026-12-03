@@ -946,7 +946,10 @@ fn emit_function(
         out.push_str(&format!("{} %v_{}", llvm_type_string(ty)?, vid.0));
         let _ = name;
     }
-    out.push_str(") {\n");
+    // 2026-12-03: `#[inline]` -> `alwaysinline`, matching the tree backend
+    // (not for `#[bounded(N)]` fns, whose depth counter needs a real frame).
+    let inline_attr = if f.inline && f.recursion_bound.is_none() { " alwaysinline" } else { "" };
+    out.push_str(&format!("){} {{\n", inline_attr));
 
     // Closure #289: `#[bounded(N)]` entry sequence — load
     // the thread-local depth counter, increment, store back,

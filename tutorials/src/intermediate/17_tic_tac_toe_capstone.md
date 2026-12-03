@@ -106,9 +106,10 @@ silently-reinterpreted byte.
 <img class="manas" src="../images/mascot/manas_mascot_caution.png" title="const can't hold this"/>
 
 **Why functions instead of `const`?** The natural first instinct is
-`const ANSI_RED: Str = "\x1b[31m";`. It doesn't compile: v1's `const`
-initializers must be a bare literal (`42`, `true`, ...) -- no string
-literals, function calls, or concatenation. A tiny `fn` returning the
+`const ANSI_RED: Str = "\x1b[31m";`. It doesn't compile: a `const`
+holds an integer, float or `bool` value worked out at compile time
+(see [Constants](../beginner/02_variables.md#constants-const)) -- no
+strings, function calls, or concatenation. A tiny `fn` returning the
 literal is the idiomatic substitute: still one named place to change
 a color, just spelled `fn` instead of `const`.
 

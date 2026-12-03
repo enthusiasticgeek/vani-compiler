@@ -106,3 +106,23 @@ fn const_may_reference_a_later_const() {
     let e = errors("const A: i64 = B + 1;\nconst B: i64 = A + 1;\nfn main() -> i64 { return A; }\n");
     assert!(e.iter().any(|m| m.contains("const 'A'")) && e.iter().any(|m| m.contains("const 'B'")), "{e:?}");
 }
+
+/// 2026-12-02: a rejected initializer says *why*, at the failing part.
+#[test]
+fn rejection_names_the_reason() {
+    let cases: [(&str, &str); 8] = [
+        ("const BIG: i64 = 300;\nconst SMALL: u8 = BIG as u8;", "300 does not fit in u8"),
+        ("const MASK: u32 = (0xFFFFFFFF as u32) << (4 as u32);", "shifts set bits out of u32"),
+        ("fn five() -> i64 { return 5; }\nconst F: i64 = five();", "function calls are not compile-time constants"),
+        ("const A: i64 = 5;\nconst B: u32 = A + (1 as u32);", "'A' is i64, not u32; convert it with `A as u32`"),
+        ("static BUF: [u8; 16];\nconst P: i64 = BUF + 4;", "'BUF' is a static"),
+        ("const X: i64 = Y + 1;\nconst Y: i64 = X + 1;", "depend on each other in a cycle"),
+        ("const D: i64 = 10 / (5 - 5);", "division by zero"),
+        ("const S: u32 = (1 as u32) << (40 as u32);", "shift by 40: a u32 shift amount must be 0..31"),
+    ];
+    for (decls, want) in cases {
+        let src = format!("{decls}\nfn main() -> i64 {{ return 0; }}\n");
+        let e = errors(&src);
+        assert!(e.iter().any(|m| m.contains(want)), "{src}\nwanted: {want}\ngot: {e:?}");
+    }
+}

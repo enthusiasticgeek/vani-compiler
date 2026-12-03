@@ -151,6 +151,62 @@ p2.b = 14
 | Move ownership out | pass by value (no `ref`) |
 | Pass a `Vec<T>` to a function for reading | `ref Vec<T>` |
 
+## Handing a `mut ref` to a function that only reads
+
+A `mut ref T` can be passed wherever a `ref T` is expected. Giving up
+write access is always safe, so the compiler converts it for you:
+
+```vani
+intent "Intermediate 3 -- a mut ref can be passed where a ref is expected.";
+
+struct Pair { a: i64, b: i64 }
+
+fn sum_pair(p: ref Pair) -> i64 {
+  return p.a + p.b;
+}
+
+// Takes write access, doubles both fields, then hands the same borrow on
+// to a function that only needs to read: `mut ref Pair` -> `ref Pair`.
+fn double_and_sum(p: mut ref Pair) -> i64 {
+  p.a = p.a * 2;
+  p.b = p.b * 2;
+  return sum_pair(p);
+}
+
+fn main() -> i64 {
+  let pair: Pair = Pair { a: 3, b: 4 };
+  print "doubled sum =", double_and_sum(mut ref pair);
+  print "pair.a =", pair.a;
+  return 0;
+}
+```
+
+```
+doubled sum = 14
+pair.a = 6
+```
+
+The other direction is rejected, because a read-only borrow must never
+turn into a writable one:
+
+```vani
+fn bump(p: mut ref Pair) -> i64 { p.a = p.a + 1; return p.a; }
+fn read_then_bump(p: ref Pair) -> i64 { return bump(p); }
+// error: argument 1 to 'bump' must be assignable to mut ref Pair, got ref Pair
+```
+
+**Returning a reference.** A function may return a `ref` or `mut ref`
+when the compiler can tell what it borrows from:
+
+- **One reference parameter:** the result borrows from it, so the
+  caller can't use that argument again while the result is alive.
+- **Two or more reference parameters:** rejected as ambiguous.
+- **A reference to a local or a by-value parameter:** rejected, because
+  it would outlive what it points at.
+- **No reference parameter at all:** allowed only for storage that
+  outlives every call, such as a `static` buffer (see
+  [Advanced 4](../advanced/04_embedded.md#module-level-storage-raw-buffers-and-callback-tables)).
+
 ## A third option: copying instead of moving or borrowing
 
 Move and borrow (`ref`/`mut ref`) cover most cases, but sometimes

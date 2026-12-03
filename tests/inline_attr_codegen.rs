@@ -38,3 +38,56 @@ fn main() -> i64 { return down(3); }
     .expect("compiles to LLVM");
     assert!(!define_line(&ll, "down").contains("alwaysinline"), "{}", define_line(&ll, "down"));
 }
+
+// 2026-12-03: the SSA LLVM backend (the CLI's default `emit`/`build` path)
+// and both C backends honour `#[inline]` too. Before this, only the tree
+// LLVM backend did, so the stack analyser's and the WCET model's "no
+// call" assumption was optimistic for programs compiled through SSA or C.
+const SSA_SRC: &str = r#"
+#[inline]
+fn clamp(v: i64) -> i64 { if v > 9 { return 9; } return v; }
+#[inline]
+#[bounded(4)]
+fn down(n: i64) -> i64 { if n <= 0 { return 0; } return down(n - 1); }
+fn plain(v: i64) -> i64 { return clamp(v) + down(2); }
+fn main() -> i64 { return plain(12); }
+"#;
+
+fn cli_emit(extra: &[&str]) -> String {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("vani-inline-{}-{}", std::process::id(), extra.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("p.vani");
+    let out = dir.join("p.out");
+    std::fs::write(&src, SSA_SRC).unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_intentc"))
+        .arg("emit").arg(&src).args(extra).arg("-o").arg(&out)
+        .status().expect("run emit");
+    assert!(st.success());
+    std::fs::read_to_string(&out).unwrap()
+}
+
+#[test]
+fn ssa_llvm_backend_marks_inline_fns_alwaysinline() {
+    let ll = cli_emit(&[]);
+    assert!(define_line(&ll, "clamp").contains("alwaysinline"), "{}", define_line(&ll, "clamp"));
+    assert!(!define_line(&ll, "down").contains("alwaysinline"), "{}", define_line(&ll, "down"));
+    assert!(!define_line(&ll, "plain").contains("alwaysinline"), "{}", define_line(&ll, "plain"));
+}
+
+#[test]
+fn c_backends_mark_inline_fns_always_inline() {
+    let c = cli_emit(&["--backend=c"]);
+    let def = |name: &str| -> String {
+        c.lines().find(|l| l.contains(&format!("fn_{}(", name)) && l.trim_end().ends_with('{'))
+            .unwrap_or_else(|| panic!("no definition of {name} in:\n{c}")).to_string()
+    };
+    assert!(def("clamp").contains("always_inline"), "{}", def("clamp"));
+    assert!(!def("down").contains("always_inline"), "{}", def("down"));
+    assert!(!def("plain").contains("always_inline"), "{}", def("plain"));
+    // tree C backend (library API)
+    let tree = vani::compile_to_c(SSA_SRC).expect("compiles to C");
+    let tdef = tree.lines().find(|l| l.contains("clamp(") && l.trim_end().ends_with('{'))
+        .unwrap_or_else(|| panic!("no clamp definition in tree C:\n{tree}"));
+    assert!(tdef.contains("always_inline"), "{tdef}");
+}
