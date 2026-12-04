@@ -2640,7 +2640,7 @@ fn emit_llvm_statics(program: &TypedProgram, out: &mut String) {
     }
 }
 
-fn drop_declares_shadowed_by_defines(out: String) -> String {
+pub(crate) fn drop_declares_shadowed_by_defines(out: String) -> String {
     fn sym_of(line: &str) -> Option<&str> {
         let at = line.find('@')?;
         let rest = &line[at + 1..];
@@ -2652,14 +2652,25 @@ fn drop_declares_shadowed_by_defines(out: String) -> String {
         .filter(|l| l.starts_with("define "))
         .filter_map(sym_of)
         .collect();
-    if defined.is_empty() {
-        return out;
-    }
-    let mut kept = String::with_capacity(out.len());
-    for line in out.lines() {
+    // 2026-12-03: a symbol may also be DECLARED twice -- once by the
+    // prelude and once by the program's own `extern "C" fn` (DharaFS's host
+    // tests declare `putchar`, which the prelude declares too). LLVM rejects
+    // that as well ("invalid redefinition"). Keep only the last `declare` of
+    // each name: the prelude comes first, so the program's own wins, the
+    // same rule as a definition shadowing the prelude.
+    let mut last_declare: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, line) in out.lines().enumerate() {
         if line.starts_with("declare ") {
             if let Some(name) = sym_of(line) {
-                if defined.contains(name) {
+                last_declare.insert(name, i);
+            }
+        }
+    }
+    let mut kept = String::with_capacity(out.len());
+    for (i, line) in out.lines().enumerate() {
+        if line.starts_with("declare ") {
+            if let Some(name) = sym_of(line) {
+                if defined.contains(name) || last_declare.get(name) != Some(&i) {
                     continue;
                 }
             }

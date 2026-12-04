@@ -115,3 +115,21 @@ fn main() -> i64 { return f(true); }
     let last_alloca = body.rfind(" = alloca ").expect("allocas");
     assert!(last_alloca < first_br, "an alloca is emitted after the entry block:\n{body}");
 }
+
+/// 2026-12-03: a program's own `extern "C"` declaration of a C-runtime
+/// symbol the prelude also declares (DharaFS's host tests: `putchar`) must
+/// not produce a duplicate `declare` ("invalid redefinition" in lli/llc) --
+/// on either LLVM backend.
+#[test]
+fn extern_c_of_a_prelude_symbol_is_declared_once() {
+    let src = "extern \"C\" fn putchar(c: i32) -> i32;\nfn main() -> i64 { let _ = putchar(65); let _ = putchar(10); return 0; }\n";
+    let tree = vani::compile_to_llvm(src).expect("compiles");
+    assert_eq!(tree.matches("declare i32 @putchar(").count(), 1, "tree backend:\n{tree}");
+    let dir = std::env::temp_dir().join(format!("vani-putchar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("p.vani");
+    std::fs::write(&p, src).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_intentc")).arg("run").arg(&p).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "A");
+}

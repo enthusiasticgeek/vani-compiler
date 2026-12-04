@@ -884,7 +884,10 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
         out.push_str("  ret i32 %r32\n");
         out.push_str("}\n");
     }
-    Ok(out)
+    // 2026-12-03: the same prelude clean-up as the tree backend -- a
+    // program's own definition or `extern "C"` declaration of a C-runtime
+    // symbol replaces the prelude's `declare` (LLVM rejects duplicates).
+    Ok(crate::backend_llvm::drop_declares_shadowed_by_defines(out))
 }
 
 #[derive(Debug, Clone)]
