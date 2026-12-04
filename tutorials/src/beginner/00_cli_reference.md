@@ -61,7 +61,7 @@ vanic build hello.vani --link-with helper.c -lm
 | `-o PATH` / `--out PATH` | Output binary path. Default: source file stem in cwd. |
 | `--link-with PATH` | Extra input for the linker. Repeatable. |
 | `-l<name>` | System library (e.g. `-lm`). Forwarded to cc. |
-| `--target=<triple>` | Cross-compile. Passes `--mtriple=<triple>` to `llc`; selects `$CROSS_CC` or `<triple>-gcc` as linker. Bare-metal triples suppress libc/OpenMP flags. |
+| `--target=<triple>` | Cross-compile. Writes `target triple = "<triple>"` into the IR and passes `--mtriple=<triple>` to both `opt` and `llc`, so the optimizer works with the target's datalayout (pointer width, alignments), not the host's; selects `$CROSS_CC` or `<triple>-gcc` as linker. Bare-metal triples suppress libc/OpenMP flags. |
 | `--no-std` | Omit libc headers from C prelude. Auto-activated for bare-metal triples. |
 
 **Environment variables**: `CC`, `LLC`, `OPT`, `CROSS_CC` (cross-linker override), `QEMU_<ARCH>` (QEMU binary override).
@@ -205,7 +205,13 @@ vanic emit hello.vani --backend=c --no-std  # C with bare-metal prelude
 vanic emit hello.vani -o hello.ll           # LLVM IR to file
 vanic emit hello.vani --backend=c -o hello.c
 vanic emit hello.vani --big-o               # prepend Big-O annotations
+vanic emit kernel.vani --target=armv6-none-eabi -o kernel.ll  # IR for a cross target
 ```
+
+With `--target=<triple>` the LLVM IR starts with a `target triple` line, so
+your own `opt`/`llc` pipeline gets the target's datalayout automatically --
+on a 32-bit target that is what lets `opt` prove vāṇī's overflow checks on
+address arithmetic dead. Without it the IR carries no triple (host-portable).
 
 `vanic emit-c` is a legacy alias that forces `--backend=c`.
 

@@ -2075,6 +2075,9 @@ fn run() -> Result<ExitCode, String> {
             let file = required_file(&args, 2, &cmd_name)?;
             // Pre-scan for --no-std and --target before parse_emit_args
             // (which handles the remaining positional flags).
+            let emit_target: Option<String> = args[3..]
+                .iter()
+                .find_map(|a| a.strip_prefix("--target=").map(|t| t.to_string()));
             let no_std = args[3..].iter().any(|a| a == "--no-std")
                 || args[3..].iter().any(|a| {
                     if let Some(t) = a.strip_prefix("--target=") {
@@ -2128,7 +2131,7 @@ fn run() -> Result<ExitCode, String> {
                         emit_c_via_ssa(&checked.ir)
                     }
                 }
-                BackendKind::Llvm => emit_llvm_via_ssa(&checked.ir),
+                BackendKind::Llvm => with_target_triple(emit_llvm_via_ssa(&checked.ir), emit_target.as_deref()),
             };
             // User-direction item (2026-06-08): Big-O comment
             // block prepended to the emitted artifact when the
@@ -4783,7 +4786,7 @@ fn build_program_llvm(
 ) -> Result<ExitCode, String> {
     let checked = compile_path_or_report(path)?;
     vani::backend_llvm::set_target_triple(target.unwrap_or(""));
-    let ll = emit_llvm_via_ssa(&checked.ir);
+    let ll = with_target_triple(emit_llvm_via_ssa(&checked.ir), target);
     let stem = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -5297,6 +5300,25 @@ fn compile_runtime_helper_cached(
     ok
 }
 
+/// Puts a `target triple` line into emitted LLVM IR for a cross target
+/// (`--target=<triple>`). Without it, `opt`/`llc` run on the IR use the
+/// HOST's datalayout unless told the triple separately -- 64-bit pointers
+/// on an x86-64 host, so on a 32-bit target every overflow check on
+/// pointer arithmetic (`ptrtoint` to i64) stays unprovable. With the line,
+/// both tools derive the target's own datalayout. Host builds (None) are
+/// unchanged: no triple, so the .ll stays portable.
+fn with_target_triple(ll: String, target: Option<&str>) -> String {
+    let Some(triple) = target else { return ll };
+    if triple.is_empty() || ll.contains("\ntarget triple = ") || ll.starts_with("target triple = ") {
+        return ll;
+    }
+    let line = format!("target triple = \"{}\"\n", triple);
+    match ll.find('\n') {
+        Some(nl) if ll.starts_with("; ModuleID") => format!("{}{}{}", &ll[..=nl], line, &ll[nl + 1..]),
+        _ => format!("{}{}", line, ll),
+    }
+}
+
 /// Arguments for `opt` in `vanic build`: the optimization level, the
 /// target triple for cross builds, and the CPU. The triple matters for
 /// correctness, not only speed: vanic's IR carries no `target datalayout`,
@@ -5573,6 +5595,16 @@ fn temp_paths(source_path: &Path) -> (PathBuf, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emitted_ir_carries_cross_target_triple() {
+        let ll = "; ModuleID = 'intent'\ndeclare i32 @putchar(i32)\n".to_string();
+        let out = with_target_triple(ll.clone(), Some("armv6-none-eabi"));
+        assert_eq!(out, "; ModuleID = 'intent'\ntarget triple = \"armv6-none-eabi\"\ndeclare i32 @putchar(i32)\n");
+        // host build: unchanged; and never a second triple line
+        assert_eq!(with_target_triple(ll.clone(), None), ll);
+        assert_eq!(with_target_triple(out.clone(), Some("armv6-none-eabi")), out);
+    }
 
     #[test]
     fn opt_gets_cross_target_triple() {

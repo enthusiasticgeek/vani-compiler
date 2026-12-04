@@ -675,7 +675,16 @@ vanic build firmware.vani --target=thumbv7em-none-eabihf --no-std -o firmware.el
 # Cross-compile for AArch64 + QEMU test
 vanic build prog.vani --target=aarch64-unknown-linux-gnu -o prog_arm
 qemu-aarch64-static prog_arm
+
+# LLVM IR for your own opt/llc pipeline (kernels, custom linkers)
+vanic emit kernel.vani --backend=llvm --target=armv6-none-eabi -o kernel.ll
 ```
+
+With `--target`, the emitted IR carries a `target triple` line, so `opt` and
+`llc` use the target's datalayout (pointer width, alignments) instead of the
+host's. This matters for performance on 32-bit targets: vanic's overflow checks
+on address arithmetic can only be proven dead once `opt` knows pointers are
+32 bits. Without `--target`, the IR has no triple and stays host-portable.
 
 Attributes: `#[no_mangle]`, `#[link_section = ".vectors"]`.
 MMIO: `mmio_read_u32(addr)` / `mmio_write_u32(addr, val)` (also u8/u16).
