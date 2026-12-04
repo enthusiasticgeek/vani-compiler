@@ -4878,10 +4878,7 @@ fn build_program_llvm(
     let opt_mcpu: Option<&str> = cpu.or(if target.is_none() { Some("native") } else { None });
     let llc_input = match {
         let mut cmd = Command::new(&opt);
-        cmd.arg("-O3");
-        if let Some(cpu_name) = opt_mcpu {
-            cmd.arg(format!("--mcpu={}", cpu_name));
-        }
+        cmd.args(opt_target_args(target, opt_mcpu));
         cmd.arg("-S")
             .arg(&ll_path)
             .arg("-o")
@@ -5300,6 +5297,23 @@ fn compile_runtime_helper_cached(
     ok
 }
 
+/// Arguments for `opt` in `vanic build`: the optimization level, the
+/// target triple for cross builds, and the CPU. The triple matters for
+/// correctness, not only speed: vanic's IR carries no `target datalayout`,
+/// so without `--mtriple` opt optimizes under the HOST's layout (64-bit
+/// pointers, x86-64 alignments) while llc then lowers for the cross
+/// target. With it, opt adopts the target's datalayout.
+fn opt_target_args(target: Option<&str>, mcpu: Option<&str>) -> Vec<String> {
+    let mut args = vec!["-O3".to_string()];
+    if let Some(triple) = target {
+        args.push(format!("--mtriple={}", triple));
+    }
+    if let Some(cpu_name) = mcpu {
+        args.push(format!("--mcpu={}", cpu_name));
+    }
+    args
+}
+
 /// Returns true for target triples that target bare-metal / no-OS environments.
 /// These triples have no C runtime, no kernel ABI, and cannot be JIT-run on the host.
 ///
@@ -5559,6 +5573,22 @@ fn temp_paths(source_path: &Path) -> (PathBuf, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt_gets_cross_target_triple() {
+        // Cross build: opt must see the target triple, or it optimizes
+        // under the host datalayout (64-bit pointers on x86-64 hosts).
+        assert_eq!(
+            opt_target_args(Some("armv6-none-eabi"), None),
+            vec!["-O3", "--mtriple=armv6-none-eabi"]
+        );
+        assert_eq!(
+            opt_target_args(Some("armv6-none-eabi"), Some("arm1176jzf-s")),
+            vec!["-O3", "--mtriple=armv6-none-eabi", "--mcpu=arm1176jzf-s"]
+        );
+        // Host build: no triple (opt uses the host's), CPU native.
+        assert_eq!(opt_target_args(None, Some("native")), vec!["-O3", "--mcpu=native"]);
+    }
 
     #[test]
     fn bare_metal_triple_detection() {
