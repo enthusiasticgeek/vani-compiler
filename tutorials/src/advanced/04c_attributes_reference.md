@@ -167,6 +167,11 @@ How the estimate is built:
   constant bounds; `break` still works inside it.
 - An `#[inline]` callee is charged its body only, with no call overhead,
   because it is always inlined (see `#[inline]` below).
+- Arithmetic: a checked `+`/`-` costs its operation plus an overflow
+  guard; `wrapping_add`/`wrapping_sub` (2 cycles) and `wrapping_mul` (4)
+  cost the bare operation, since they compile to a single instruction. A
+  counter or timestamp that must wrap (a tick count, a sequence number)
+  is therefore never more expensive written the wrap-safe way.
 
 To see every function's estimate, compile with `VANIC_WCET_DUMP=1`;
 the list goes to stderr:

@@ -51,3 +51,20 @@ fn inline_callee_has_no_call_overhead() {
     let call = "fn w() -> i64 { return 1; }\n#[wcet(cycles=12)]\nfn f() -> i64 { return w(); }\nfn main() -> i64 { return f(); }\n";
     assert!(errors(call).iter().any(|m| m.contains("'f' exceeds")), "{:?}", errors(call));  // inline: 11, call: 16
 }
+
+/// 2026-12-04: wrapping_add/_sub/_mul compile to a bare add/sub/mul, so
+/// they are charged as unchecked arithmetic (2/2/4 cycles), never more
+/// than the checked operator (2 + 3-cycle overflow guard). They used to
+/// fall to the 10-cycle unknown-builtin catch-all, making the wrap-safe
+/// form look twice as expensive and pushing DhruvaOS interrupt handlers
+/// over budget when long-uptime counters were made wrap-safe.
+#[test]
+fn wrapping_arithmetic_costs_no_more_than_checked() {
+    let f = |body: &str, n: u32| format!("#[wcet(cycles={n})]\nfn f(a: u32, b: u32) -> u32 {{ return {body}; }}\nfn main() -> i64 {{ return f(1 as u32, 2 as u32) as i64; }}\n");
+    // checked `+`: 2 + 3 guard + operands + return = 12; wrapping: 9
+    assert!(errors(&f("wrapping_add(a, b)", 9)).is_empty(), "{:?}", errors(&f("wrapping_add(a, b)", 9)));
+    assert!(errors(&f("wrapping_sub(a, b)", 9)).is_empty(), "{:?}", errors(&f("wrapping_sub(a, b)", 9)));
+    assert!(errors(&f("wrapping_mul(a, b)", 11)).is_empty(), "{:?}", errors(&f("wrapping_mul(a, b)", 11)));
+    assert!(errors(&f("a + b", 11)).iter().any(|m| m.contains("'f' exceeds")), "{:?}", errors(&f("a + b", 11)));
+    assert!(errors(&f("a + b", 12)).is_empty(), "{:?}", errors(&f("a + b", 12)));
+}

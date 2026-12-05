@@ -1538,6 +1538,16 @@ fn wcet_builtin_cycles(name: &str) -> u64 {
         | "graph_has_cycle" | "graph_mst_kruskal" | "graph_mst_prim"
         | "graph_astar" | "graph_topo_sort" => 500, // O(V+E) — unbounded but expensive
 
+        // ── Wrapping integer arithmetic ──────────────────────────────
+        // 2026-12-04: both backends emit a bare add/sub/mul (no overflow
+        // guard), so these cost the same as the unchecked binary operator
+        // (`E::Binary` base, guard 0) -- not the 10-cycle unknown-builtin
+        // catch-all, which made the wrap-safe form look twice as expensive
+        // as a checked `+` (5) and pushed interrupt handlers over their
+        // #[wcet] budgets when long-uptime counters were made wrap-safe.
+        "wrapping_add" | "wrapping_sub" => 2,
+        "wrapping_mul" => 4,
+
         // ── Catch-all ─────────────────────────────────────────────────
         _ => 10,
     }

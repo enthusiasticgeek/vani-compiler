@@ -618,7 +618,9 @@ for the full compliance matrix.
 followed into their bodies, a callee with its own `#[wcet]` costs its
 budget, and an `if` (statement or expression) or `match` costs its costliest
 branch. Since 2026-12-01, calls inside `if`/`match`/block *expressions* are
-counted; they used to be charged a flat 5 cycles. A `while` loop is
+counted; they used to be charged a flat 5 cycles. Since 2026-12-04,
+`wrapping_add`/`wrapping_sub`/`wrapping_mul` cost the bare operation (2/2/4
+cycles, no overflow guard), not the 10-cycle unknown-builtin default. A `while` loop is
 unbounded to the model; use a `for` with constant bounds (`break` works).
 An `#[inline]` callee is charged its body only, with no call overhead, because
 every backend always inlines it: `alwaysinline` in LLVM (needs an inlining
