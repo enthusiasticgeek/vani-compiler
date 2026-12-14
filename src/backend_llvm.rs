@@ -5146,7 +5146,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                     "  {} = load {}*, {}** {}\n",
                     data, elt_ty, elt_ty, data_p
                 ));
-                let idx_v = emit_expr(index, ctx, out);
+                let idx_v = emit_index_expr(index, ctx, out);
                 let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                 // BUG-108: bounds-check before the write -- same
                 // gap as the Index read path, but an OOB WRITE is
@@ -5207,7 +5207,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 // spelling instead of panicking. Same
                 // pattern as the Array-Index read path.
                 let elt_ty = llvm_type_string(element);
-                let idx_v = emit_expr(index, ctx, out);
+                let idx_v = emit_index_expr(index, ctx, out);
                 let idx_i64 = if matches!(index.ty, Type::I64 | Type::U64) {
                     idx_v
                 } else {
@@ -18053,7 +18053,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                             out.push_str(&format!("  {} = getelementptr {}, {}* {}, i64 0, i32 0\n", data_p, s_ty, s_ty, addr));
                             let data = ctx.fresh_tmp();
                             out.push_str(&format!("  {} = load i64*, i64** {}\n", data, data_p));
-                            let idx_v = emit_expr(index, ctx, out);
+                            let idx_v = emit_index_expr(index, ctx, out);
                             let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                             // BUG-108: same missing-bounds-check gap
                             // as the general Vec read path below.
@@ -18100,7 +18100,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                             "  {} = load {}*, {}** {}\n",
                             data, elt_ty, elt_ty, data_p
                         ));
-                        let idx_v = emit_expr(index, ctx, out);
+                        let idx_v = emit_index_expr(index, ctx, out);
                         let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                         // BUG-108: bounds-check before the read --
                         // see the `@__intent_bounds_check` def site
@@ -18135,7 +18135,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         // elements render their full
                         // spelling instead of panicking.
                         let elt_ty = llvm_type_string(element);
-                        let idx_v = emit_expr(index, ctx, out);
+                        let idx_v = emit_index_expr(index, ctx, out);
                         // The checker emits i64/u64/etc indices; LLVM
                         // GEP wants i64. If it's narrower, widen.
                         let idx_i64 = if matches!(index.ty, Type::I64 | Type::U64) {
@@ -18186,7 +18186,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     let agg = llvm_type_string(array.ty.deref());
                     let elt_ty = llvm_type_string(&element);
                     let base_addr = emit_lvalue_addr(array, ctx, out);
-                    let idx_v = emit_expr(index, ctx, out);
+                    let idx_v = emit_index_expr(index, ctx, out);
                     let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                     // BUG-149: array-typed struct-field reads
                     // (`t.data[i]`) had no bounds check either --
@@ -18267,7 +18267,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         ));
                         let data = ctx.fresh_tmp();
                         out.push_str(&format!("  {} = load i64*, i64** {}\n", data, data_p));
-                        let idx_v = emit_expr(index, ctx, out);
+                        let idx_v = emit_index_expr(index, ctx, out);
                         let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                         let bool_len_p = ctx.fresh_tmp();
                         out.push_str(&format!(
@@ -18306,7 +18306,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         "  {} = load {}*, {}** {}\n",
                         data, elt_ty, elt_ty, data_p
                     ));
-                    let idx_v = emit_expr(index, ctx, out);
+                    let idx_v = emit_index_expr(index, ctx, out);
                     let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                     // BUG-163 (2026-08-10): this arm (a struct-FIELD-
                     // based, non-bool Vec<T> read, e.g. `h.xs[h.i]`)
@@ -18356,7 +18356,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     let agg = llvm_type_string(array.ty.deref());
                     let elt_ty = llvm_type_string(&element);
                     let base_ptr = emit_expr(array, ctx, out);
-                    let idx_v = emit_expr(index, ctx, out);
+                    let idx_v = emit_index_expr(index, ctx, out);
                     let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
                     out.push_str(&format!(
                         "  call void @__intent_bounds_check(i64 {}, i64 {})\n",
@@ -18599,7 +18599,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 data, elt_ll, elt_ll, data_ptr
             ));
             // Index into data[i].
-            let idx_v = emit_expr(index, ctx, out);
+            let idx_v = emit_index_expr(index, ctx, out);
             let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
             // BUG-108: same missing-bounds-check gap as the plain
             // Index read/write paths -- `mut ref vec[i]` (e.g. as
@@ -20367,6 +20367,62 @@ fn widen_int_to_64(
 
 /// Convenience wrapper for the GEP-index case: dispatches signed vs
 /// unsigned widening based on the index type.
+/// Index operands of a bounds-checked array/Vec access (2026-12-13).
+///
+/// `e + c` and `e - c` with `e: i64` and integer literals `c >= 0` (summed
+/// along a chain, < 2^40) are emitted as plain (wrapping) `add`/`sub`
+/// instead of the overflow-checked form. Sound because every caller follows
+/// the index with `@__intent_bounds_check(idx, len)` (an unsigned
+/// `idx < len`, len < 2^62): an overflow upward wraps to a negative value,
+/// one downward to a value >= 2^63 - 2^40 -- both fail the check, so an
+/// out-of-range index still traps (with the bounds message rather than the
+/// overflow one). On a 32-bit target the checked 64-bit add cost ~5
+/// instructions and a branch per access; `st[b + 16]`-style table code was
+/// dominated by it (vani-sbc's unrolled filterbanks on the Pi 1).
+/// Unsigned indices keep the checked form: a u64 wrap lands in [0, c),
+/// which could be in range.
+fn emit_index_expr(index: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
+    if let Some(v) = emit_index_affine(index, 0, ctx, out) {
+        return v;
+    }
+    emit_expr(index, ctx, out)
+}
+
+/// `budget`: literal magnitude already spent on the enclosing chain.
+fn emit_index_affine(index: &TypedExpr, budget: i128, ctx: &mut FnCtx, out: &mut String) -> Option<String> {
+    const LIMIT: i128 = 1 << 40;
+    if index.ty != Type::I64 {
+        return None;
+    }
+    let TypedExprKind::Binary { op, left, right, .. } = &index.kind else { return None };
+    if !matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+        return None;
+    }
+    let lit = |e: &TypedExpr| -> Option<i128> {
+        if let TypedExprKind::Int(c) = &e.kind { if *c >= 0 { return Some(*c); } }
+        None
+    };
+    // e + c, e - c, c + e (never c - e: that negates e)
+    let (expr, c) = if let Some(c) = lit(right) {
+        (left.as_ref(), c)
+    } else if matches!(op, BinaryOp::Add) {
+        if let Some(c) = lit(left) { (right.as_ref(), c) } else { return None }
+    } else {
+        return None;
+    };
+    if expr.ty != Type::I64 || budget + c >= LIMIT {
+        return None;
+    }
+    let inner = match emit_index_affine(expr, budget + c, ctx, out) {
+        Some(v) => v,
+        None => emit_expr(expr, ctx, out),
+    };
+    let dest = ctx.fresh_tmp();
+    let opname = if matches!(op, BinaryOp::Add) { "add" } else { "sub" };
+    out.push_str(&format!("  {} = {} i64 {}, {}\n", dest, opname, inner, c));
+    Some(dest)
+}
+
 fn widen_index_to_64(value: &str, ty: &Type, ctx: &mut FnCtx, out: &mut String) -> String {
     widen_int_to_64(value, ty, ctx, out, ty.is_signed_integer())
 }
