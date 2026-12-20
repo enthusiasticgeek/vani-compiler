@@ -272,6 +272,18 @@ The standard library ships affine-first containers across four complexity tiers.
 
 ---
 
+## Real-world examples
+
+Two complete projects written in vāṇī show the language at full scale,
+beyond the examples in this repo:
+
+| Project | What it shows |
+|---------|---------------|
+| [DhruvaOS](https://github.com/enthusiasticgeek/dhruvaos) | A real-time operating system for the Raspberry Pi 1 Model B, all in vāṇī apart from a few assembly primitives. It has a preemptive priority scheduler, A/B signed kernel updates over UART and WiFi, USB WiFi (WPA2) and Ethernet, a TCP/IP stack with TLS 1.3 and SSH, Bluetooth LE and A2DP, and HDMI. It is built with `--no-std` through the LLVM backend, uses `#[bounded_stack]` and `#[mmio]`, and is tested under QEMU and on real hardware. |
+| [DharaFS](https://github.com/enthusiasticgeek/dharafs) | A kernel-agnostic, power-loss-safe, log-structured filesystem published as a kosh package. It has permissions, snapshots, BCH ECC, wear levelling, and optional ChaCha20-Poly1305 encryption, with host test suites run through `vanic run --backend=c`. DhruvaOS uses it on real SD cards. |
+
+---
+
 ## Key docs
 
 | Document | Contents |
