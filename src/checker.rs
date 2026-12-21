@@ -39509,6 +39509,96 @@ fn expr_mentions_versioned(expr: &Expr, name: &str) -> bool {
     }
 }
 
+/// Every name `expr_mentions_versioned(expr, name)` would answer true for,
+/// in one walk: each variable's own name and its base before the last `#`.
+/// `None` when the expression holds a node whose answer comes from another
+/// rule (a while-loop body goes through `stmt_mentions_var`); the caller
+/// then asks `expr_mentions_versioned` per name, as before.
+fn collect_versioned_mentions<'a>(expr: &'a Expr, out: &mut std::collections::HashSet<&'a str>) -> bool {
+    fn add<'a>(n: &'a str, out: &mut std::collections::HashSet<&'a str>) {
+        out.insert(n);
+        if let Some((base, _)) = n.rsplit_once('#') {
+            out.insert(base);
+        }
+    }
+    match &expr.kind {
+        ExprKind::Var(n) => { add(n, out); true }
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => collect_versioned_mentions(expr, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_versioned_mentions(left, out) && collect_versioned_mentions(right, out)
+        }
+        ExprKind::Call { args, .. } | ExprKind::TaskSpawnCall { args, .. } => {
+            args.iter().all(|a| collect_versioned_mentions(a, out))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_versioned_mentions(receiver, out) && args.iter().all(|a| collect_versioned_mentions(a, out))
+        }
+        ExprKind::ArrayLit { elements } | ExprKind::Tuple(elements) => {
+            elements.iter().all(|e| collect_versioned_mentions(e, out))
+        }
+        ExprKind::Index { array, index } => {
+            collect_versioned_mentions(array, out) && collect_versioned_mentions(index, out)
+        }
+        ExprKind::Len { array } => collect_versioned_mentions(array, out),
+        ExprKind::Ref { inner } | ExprKind::RefMut { inner } | ExprKind::Try { inner } => {
+            collect_versioned_mentions(inner, out)
+        }
+        ExprKind::TupleAccess { tuple, .. } => collect_versioned_mentions(tuple, out),
+        ExprKind::StructLit { fields, .. } => fields.iter().all(|(_, e)| collect_versioned_mentions(e, out)),
+        ExprKind::FieldAccess { object, .. } => collect_versioned_mentions(object, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_versioned_mentions(scrutinee, out)
+                && arms.iter().all(|a| {
+                    collect_versioned_mentions(&a.body, out)
+                        && a.guard.as_ref().map_or(true, |g| collect_versioned_mentions(g, out))
+                })
+        }
+        ExprKind::IfExpr { cond, then_value, else_value } => {
+            collect_versioned_mentions(cond, out)
+                && collect_versioned_mentions(then_value, out)
+                && collect_versioned_mentions(else_value, out)
+        }
+        ExprKind::Block { stmts, tail } => {
+            stmts.iter().all(|s| match s {
+                Stmt::Let { expr, .. } => collect_versioned_mentions(expr, out),
+                _ => true,
+            }) && collect_versioned_mentions(tail, out)
+        }
+        ExprKind::Forall { var, body, .. } => {
+            // the bound variable itself is not a mention (but its versioned
+            // forms are: expr_mentions_versioned only excludes `var` exactly)
+            let mut inner = std::collections::HashSet::new();
+            let ok = collect_versioned_mentions(body, &mut inner);
+            inner.remove(var.as_str());
+            out.extend(inner);
+            ok
+        }
+        ExprKind::IndirectCall { callee, args } => {
+            collect_versioned_mentions(callee, out) && args.iter().all(|a| collect_versioned_mentions(a, out))
+        }
+        ExprKind::TaskJoinExpr { name: n, .. } => { add(n, out); true }
+        ExprKind::WhileLoop { .. } | ExprKind::AnonFn { .. } => false,
+    }
+}
+
+/// The variables of `vars` that `expr` mentions (expr_mentions_versioned's
+/// rule), with one walk of `expr` instead of one per variable. `var_set`
+/// is `vars`' names: the fact's own (few) names are looked up in it, never
+/// the whole variable list scanned per fact (it holds every global too).
+fn mentioned_vars<'v, 'e>(
+    expr: &'e Expr,
+    vars: &'v [(String, Type)],
+    var_set: &std::collections::HashMap<&'v str, ()>,
+) -> Vec<&'v str> {
+    let mut names: std::collections::HashSet<&'e str> = std::collections::HashSet::new();
+    if collect_versioned_mentions(expr, &mut names) {
+        names.iter().filter_map(|n| var_set.get_key_value(*n).map(|(k, _)| *k)).collect()
+    } else {
+        vars.iter().map(|(n, _)| n.as_str()).filter(|n| expr_mentions_versioned(expr, n)).collect()
+    }
+}
+
 fn filter_relevant_facts(
     goal: &Expr,
     facts: Vec<Expr>,
@@ -39527,28 +39617,28 @@ fn filter_relevant_facts(
     // this hidden channel, so pruning them by name closure alone
     // (the actual fix for BUG-227's slow-division-fact problem,
     // e.g. `vani-matrix`'s `mat_inv_3x3`) stays safe.
+    //
+    // 2026-12-21 (compile time): each fact's mentioned variables are
+    // computed once, up front. The fixpoint used to re-walk every fact
+    // once per variable on every pass -- O(passes x facts x vars x size);
+    // on DhruvaOS's large kernel functions (hundreds of bindings in
+    // scope) this one loop was every sampled stack of a 10+ minute
+    // `vanic check`. Same answer: `mentioned_vars` applies the same rule.
     let mut relevant: std::collections::HashSet<&str> = vars
         .iter()
         .filter(|(_, ty)| matches!(ty.deref(), Type::Vec(_) | Type::Array { .. }))
         .map(|(n, _)| n.as_str())
         .collect();
-    relevant.extend(
-        vars.iter()
-            .map(|(n, _)| n.as_str())
-            .filter(|n| expr_mentions_versioned(goal, n)),
-    );
+    let var_set: std::collections::HashMap<&str, ()> = vars.iter().map(|(n, _)| (n.as_str(), ())).collect();
+    relevant.extend(mentioned_vars(goal, vars, &var_set));
+    let mentions: Vec<Vec<&str>> = facts.iter().map(|f| mentioned_vars(f, vars, &var_set)).collect();
     let mut kept = vec![false; facts.len()];
     loop {
         let mut changed = false;
-        for (i, f) in facts.iter().enumerate() {
+        for (i, mentioned) in mentions.iter().enumerate() {
             if kept[i] {
                 continue;
             }
-            let mentioned: Vec<&str> = vars
-                .iter()
-                .map(|(n, _)| n.as_str())
-                .filter(|n| expr_mentions_versioned(f, n))
-                .collect();
             if mentioned.iter().any(|n| relevant.contains(n)) {
                 kept[i] = true;
                 changed = true;
@@ -43714,5 +43804,45 @@ fn check_simd512_builtin(
             )
         }
         _ => unreachable!("check_simd512_builtin: unexpected name {}", name),
+    }
+}
+
+#[cfg(test)]
+mod fact_filter_tests {
+    // 2026-12-21: filter_relevant_facts now asks each fact once for the
+    // variables it mentions (collect_versioned_mentions + mentioned_vars)
+    // instead of walking it once per variable. The answers must be exactly
+    // expr_mentions_versioned's, including versioned names (`xs#3` mentions
+    // `xs`) and a forall's bound variable (not a mention).
+    use super::*;
+    use crate::span::Span;
+
+    fn e(kind: ExprKind) -> Expr { Expr { kind, span: Span::default() } }
+    fn v(n: &str) -> Expr { e(ExprKind::Var(n.to_string())) }
+    fn bin(l: Expr, r: Expr) -> Expr {
+        e(ExprKind::Binary { op: crate::ast::BinaryOp::Add, left: Box::new(l), right: Box::new(r) })
+    }
+
+    #[test]
+    fn mentioned_vars_matches_per_variable_walk() {
+        let names = ["xs", "i", "n", "k", "xs#3", "unused"];
+        let vars: Vec<(String, Type)> = names.iter().map(|n| (n.to_string(), Type::I64)).collect();
+        let var_set: std::collections::HashMap<&str, ()> = vars.iter().map(|(n, _)| (n.as_str(), ())).collect();
+        let exprs = vec![
+            v("i"),
+            v("xs#3"),
+            bin(v("xs#4"), e(ExprKind::Int(1))),
+            e(ExprKind::Forall { var: "k".to_string(), ty: Type::I64, body: Box::new(bin(v("k"), v("n"))) }),
+            e(ExprKind::Forall { var: "k".to_string(), ty: Type::I64, body: Box::new(bin(v("k#2"), v("i"))) }),
+            e(ExprKind::Index { array: Box::new(v("xs#7")), index: Box::new(v("i#1")) }),
+            e(ExprKind::Int(5)),
+        ];
+        for ex in &exprs {
+            let mut fast = mentioned_vars(ex, &vars, &var_set);
+            fast.sort();
+            let mut slow: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).filter(|n| expr_mentions_versioned(ex, n)).collect();
+            slow.sort();
+            assert_eq!(fast, slow, "for {:?}", ex.kind);
+        }
     }
 }
