@@ -2549,6 +2549,8 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
         emit_intent_skiplist_i64_helpers_llvm(&mut out, has_option_i64);
     }
 
+    let sret_fns = compute_sret_fns(program);
+    LLVM_SRET_FNS.with(|r| *r.borrow_mut() = sret_fns);
     for function in &program.functions {
         emit_function(function, &assert_idx, &print_idx, &mut out);
         out.push('\n');
@@ -2599,6 +2601,201 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
 /// for a pointer and the integer the vani definition takes share a
 /// register).
 /// Symbol of a `static` storage block (internal linkage).
+thread_local! {
+    /// Functions whose array return goes through a caller-provided slot
+    /// (`sret`) instead of a first-class `[N x T]` value. See
+    /// `compute_sret_fns`.
+    static LLVM_SRET_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn is_sret_fn(name: &str) -> bool {
+    LLVM_SRET_FNS.with(|r| r.borrow().contains(name))
+}
+
+/// 2026-12-23 (DhruvaOS stack overflows): an array-returning function
+/// used to be emitted as `define [N x T] @f(...)`, its result passed
+/// around as a first-class aggregate value (`call [N x T]`, `ret [N x T]`,
+/// whole-array `load`/`store`). LLVM's instruction selection splits such
+/// a value into N scalars -- one `extractvalue`/`insertvalue` and a spill
+/// slot per element -- so a function handling a 1 KB array got a 5-6 KB
+/// frame (DhruvaOS's DHCP readers: ~12 KB per lookup, overflowing a 12 KB
+/// task stack) and N instructions per copy. Now such a function takes a
+/// pointer to the caller's slot (`sret`) and copies with `llvm.memcpy`;
+/// a `let x = f(...)` / `return f(...)` hands its own slot straight down.
+///
+/// Only functions reached exclusively by direct calls get the new
+/// signature: not extern / `#[no_mangle]` (a foreign ABI), not taken
+/// as a value (`FnRef`), not spawned as a task by name, not an
+/// interface method (vtable trampolines call it with the old signature),
+/// not a hoisted closure body. Those keep the aggregate return.
+fn compute_sret_fns(program: &TypedProgram) -> std::collections::HashSet<String> {
+    let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in &program.functions {
+        for st in &f.body {
+            sret_walk_stmt(st, &mut excluded);
+        }
+        for r in &f.requires {
+            sret_walk_expr(r, &mut excluded);
+        }
+    }
+    for iface in crate::ast::all_iface_names() {
+        if let Some(methods) = crate::ast::iface_methods_for(&iface) {
+            for type_name in crate::ast::impls_for_iface(&iface) {
+                for (method_name, _, _) in methods.iter() {
+                    excluded.insert(format!("{}_{}", type_name, method_name));
+                }
+            }
+        }
+    }
+    crate::ast::CLOSURE_MAKE_REGISTRY.with(|r| {
+        for (_, v) in r.borrow().iter() {
+            excluded.insert(v.0.clone());
+        }
+    });
+    let mut set = std::collections::HashSet::new();
+    for f in &program.functions {
+        if f.is_extern || f.no_mangle || excluded.contains(&f.name) {
+            continue;
+        }
+        if matches!(f.return_type, Type::Array { .. }) {
+            set.insert(f.name.clone());
+        }
+    }
+    set
+}
+
+/// Every function named other than as a direct `Call` callee. Exhaustive
+/// on purpose (no `_` arm): a new IR variant must decide here whether it
+/// can carry a function reference.
+fn sret_walk_stmt(st: &TypedStmt, ex: &mut std::collections::HashSet<String>) {
+    match st {
+        TypedStmt::Let { expr, .. }
+        | TypedStmt::Reassign { expr, .. }
+        | TypedStmt::Discard { expr }
+        | TypedStmt::Return { expr }
+        | TypedStmt::Assert { expr, .. }
+        | TypedStmt::Prove { expr } => sret_walk_expr(expr, ex),
+        TypedStmt::Print { items } | TypedStmt::EPrint { items } => {
+            for it in items {
+                if let crate::ir::TypedPrintItem::Expr(e, _) = it {
+                    sret_walk_expr(e, ex);
+                }
+            }
+        }
+        TypedStmt::If { cond, then_body, else_body } => {
+            sret_walk_expr(cond, ex);
+            then_body.iter().for_each(|s| sret_walk_stmt(s, ex));
+            else_body.iter().for_each(|s| sret_walk_stmt(s, ex));
+        }
+        TypedStmt::While { cond, body, .. } => {
+            sret_walk_expr(cond, ex);
+            body.iter().for_each(|s| sret_walk_stmt(s, ex));
+        }
+        TypedStmt::IndexAssign { index, value, .. } => {
+            sret_walk_expr(index, ex);
+            sret_walk_expr(value, ex);
+        }
+        TypedStmt::FieldAssign { object, value, .. } => {
+            sret_walk_expr(object, ex);
+            sret_walk_expr(value, ex);
+        }
+        TypedStmt::For { start, end, step, body, .. } => {
+            sret_walk_expr(start, ex);
+            sret_walk_expr(end, ex);
+            sret_walk_expr(step, ex);
+            body.iter().for_each(|s| sret_walk_stmt(s, ex));
+        }
+        TypedStmt::ForIter { body, .. }
+        | TypedStmt::TaskSpawn { body, .. }
+        | TypedStmt::UnsafeBlock { body, .. } => body.iter().for_each(|s| sret_walk_stmt(s, ex)),
+        TypedStmt::Drop { .. }
+        | TypedStmt::Break { .. }
+        | TypedStmt::Continue { .. }
+        | TypedStmt::TaskJoin { .. }
+        | TypedStmt::Detach { .. }
+        | TypedStmt::Cancel { .. }
+        | TypedStmt::ForIterShallowFree { .. } => {}
+    }
+}
+fn sret_walk_expr(e: &TypedExpr, ex: &mut std::collections::HashSet<String>) {
+    match &e.kind {
+        TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Var(_)
+        | TypedExprKind::Ref { .. }
+        | TypedExprKind::RefMut { .. }
+        | TypedExprKind::RefField { .. }
+        | TypedExprKind::RefMutField { .. }
+        | TypedExprKind::EnumVariant { .. }
+        | TypedExprKind::TaskJoinExpr { .. } => {}
+        TypedExprKind::FnRef { name, .. } => {
+            ex.insert(name.clone());
+        }
+        TypedExprKind::TaskSpawnCall { callee, args, .. } => {
+            ex.insert(callee.clone());
+            args.iter().for_each(|a| sret_walk_expr(a, ex));
+        }
+        TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Cast { expr, .. } => sret_walk_expr(expr, ex),
+        TypedExprKind::Binary { left, right, .. } => {
+            sret_walk_expr(left, ex);
+            sret_walk_expr(right, ex);
+        }
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::ArrayLit { elements: args }
+        | TypedExprKind::Tuple { elements: args } => args.iter().for_each(|a| sret_walk_expr(a, ex)),
+        TypedExprKind::Index { array, index, .. } => {
+            sret_walk_expr(array, ex);
+            sret_walk_expr(index, ex);
+        }
+        TypedExprKind::Len { array, .. } => sret_walk_expr(array, ex),
+        TypedExprKind::RefMutIndex { index, .. } => sret_walk_expr(index, ex),
+        TypedExprKind::CallIndirect { callee, args } => {
+            sret_walk_expr(callee, ex);
+            args.iter().for_each(|a| sret_walk_expr(a, ex));
+        }
+        TypedExprKind::TupleAccess { tuple, .. } => sret_walk_expr(tuple, ex),
+        TypedExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, v)| sret_walk_expr(v, ex)),
+        TypedExprKind::FieldAccess { object, .. } => sret_walk_expr(object, ex),
+        TypedExprKind::EnumVariantWithPayload { payload, .. } => sret_walk_expr(payload, ex),
+        TypedExprKind::Match { scrutinee, arms } => {
+            sret_walk_expr(scrutinee, ex);
+            arms.iter().for_each(|a| sret_walk_expr(&a.body, ex));
+        }
+        TypedExprKind::IfExpr { cond, then_value, else_value } => {
+            sret_walk_expr(cond, ex);
+            sret_walk_expr(then_value, ex);
+            sret_walk_expr(else_value, ex);
+        }
+        TypedExprKind::DynCoerce { value, .. } => sret_walk_expr(value, ex),
+        TypedExprKind::DynDispatch { receiver, args, .. } => {
+            sret_walk_expr(receiver, ex);
+            args.iter().for_each(|a| sret_walk_expr(a, ex));
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            stmts.iter().for_each(|s| sret_walk_stmt(s, ex));
+            sret_walk_expr(tail, ex);
+        }
+        TypedExprKind::Forall { body, .. } => sret_walk_expr(body, ex),
+    }
+}
+
+/// `llvm.memcpy` of one whole `agg`-typed object from `src` to `dst`
+/// (both `agg*`); the size is a constant expression.
+fn emit_agg_memcpy(agg: &str, dst: &str, src: &str, ctx: &mut FnCtx, out: &mut String) {
+    let d = ctx.fresh_tmp();
+    let sp = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = bitcast {}* {} to i8*\n", d, agg, dst));
+    out.push_str(&format!("  {} = bitcast {}* {} to i8*\n", sp, agg, src));
+    out.push_str(&format!(
+        "  call void @llvm.memcpy.p0i8.p0i8.i64(i8* {}, i8* {}, i64 ptrtoint ({}* getelementptr ({}, {}* null, i32 1) to i64), i1 false)\n",
+        d, sp, agg, agg, agg
+    ));
+}
+
 thread_local! {
     /// `#[no_mangle] static` names: emitted as global symbols named exactly NAME.
     static LLVM_EXPORTED_STATICS: std::cell::RefCell<std::collections::HashSet<String>> =
@@ -2755,9 +2952,14 @@ fn emit_function(
     let section_suffix = function.link_section.as_ref()
         .map(|s| format!(" section \"{}\"", s))
         .unwrap_or_default();
-    out.push_str(&format!("define {} {}(", ret_ty, llvm_sym));
+    let sret = is_sret_fn(&function.name);
+    if sret {
+        out.push_str(&format!("define void {}({}* noalias sret({}) %__sret", llvm_sym, ret_ty, ret_ty));
+    } else {
+        out.push_str(&format!("define {} {}(", ret_ty, llvm_sym));
+    }
     for (i, param) in function.params.iter().enumerate() {
-        if i > 0 {
+        if i > 0 || sret {
             out.push_str(", ");
         }
         out.push_str(&format!(
@@ -2782,6 +2984,9 @@ fn emit_function(
     out.push_str("entry:\n");
 
     let mut ctx = FnCtx::new(assert_msg_indices, print_str_indices);
+    if sret {
+        ctx.sret_ty = Some(ret_ty.clone());
+    }
     // BUG-51: qualify every outlined-fn symbol this function emits
     // (parallel-for / task-block / task-spawn) with the function's own
     // name so two different functions never collide on `..._0`.
@@ -2903,7 +3108,11 @@ fn emit_function(
     // return so the IR validates. The checker forbids missing
     // returns, so this is only a safety net.
     if !ctx.terminated {
-        out.push_str(&format!("  ret {} zeroinitializer\n", ret_ty));
+        if sret {
+            out.push_str("  ret void\n");
+        } else {
+            out.push_str(&format!("  ret {} zeroinitializer\n", ret_ty));
+        }
     }
     out.push_str("}\n");
     // Append any parallel-for-outlined helper functions defined
@@ -2997,6 +3206,15 @@ struct FnCtx<'a> {
     /// instead of `alloca_preamble`. Set for outlined parallel-for functions
     /// where `emit_function`'s two-pass flush is not used.
     skip_alloca_hoisting: bool,
+    /// The function returns its array through `%__sret` (compute_sret_fns):
+    /// the `[N x T]` type.
+    sret_ty: Option<String>,
+    /// A `let` / `return` offering its own slot to the call it is about
+    /// to evaluate (taken at the top of that call's arm, before any
+    /// argument is evaluated, so a nested call never sees it).
+    sret_dest_override: Option<String>,
+    /// The call wrote its result into `sret_dest_override`'s slot.
+    sret_consumed: bool,
     /// Set when the enclosing function carries `#[vectorize]`. Forces
     /// `!llvm.loop.vectorize.enable i1 true` on every while-loop in
     /// this function, including loops LLVM's cost model would normally
@@ -3037,6 +3255,9 @@ impl<'a> FnCtx<'a> {
             loop_meta_buf: String::new(),
             alloca_preamble: String::new(),
             skip_alloca_hoisting: false,
+            sret_ty: None,
+            sret_dest_override: None,
+            sret_consumed: false,
             force_vectorize: false,
         }
     }
@@ -3057,6 +3278,48 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
         return;
     }
     match stmt {
+        TypedStmt::Return { expr } if ctx.sret_ty.is_some() => {
+            // the result goes into the caller's slot (see compute_sret_fns)
+            let agg = ctx.sret_ty.clone().unwrap();
+            let local_addr = if let TypedExprKind::Var(n) = &expr.kind {
+                ctx.locals.get(n).map(|(_, a)| a.clone()).filter(|a| a.ends_with(".addr"))
+            } else {
+                None
+            };
+            let already_there = if let TypedExprKind::Var(n) = &expr.kind {
+                ctx.locals.get(n).map(|(_, a)| a == "%__sret").unwrap_or(false)
+            } else {
+                false
+            };
+            if already_there {
+                // written straight into the caller's slot (return temporary)
+            } else if let Some(src) = local_addr {
+                emit_agg_memcpy(&agg, "%__sret", &src, ctx, out);
+            } else {
+                let direct = matches!(&expr.kind, TypedExprKind::Call { name, .. } if is_sret_fn(name));
+                if direct {
+                    ctx.sret_dest_override = Some("%__sret".to_string());
+                    ctx.sret_consumed = false;
+                }
+                let v = emit_expr(expr, ctx, out);
+                let consumed = ctx.sret_consumed;
+                ctx.sret_dest_override = None;
+                ctx.sret_consumed = false;
+                if !consumed {
+                    out.push_str(&format!("  store {} {}, {}* %__sret\n", agg, v, agg));
+                }
+            }
+            if let Some(fn_name) = ctx.bounded_fn_name.clone() {
+                let counter = format!("@__intent_depth_{}", fn_name);
+                let pre = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = load i32, i32* {}\n", pre, counter));
+                let dec = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = sub i32 {}, 1\n", dec, pre));
+                out.push_str(&format!("  store i32 {}, i32* {}\n", dec, counter));
+            }
+            out.push_str("  ret void\n");
+            ctx.terminated = true;
+        }
         TypedStmt::Return { expr } => {
             let v = emit_expr(expr, ctx, out);
             // Closure #289 tree-LLVM: decrement bounded-fn
@@ -3123,6 +3386,42 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 return;
             }
             if let Type::Array { element, length } = ty {
+                // The checker's return temporary (`let __intent_ret_N = x;
+                // <drops>; return __intent_ret_N`, checker.rs) copying a
+                // plain local array: name x's own slot instead of a second
+                // N-byte slot + copy. Safe: x is either moved into it (never
+                // dropped or used again) or a copyable array (no drop), and
+                // nothing between the temporary and the return writes it.
+                // In a function returning through `%__sret`, the return
+                // temporary of `return f(...)` IS the caller's slot: f
+                // writes its result there directly and the return copies
+                // nothing.
+                if name.starts_with("__intent_ret_") && ctx.sret_ty.is_some()
+                    && matches!(&expr.kind, TypedExprKind::Call { name: cn, .. } if is_sret_fn(cn))
+                {
+                    ctx.sret_dest_override = Some("%__sret".to_string());
+                    ctx.sret_consumed = false;
+                    let v = emit_expr(expr, ctx, out);
+                    let consumed = ctx.sret_consumed;
+                    ctx.sret_dest_override = None;
+                    ctx.sret_consumed = false;
+                    if !consumed {
+                        let agg = llvm_type_string(ty);
+                        out.push_str(&format!("  store {} {}, {}* %__sret\n", agg, v, agg));
+                    }
+                    ctx.locals.insert(name.clone(), (ty.clone(), "%__sret".to_string()));
+                    return;
+                }
+                if name.starts_with("__intent_ret_") {
+                    if let TypedExprKind::Var(src) = &expr.kind {
+                        if let Some((_, src_addr)) = ctx.locals.get(src).cloned() {
+                            if src_addr.ends_with(".addr") {
+                                ctx.locals.insert(name.clone(), (ty.clone(), src_addr));
+                                return;
+                            }
+                        }
+                    }
+                }
                 let agg = llvm_type_string(ty);
                 let addr = format!("%{}.addr", llvm_mangle_ident(name));
                 if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
@@ -3146,41 +3445,43 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                         out.push_str(&format!("  store {} {}, {}* {}\n", elt_ty, v, elt_ty, p));
                     }
                 } else if let TypedExprKind::Var(src) = &expr.kind {
-                    // `let ys: [T;N] = xs;` — copy the source
-                    // array into the new alloca. LLVM accepts a
-                    // whole-array load/store, which the optimizer
-                    // lowers to a memcpy. The C backend uses the
-                    // matching `memcpy(v_ys, v_xs, sizeof(v_ys))`.
+                    // `let ys: [T;N] = xs;` — copy the source array into
+                    // the new alloca with llvm.memcpy (a whole-array
+                    // load/store pair became one scalar per element at
+                    // instruction selection: see compute_sret_fns).
                     let src_addr = ctx.locals.get(src)
                         .map(|(_, a)| a.clone())
                         .unwrap_or_else(|| unreachable!(
                             "checker: array let copies from undeclared binding '{}'",
                             src
                         ));
-                    let tmp = ctx.fresh_tmp();
-                    out.push_str(&format!(
-                        "  {} = load {}, {}* {}\n",
-                        tmp, agg, agg, src_addr
-                    ));
-                    out.push_str(&format!(
-                        "  store {} {}, {}* {}\n",
-                        agg, tmp, agg, addr
-                    ));
+                    if src_addr.ends_with(".addr") {
+                        emit_agg_memcpy(&agg, &addr, &src_addr, ctx, out);
+                    } else {
+                        let tmp = ctx.fresh_tmp();
+                        out.push_str(&format!("  {} = load {}, {}* {}\n", tmp, agg, agg, src_addr));
+                        out.push_str(&format!("  store {} {}, {}* {}\n", agg, tmp, agg, addr));
+                    }
                 } else {
-                    // Closure #239 extension: arrays can now
-                    // come from a Call (an array-returning
-                    // function) or other value-producing
-                    // expression. Emit the expression to
-                    // get an `[N x T]` SSA value, then store
-                    // it into the binding's alloca. LLVM
-                    // handles the array-return ABI (sret for
-                    // larger sizes) automatically when the
-                    // type is the bare aggregate `[N x T]`.
+                    // An array-producing expression. A call to a function
+                    // returning through a slot writes straight into this
+                    // binding's alloca; anything else yields an `[N x T]`
+                    // value stored here.
+                    let direct = matches!(&expr.kind, TypedExprKind::Call { name, .. } if is_sret_fn(name));
+                    if direct {
+                        ctx.sret_dest_override = Some(addr.clone());
+                        ctx.sret_consumed = false;
+                    }
                     let value = emit_expr(expr, ctx, out);
-                    out.push_str(&format!(
-                        "  store {} {}, {}* {}\n",
-                        agg, value, agg, addr
-                    ));
+                    let consumed = ctx.sret_consumed;
+                    ctx.sret_dest_override = None;
+                    ctx.sret_consumed = false;
+                    if !consumed {
+                        out.push_str(&format!(
+                            "  store {} {}, {}* {}\n",
+                            agg, value, agg, addr
+                        ));
+                    }
                 }
                 let _ = length;
                 ctx.locals.insert(name.clone(), (ty.clone(), addr));
@@ -6598,6 +6899,9 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             dest
         }
         TypedExprKind::Call { name, args, .. } => {
+            // compute_sret_fns: a slot offered by the enclosing `let` /
+            // `return`, taken before anything nested is evaluated
+            let sret_dest: Option<String> = if is_sret_fn(name) { ctx.sret_dest_override.take() } else { None };
             // Closure #284 LLVM half: try_vec(n) ->
             // Result<Vec<i64>, AllocError>. Emit a sequence
             // of basic blocks for malloc + null-check +
@@ -17967,6 +18271,38 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 }
                 arg_strs.push(format!("{} {}", llvm_type_string(&a.ty), v));
             }
+            if is_sret_fn(name) {
+                let agg = llvm_type_string(&expr.ty);
+                let slot = match &sret_dest {
+                    Some(a) => a.clone(),
+                    None => {
+                        let t = format!("%sret{}", ctx.fresh_tmp().trim_start_matches('%'));
+                        if !ctx.skip_alloca_hoisting {
+                            ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", t, agg));
+                        } else {
+                            out.push_str(&format!("  {} = alloca {}\n", t, agg));
+                        }
+                        t
+                    }
+                };
+                let mut all_args = vec![format!("{}* {}", agg, slot)];
+                all_args.extend(arg_strs.iter().cloned());
+                out.push_str(&format!(
+                    "  call void @fn_{}({})\n",
+                    llvm_mangle_ident(name),
+                    all_args.join(", ")
+                ));
+                for v in &owned_str_frees {
+                    out.push_str(&format!("  call void @free(i8* {})\n", v));
+                }
+                if sret_dest.is_some() {
+                    ctx.sret_consumed = true;
+                    return "undef".to_string();
+                }
+                let v = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = load {}, {}* {}\n", v, agg, agg, slot));
+                return v;
+            }
             let dest = ctx.fresh_tmp();
             let symbol = if is_extern || is_no_mangle {
                 format!("@{}", name)
@@ -18371,6 +18707,48 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     out.push_str(&format!("  {} = load {}, {}* {}\n", v, elt_ty, elt_ty, p));
                     return v;
                 }
+            }
+            // 2026-12-23: an array VALUE from any other expression --
+            // `f(x)[i]` on a function returning `[T; N]` -- is
+            // materialized into a slot (an sret callee writes straight
+            // into it), then bounds-checked, GEP'd, loaded. (This hit the
+            // unreachable! below: an internal compiler error on valid code.)
+            if let Type::Array { element, length } = array.ty.clone() {
+                let agg = llvm_type_string(&array.ty);
+                let elt_ty = llvm_type_string(&element);
+                let slot = format!("%idxbase{}", ctx.fresh_tmp().trim_start_matches('%'));
+                if !ctx.skip_alloca_hoisting {
+                    ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", slot, agg));
+                } else {
+                    out.push_str(&format!("  {} = alloca {}\n", slot, agg));
+                }
+                let direct = matches!(&array.kind, TypedExprKind::Call { name, .. } if is_sret_fn(name));
+                let saved = (ctx.sret_dest_override.take(), ctx.sret_consumed);
+                if direct {
+                    ctx.sret_dest_override = Some(slot.clone());
+                    ctx.sret_consumed = false;
+                }
+                let v = emit_expr(array, ctx, out);
+                let consumed = direct && ctx.sret_consumed;
+                ctx.sret_dest_override = saved.0;
+                ctx.sret_consumed = saved.1;
+                if !consumed {
+                    out.push_str(&format!("  store {} {}, {}* {}\n", agg, v, agg, slot));
+                }
+                let idx_v = emit_index_expr(index, ctx, out);
+                let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
+                out.push_str(&format!(
+                    "  call void @__intent_bounds_check(i64 {}, i64 {})\n",
+                    idx_i64, length
+                ));
+                let p = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  {} = getelementptr {}, {}* {}, i64 0, i64 {}\n",
+                    p, agg, agg, slot, idx_i64
+                ));
+                let r = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = load {}, {}* {}\n", r, elt_ty, elt_ty, p));
+                return r;
             }
             // The Index arms above cover Var-base on Vec, Array
             // (consuming or via reference), Str, plus struct-
@@ -51839,12 +52217,13 @@ mod tests {
     }
 
     #[test]
-    fn emits_aggregate_load_store_for_array_let_from_var() {
+    fn emits_memcpy_for_array_let_from_var() {
         // `let ys: [T;N] = xs;` used to drop a "TODO" comment and
         // leave ys's alloca uninitialized (so reads returned
-        // garbage). The fix copies the source array via a whole-
-        // aggregate load + store, which LLVM optimizes into a
-        // memcpy.
+        // garbage). It then copied via a whole-aggregate load + store,
+        // which instruction selection split into one scalar (and a
+        // stack slot) per element when no memcpyopt pass ran
+        // (2026-12-23, compute_sret_fns). Now: llvm.memcpy.
         let source = r#"
             fn main() -> i64 {
               let xs: [i64; 3] = [10, 20, 30];
@@ -51855,12 +52234,12 @@ mod tests {
         let checked = compile(source).expect("array let from var compiles");
         let ll = LlvmBackend.emit(&checked.ir);
         assert!(
-            ll.contains("load [3 x i64], [3 x i64]*"),
-            "expected whole-aggregate load:\n{ll}"
+            ll.contains("@llvm.memcpy.p0i8.p0i8.i64") && ll.contains("getelementptr ([3 x i64], [3 x i64]* null, i32 1)"),
+            "expected an llvm.memcpy of the whole [3 x i64]:\n{ll}"
         );
         assert!(
-            ll.contains("store [3 x i64]"),
-            "expected whole-aggregate store:\n{ll}"
+            !ll.contains("load [3 x i64], [3 x i64]*") && !ll.contains("store [3 x i64]"),
+            "no whole-aggregate load/store left:\n{ll}"
         );
         assert!(
             !ll.contains("TODO(llvm-backend): array let from non-literal rhs"),
@@ -51882,6 +52261,83 @@ mod tests {
             }
         "#;
         assert_eq!(run_lli(source), 20);
+    }
+
+    // 2026-12-23: array returns go through a caller slot (sret), not a
+    // first-class [N x T] value (one scalar + spill slot per element at
+    // instruction selection: a 1 KB array cost a ~6 KB frame on ARM).
+    const SRET_CHAIN: &str = r#"
+        fn zero_frame() -> [u8; 64] {
+          let a: [u8; 64] = [0 as u8; 64];
+          return a;
+        }
+        fn fill(n: i64) -> [u8; 64] {
+          let local: [u8; 64] = zero_frame();
+          let i: i64 = 0;
+          while i < n { local[i] = (i + 1) as u8; i = i + 1; }
+          return local;
+        }
+        fn pass_through(n: i64) -> [u8; 64] {
+          return fill(n);
+        }
+        fn total(a: ref [u8; 64]) -> i64 {
+          let s: i64 = 0;
+          let i: i64 = 0;
+          while i < 64 { s = s + (a[i] as i64); i = i + 1; }
+          return s;
+        }
+        fn main() -> i64 {
+          let x: [u8; 64] = pass_through(10);
+          let y: [u8; 64] = x;
+          let z: [u8; 64] = fill(3);
+          return total(ref y) + total(ref z) + (pass_through(4)[3] as i64);
+        }
+    "#;
+
+    #[test]
+    fn array_returns_use_a_caller_slot() {
+        let checked = compile(SRET_CHAIN).expect("array-returning chain compiles");
+        let ll = LlvmBackend.emit(&checked.ir);
+        assert!(ll.contains("define void @fn_fill([64 x i8]* noalias sret([64 x i8]) %__sret, i64 %arg_n)"), "sret signature:\n{ll}");
+        assert!(ll.contains("define void @fn_zero_frame([64 x i8]* noalias sret([64 x i8]) %__sret)"), "sret signature, no params:\n{ll}");
+        // `let local = zero_frame()` writes straight into local's slot
+        assert!(ll.contains("call void @fn_zero_frame([64 x i8]* %local.addr)"), "let passes its own slot:\n{ll}");
+        // `return fill(n)` hands the caller's slot straight down
+        assert!(ll.contains("call void @fn_fill([64 x i8]* %__sret, "), "return passes the caller's slot:\n{ll}");
+        assert!(!ll.contains("ret [64 x i8]") && !ll.contains("call [64 x i8]"), "no first-class array values at calls/returns:\n{ll}");
+    }
+
+    #[test]
+    fn lli_runs_array_returns_through_caller_slots() {
+        if !lli_available() {
+            return;
+        }
+        // y = 1+..+10 = 55, z = 1+2+3 = 6, pass_through(4)[3] = 4
+        assert_eq!(run_lli(SRET_CHAIN), 65);
+    }
+
+    #[test]
+    fn array_return_of_address_taken_fn_keeps_value_return() {
+        // a function used as a value keeps the old signature (indirect
+        // calls use it), and still runs correctly
+        let source = r#"
+            fn three() -> [i64; 3] {
+              let a: [i64; 3] = [1, 2, 3];
+              return a;
+            }
+            fn main() -> i64 {
+              let f: fn() -> [i64; 3] = three;
+              let v: [i64; 3] = f();
+              let w: [i64; 3] = three();
+              return v[2] + w[1];
+            }
+        "#;
+        let checked = compile(source).expect("fn-ptr to array-returning fn compiles");
+        let ll = LlvmBackend.emit(&checked.ir);
+        assert!(ll.contains("define [3 x i64] @fn_three()"), "address-taken: value return kept:\n{ll}");
+        if lli_available() {
+            assert_eq!(run_lli(source), 5);
+        }
     }
 
     #[test]

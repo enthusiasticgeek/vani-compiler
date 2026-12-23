@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- LLVM backend: an array returned by value (`fn f() -> [T; N]`) was a
+  first-class `[N x T]` value at every call, return and copy. LLVM's
+  instruction selection splits such a value into N scalars, each with its
+  own spill slot, so a function handling a 1 KB array had a ~6 KB frame on
+  ARM and thousands of instructions per copy. DhruvaOS's DHCP readers
+  overflowed a 12 KB task stack this way. Array returns now go through a
+  caller-provided slot (`sret`): `let x = f()` and `return f()` hand
+  their own slot down, and copies are `llvm.memcpy`. Measured on ARMv6 with
+  DhruvaOS's pass pipeline: a 3-deep chain of 1 KB array returns went from
+  13.2 KB to 3.1 KB of stack, and from 17.9k to 0.4k lines of assembly.
+  Functions taken as values, interface methods, task entry points,
+  closure bodies, `extern` and `#[no_mangle]` keep the old signature.
+- LLVM backend: indexing an array-valued expression (`f(x)[i]`) was an
+  internal compiler error (`unreachable!`: "Index on unsupported base").
+
 ## [v0.9.7] — 2026-09-16
 
 See `RELEASE_NOTES/v0.9.7.md` for the full writeup.
