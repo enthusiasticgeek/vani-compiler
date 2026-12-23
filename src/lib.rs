@@ -1643,6 +1643,75 @@ mod tests {
             .any(|error| error.message.contains("no safe implicit integer promotion")));
     }
 
+    // 2026-12-22: integer -> float is implicit only when exact for every
+    // value of the source type (f32 holds integers exactly to 2^24, f64 to
+    // 2^53) -- the same rule integer widening follows. `let f: f64 = n_i64;`
+    // used to compile and silently round.
+    #[test]
+    fn rejects_lossy_implicit_int_to_float() {
+        let source = r#"
+            fn conv(a: i64, i: i32) -> f64 {
+              let z: f64 = a;
+              let v: f32 = i;
+              return z + (v as f64);
+            }
+            fn main() -> i64 { let _ = conv(1, 2 as i32); return 0; }
+        "#;
+        let errors = compile(source).expect_err("lossy int -> float should need a cast");
+        assert!(errors.iter().any(|e| e.message.contains("must be assignable to f64, got i64")), "{:?}", errors);
+        assert!(errors.iter().any(|e| e.message.contains("must be assignable to f32, got i32")), "{:?}", errors);
+    }
+
+    #[test]
+    fn accepts_exact_implicit_int_to_float() {
+        let source = r#"
+            fn conv(b: u16, i: i32, u: u32) -> f64 {
+              let x: f32 = b;
+              let y: f64 = i;
+              let w: f64 = u;
+              let c: f32 = 16777216;
+              return (x as f64) + y + w + (c as f64);
+            }
+            fn main() -> i64 { let _ = conv(1 as u16, 2 as i32, 3 as u32); return 0; }
+        "#;
+        compile(source).expect("exact int -> float widening stays implicit");
+    }
+
+    #[test]
+    fn rejects_inexact_int_constant_to_float() {
+        let source = r#"
+            fn main() -> i64 {
+              let a: f32 = 16777217;
+              let b: f64 = 9007199254740993;
+              return 0;
+            }
+        "#;
+        let errors = compile(source).expect_err("inexact constants should need a cast");
+        assert!(errors.iter().any(|e| e.message.contains("16777217")), "{:?}", errors);
+        assert!(errors.iter().any(|e| e.message.contains("9007199254740993")), "{:?}", errors);
+    }
+
+    // 2026-12-22: `step` is a keyword only in a range `for`'s stride clause;
+    // elsewhere it is an identifier (it was reserved everywhere, which broke
+    // every program with a variable named `step` -- vani-calculus among them).
+    #[test]
+    fn step_is_contextual_keyword() {
+        let source = r#"
+            struct P { step: i64 }
+            fn f(step: i64) -> i64 { return step * 2; }
+            fn main() -> i64 {
+              let step: i64 = 3;
+              let total: i64 = 0;
+              for i from 0 to 10 step 2 { total = total + i; }
+              for i from 0 to 10 step step { total = total + 1; }
+              if step < 4 { step = step + f(step); }
+              let p: P = P { step: step };
+              return total + p.step;
+            }
+        "#;
+        compile(source).expect("`step` as an identifier and as the stride keyword");
+    }
+
     #[test]
     fn rejects_constant_division_by_zero() {
         let source = r#"

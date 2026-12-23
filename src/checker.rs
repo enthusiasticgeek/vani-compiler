@@ -38909,6 +38909,18 @@ fn can_assign(actual: &CheckedExpr, expected: &Type) -> bool {
     }
 
     if let Some(constant) = actual.constant() {
+        // an integer constant into a float: only when the float holds it
+        // exactly (16777217 is not an f32; 2^53 + 1 is not an f64)
+        if let (TypedConst::Int(v), true) = (constant, expected.is_float()) {
+            let exact = match expected {
+                Type::F32 => ((*v as f32) as i128) == *v && (*v as f32).is_finite(),
+                Type::F64 => ((*v as f64) as i128) == *v && (*v as f64).is_finite(),
+                _ => false,
+            };
+            if !exact {
+                return false;
+            }
+        }
         return eval_cast_constant_no_diagnostic(constant, expected).is_some()
             && !(actual.ty().is_float() && expected.is_integer());
     }
@@ -38917,11 +38929,28 @@ fn can_assign(actual: &CheckedExpr, expected: &Type) -> bool {
         return can_represent_all(expected, actual.ty());
     }
 
+    // Integer -> float is implicit only when it is exact for EVERY value of
+    // the source type (same rule as integer widening above): f32 holds
+    // integers exactly up to 2^24, f64 up to 2^53. `let f: f32 = n_i64;`
+    // used to be accepted and silently rounded; now it needs `as f32`, so
+    // the loss is visible at the conversion (2026-12-22).
     if actual.ty().is_integer() && expected.is_float() {
-        return true;
+        return int_exact_in_float(actual.ty(), expected);
     }
 
     *actual.ty() == Type::F32 && *expected == Type::F64
+}
+
+fn int_exact_in_float(source: &Type, float: &Type) -> bool {
+    let (Some(min), Some(max)) = (source.min_value(), source.max_value()) else {
+        return false;
+    };
+    let limit: i128 = match float {
+        Type::F32 => 1i128 << 24,
+        Type::F64 => 1i128 << 53,
+        _ => return false,
+    };
+    min >= -limit && max <= limit
 }
 
 fn can_represent_all(destination: &Type, source: &Type) -> bool {

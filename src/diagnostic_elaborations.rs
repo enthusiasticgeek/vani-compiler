@@ -97,10 +97,13 @@ pub fn type_mismatch(expected: &str, got: &str) -> Vec<String> {
             "The value has type `{}`, but the slot expects `{}`.",
             got, expected,
         ),
-        "vāṇी doesn't do implicit conversions between sized \
-         integer types or between Str / OwnedStr — every \
-         conversion is explicit so the cost / loss is visible \
-         at the call site."
+        "vāṇी converts numbers implicitly only when nothing can be \
+         lost: a wider integer type that holds every value of the \
+         narrower one (u32 -> i64), or a float that holds every \
+         value exactly (u16 -> f32, i32 -> f64). Narrowing, sign \
+         changes, lossy int -> float, and Str / OwnedStr all need \
+         an explicit conversion, so the cost / loss is visible at \
+         the call site."
             .to_string(),
         format!(
             "If `{}` and `{}` are integer widths, add an explicit \

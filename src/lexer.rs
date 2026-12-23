@@ -5023,8 +5023,43 @@ fn cyrillic_keyword(text: &str) -> Option<TokenKind> {
     Some(kind)
 }
 
+/// `step` (and its translations) is a keyword only in the stride clause of
+/// a range `for`: `for i from 0 to n step 2` (after the end expression) and,
+/// in SOV dialects, right after the `to`/`downto` postposition. Anywhere
+/// else it is an ordinary identifier. It used to be reserved everywhere,
+/// which broke every program with a variable named `step` the day the
+/// stride clause shipped (vani-calculus, and the packages vendoring it,
+/// stopped parsing; DhruvaOS renamed a variable). A `step` word stays the
+/// keyword only when the token before it ends an expression (identifier,
+/// literal, `)`, `]`) or is `to`/`downto`; an identifier `step` is always
+/// preceded by a keyword, an operator or an opening bracket instead.
+fn demote_contextual_step(tokens: &mut [Token], source: &str) {
+    for i in 0..tokens.len() {
+        if !matches!(tokens[i].kind, TokenKind::Step) {
+            continue;
+        }
+        let keyword_position = i > 0
+            && matches!(
+                tokens[i - 1].kind,
+                TokenKind::Ident(_)
+                    | TokenKind::Int(_)
+                    | TokenKind::Float(_)
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::To
+                    | TokenKind::DownTo
+            );
+        if !keyword_position {
+            let sp = tokens[i].span;
+            let text = source.get(sp.start..sp.end).unwrap_or("step").to_owned();
+            tokens[i].kind = TokenKind::Ident(text);
+        }
+    }
+}
+
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     let mut tokens = Lexer::new(source).lex()?;
+    demote_contextual_step(&mut tokens, source);
     merge_multi_word_devanagari_aliases(&mut tokens, source);
     merge_give_back_ascii_alias(&mut tokens, source);
     enforce_language_purity(&tokens, source)?;
