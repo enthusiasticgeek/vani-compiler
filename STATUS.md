@@ -651,7 +651,7 @@ Root cause: `epoll_wait_one` IOCP shim uses blocking `GetQueuedCompletionStatus`
 sockets are opened in blocking mode — IOCP requires sockets to be opened with
 `WSA_FLAG_OVERLAPPED` and all I/O submitted via `WSASend`/`WSARecv` with OVERLAPPED structs.
 Entry: `src/backend_llvm.rs` `emit_intent_epoll_helpers_llvm_windows` +
-`examples/tcp_echo_epoll.vani`.
+`examples/language/english/tcp_echo_epoll.vani`.
 
 #### 4. Tier 3 / deferred (touch only if asked)
 
@@ -670,7 +670,7 @@ Entry: `src/backend_llvm.rs` `emit_intent_epoll_helpers_llvm_windows` +
 
 ---
 
-> **Pre-Arc-8 session history archived** → [STATUS_ARCHIVE.md](STATUS_ARCHIVE.md)
+> **Pre-Arc-8 session history archived** → [STATUS_ARCHIVE.md](docs/archive/STATUS_ARCHIVE.md)
 > Contains all 🟢 Session logs from 2026-06-06 through 2026-06-08 and the
 > pre-v0.1.0 remaining-work snapshot. The current work queue is in
 > [docs/TODO_CURRENT.md](docs/TODO_CURRENT.md).

@@ -51,7 +51,7 @@ combination of properties:
   integrated with a scope-exit Drop system that emits deterministic
   destructor calls in both the C and LLVM backends.
 - A formal-verification layer (SMT-based bounds checking via
-  `src/verifier.rs`) embedded in the compilation pipeline that discharges
+  `src/smt.rs`) embedded in the compilation pipeline that discharges
   array-bounds and integer-range obligations before emitting runtime guards,
   reducing unnecessary runtime overhead while preserving safety.
 - Devanagari script keyword aliases for every reserved word, enabling

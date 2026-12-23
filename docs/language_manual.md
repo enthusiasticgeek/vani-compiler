@@ -210,6 +210,25 @@ let y: f64 = x as f64;
 let z: i32 = y as i32;   // truncates
 ```
 
+**Implicit conversions are lossless only.** A number converts without a
+cast exactly when the destination holds every value of the source type:
+
+- integer -> wider integer that covers its whole range (`u8 -> u16`,
+  `u32 -> i64`); never narrowing (`i64 -> u32`) or sign-changing
+  (`i32 -> u32`);
+- integer -> float when the float represents every value exactly: `f32`
+  holds integers to 2^24 (`u8`, `i16`, `u16`), `f64` to 2^53 (also `i32`,
+  `u32`); `i32 -> f32` and `i64 -> f64` need `as` (they can round);
+- an integer constant -> float when that constant is exact (`16777216` is
+  an `f32`, `16777217` is not);
+- `f32 -> f64`.
+
+Everything else needs an explicit `as`, so every conversion that can lose
+information is visible where it happens. (Before 2026-12-22 any integer
+converted to a float implicitly; code doing `let f: f64 = n_i64;` now writes
+`n_i64 as f64`.)
+
+
 ### Constants
 
 `const NAME: T = expr;` at module level. `T` is an integer, float or
@@ -295,11 +314,16 @@ if x > 0 { … } else { … }
 // while
 while cond { … }
 
-// for over range -- step 1, half-open. `to` ascends [0, n);
+// for over range -- half-open. `to` ascends [0, n);
 // `downto` descends and excludes its lower bound the same way
-// (English dialect only for now). No `step`/stride-N; use `while`.
+// (English dialect only for now). `step k` sets the stride (sequential
+// loops only, not `parallel for`).
 for i from 0 to n { … }
 for i from n downto 0 { … }
+for i from 0 to n step 3 { … }      // 0, 3, 6, ...
+// `step` is a keyword only right after the range's end (or, in SOV
+// dialects, after the `to` postposition); anywhere else it is an
+// ordinary name: `let step: i64 = 2; for i from 0 to n step step { … }`
 
 // for over collection
 for x in ref xs { … }

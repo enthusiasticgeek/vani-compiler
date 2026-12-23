@@ -272,7 +272,7 @@ Currently pending:
   examples cross-backend parity-green. Remaining: Phase 4c-broad
   (full generic async fns — needs post-monomorphization re-
   transformation, ~15-20h focused) + Phase 5/6 platform ports.
-  See [ARC8_V3_PLAN.md](ARC8_V3_PLAN.md) for the phased plan-of-record.
+  See [ARC8_V3_PLAN.md](docs/archive/ARC8_V3_PLAN.md) for the phased plan-of-record.
 - **Arc 8 platform port (Phase 5/6)** — all Arc 8 v1.5/v1.6/v2/v3
   runtime helpers are **Linux-only** today (epoll +
   nanosleep + glibc errno thunk). macOS port = kqueue

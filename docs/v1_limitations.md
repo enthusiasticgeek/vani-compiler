@@ -636,7 +636,7 @@ hit this, `--backend=c` is the documented workaround.
 `#elif defined(__APPLE__)` branches (kqueue, `EVFILT_TIMER`,
 `__error()`, `pipe+pthread` timer) are compiled-in but unrun.
 Report issues so Phase 5 hot-spots in
-[ARC8_V3_PLAN.md](../ARC8_V3_PLAN.md) get tuned.
+[ARC8_V3_PLAN.md](archive/ARC8_V3_PLAN.md) get tuned.
 
 **Workaround**: Linux and Windows users are fully supported.
 macOS users should try the C backend (`--backend=c`) first and
@@ -1798,7 +1798,11 @@ for i from 20 downto 0 step 3 {   // 20, 17, 14, ..., 2
 }
 ```
 
-`step` is a new keyword (shipped in English plus a same-day sweep to
+`step` is a new keyword -- **contextual since 2026-12-22**: it is the
+keyword only right after the range's end (or after the `to` postposition in
+SOV dialects); anywhere else it is an ordinary name, because reserving it
+everywhere broke every program with a variable called `step` (vani-calculus
+among them). It shipped in English plus a same-day sweep to
 every dialect that already has a `to`/`until` spelling, mirroring
 `downto`'s own rollout -- see `docs/archive/grammar_review_queue.md`'s
 "step keyword-parity sweep" section for per-dialect word choices and

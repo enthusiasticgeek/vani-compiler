@@ -1,7 +1,7 @@
 # vāṇī — Work Queue
 
 > This file has been condensed on 2026-06-19.
-> Pre-v0.1.0 planning history is in **[TODO_ARCHIVE.md](TODO_ARCHIVE.md)**.
+> Pre-v0.1.0 planning history is in **[TODO_ARCHIVE.md](docs/archive/TODO_ARCHIVE.md)**.
 > The canonical current work queue (actionable, checkbox-ordered) is in
 > **[docs/TODO_CURRENT.md](docs/TODO_CURRENT.md)**.
 

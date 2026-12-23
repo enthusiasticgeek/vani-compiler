@@ -19,7 +19,7 @@ of closure #258:
 | `use foo::{a, b};` | #247 | multi-item brace list |
 | Nested `module a { module b { … } }` + deep paths `a::b::c::Item` | #248 | worklist-based flatten; arbitrary nesting |
 | Implicit sibling-module references (`inner::f` from inside `outer`) | #249 | qualify checks nested-module-name set |
-| Formatter support + `examples/modules.vani` | #250 | round-trips |
+| Formatter support + `examples/language/english/modules.vani` | #250 | round-trips |
 | Glob `use foo::*;` | #253 | non-transitive (direct children only) |
 | `use foo::bar as baz;` rename + collision diagnostic | #254 | both single-item and per-entry in brace lists |
 | `use` inside `module { }` bodies | #256 | scoped to module body, no leak |

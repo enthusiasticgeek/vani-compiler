@@ -267,7 +267,7 @@ treat the name as the return type.
 
 **Fully shipped** (Arc 8 v3.1 Phase 4c-broad — `async fn
 identity<T>(...) -> T` compiles and runs end-to-end on both
-backends). See [ARC8_V3_PLAN.md](../ARC8_V3_PLAN.md).
+backends). See [ARC8_V3_PLAN.md](archive/ARC8_V3_PLAN.md).
 
 ### `Stream<T>` (async iterator)
 
