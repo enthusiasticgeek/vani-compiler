@@ -4,6 +4,22 @@
 
 ### Fixed
 
+- Stack: a definition supplied for an `extern "C" fn` declared with
+  `#[stack_cost(bytes=N)]` was never checked against N, although callers'
+  `#[bounded_stack]` figures in a package were computed with it. It now
+  must fit (an `#[inline]` definition counted as its callers see it, without
+  a frame of its own) -- the same rule as a declared `#[wcet]`. Found while
+  building vani-json, whose host test's accessors needed 48 bytes against
+  the 32-byte default.
+- WCET: an `if` whose branch ends in `return` was charged as if execution
+  continued after it, so `if c { ...; return x; } rest` cost
+  cond + then + rest instead of the worse of cond + then and cond + rest.
+  Every guard clause in a function added its branch to the total. The
+  estimator now tracks, per statement list, the worst path that falls
+  through and the worst path that has returned, and statements after an
+  all-paths return cost nothing. Loops and block expressions keep the
+  previous conservative sum. DhruvaOS: shell_echo_char 13,779 -> 6,769
+  cycles, irq_dispatch 1.94M -> 1.02M before any kernel change.
 - WCET: a call to an `extern "C" fn` cost its empty body (0 cycles plus
   the call), so a budget over assembly primitives was "proven" with free
   primitives. An extern may now declare its cost, `#[wcet(cycles=N)] extern

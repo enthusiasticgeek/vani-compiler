@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 /// Conservative caller-saved + return-addr + alignment
 /// overhead per stack frame. ~32 bytes covers x86-64 SysV /
 /// ARM AAPCS reasonably; over-estimate is safe.
-const FRAME_OVERHEAD_BYTES: u64 = 32;
+pub const FRAME_OVERHEAD_BYTES: u64 = 32;
 
 /// Per-function summary.
 #[derive(Clone, Debug)]

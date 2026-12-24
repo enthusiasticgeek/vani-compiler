@@ -52135,6 +52135,79 @@ função main() -> i64 {
     }
 
     #[test]
+    fn definition_must_keep_the_extern_stack_cost_promise() {
+        // 2026-12-24: like the declared #[wcet], a declared #[stack_cost] is a
+        // contract the consumer's definition must keep
+        let fits = r#"
+            #[stack_cost(bytes=64)]
+            extern "C" fn get(x: i64) -> i64;
+            #[bounded_stack(bytes=200)]
+            fn user(x: i64) -> i64 { return get(x) + 1; }
+            #[inline]
+            #[no_mangle]
+            fn get(x: i64) -> i64 { return x * 2; }
+            fn main() -> i64 { return user(1); }
+        "#;
+        compile(fits).expect("a small inline definition keeps a 64-byte promise");
+        let over = r#"
+            #[stack_cost(bytes=40)]
+            extern "C" fn get(x: i64) -> i64;
+            fn user(x: i64) -> i64 { return get(x) + 1; }
+            #[no_mangle]
+            fn get(x: i64) -> i64 { let big: [i64; 32] = [0; 32]; return big[0] + x; }
+            fn main() -> i64 { return user(1); }
+        "#;
+        let errors = compile(over).expect_err("a 256-byte local cannot keep a 40-byte promise");
+        assert!(errors.iter().any(|e| e.message.contains("is declared `#[stack_cost(bytes=40)] extern")), "{:?}", errors);
+    }
+
+    #[test]
+    fn wcet_guard_clauses_cost_one_path_not_their_sum() {
+        // 2026-12-23: `if c { ...; return } rest` is max(then, rest), not
+        // then + rest -- each guard below runs at most one 400-cycle call.
+        let guards = r#"
+            #[wcet(cycles=400)]
+            extern "C" fn prim(x: i64) -> i64;
+            #[wcet(cycles=700)]
+            fn f(c: i64) -> i64 {
+                if c == 1 { let _ = prim(1); return 1; }
+                if c == 2 { let _ = prim(2); return 2; }
+                if c == 3 { let _ = prim(3); return 3; } else { let _ = prim(4); }
+                return 0;
+            }
+            fn main() -> i64 { return f(2); }
+        "#;
+        compile(guards).expect("one 400-cycle call per path fits 700");
+        // without the returns every branch can run: the sum must still be charged
+        let fallthrough = r#"
+            #[wcet(cycles=400)]
+            extern "C" fn prim(x: i64) -> i64;
+            #[wcet(cycles=700)]
+            fn f(c: i64) -> i64 {
+                if c == 1 { let _ = prim(1); }
+                if c == 2 { let _ = prim(2); }
+                return 0;
+            }
+            fn main() -> i64 { return f(2); }
+        "#;
+        let errors = compile(fallthrough).expect_err("two calls on one path exceed 700");
+        assert!(errors.iter().any(|e| e.message.contains("exceeds its `#[wcet(cycles=700)]` budget")), "{:?}", errors);
+        // a return in only one arm: the other arm falls through into the rest
+        let one_arm = r#"
+            #[wcet(cycles=400)]
+            extern "C" fn prim(x: i64) -> i64;
+            #[wcet(cycles=700)]
+            fn f(c: i64) -> i64 {
+                if c == 1 { return 1; } else { let _ = prim(1); }
+                let _ = prim(2);
+                return 0;
+            }
+            fn main() -> i64 { return f(2); }
+        "#;
+        assert!(compile(one_arm).is_err(), "else arm + rest = two calls");
+    }
+
+    #[test]
     fn extern_declaration_satisfied_by_no_mangle_definition() {
         // a package declares an accessor; a vani consumer supplies it
         let source = r#"

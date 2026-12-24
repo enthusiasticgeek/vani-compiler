@@ -1127,6 +1127,34 @@ pub fn enforce_bounded_stack(program: &TypedProgram, diagnostics: &mut Vec<Diagn
             }
         }
     }
+    // 2026-12-24: a definition supplied for an `extern "C" fn` declared with
+    // `#[stack_cost(bytes=N)]` must keep that promise -- a package's
+    // `#[bounded_stack]` figures were computed with the DECLARED cost (the
+    // same rule as the declared `#[wcet]`, enforce_wcet). An `#[inline]`
+    // definition is counted as its callers see it: folded in, without a
+    // frame of its own.
+    let frames: HashMap<&str, &crate::stack_depth::FrameReport> =
+        report.frames.iter().map(|fr| (fr.name.as_str(), fr)).collect();
+    for f in &program.functions {
+        let (true, Some(declared)) = (f.is_extern, f.stack_cost_bytes) else { continue };
+        let Some(def) = program.functions.iter().find(|g| !g.is_extern && g.name == f.name) else { continue };
+        let Some(entry) = entries_by_name.get(def.name.as_str()) else { continue };
+        let inline = frames.get(def.name.as_str()).map(|fr| fr.inline).unwrap_or(false);
+        let seen = entry.max_depth_bytes.map(|d| if inline { d.saturating_sub(crate::stack_depth::FRAME_OVERHEAD_BYTES) } else { d });
+        let over = match seen { None => true, Some(d) => d > declared };
+        if over {
+            diagnostics.push(Diagnostic::new(
+                def.span,
+                format!(
+                    "'{}' is declared `#[stack_cost(bytes={})] extern \"C\" fn` (callers' stack \
+                     bounds were computed with that cost), but this definition needs {} -- \
+                     make it smaller, or raise the declared cost and re-check the callers",
+                    def.name, declared,
+                    seen.map(|d| format!("{} bytes", d)).unwrap_or_else(|| "an UNBOUNDED stack".to_string())
+                ),
+            ));
+        }
+    }
 }
 
 /// T3.2 — enforce `#[wcet(cycles=N)]`. Walks the function body
@@ -1270,21 +1298,101 @@ pub fn enforce_wcet(program: &TypedProgram, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
+/// Path costs of a statement or block (2026-12-23): `cont` is the worst
+/// cost of the paths that fall through to the next statement (None: no
+/// path does -- every path returned), `ret` the worst cost of the paths
+/// that already returned (0: none). Keeping them apart is what makes a
+/// guard clause -- `if c { ...; return x; } rest` -- cost
+/// max(cond + then, cond + rest) instead of cond + then + rest, which
+/// over-charged every early-return function by the sum of its branches.
+#[derive(Clone, Copy)]
+struct WcetPaths {
+    cont: Option<u64>,
+    ret: u64,
+}
+
+impl WcetPaths {
+    fn flat(c: u64) -> Self {
+        WcetPaths { cont: Some(c), ret: 0 }
+    }
+    fn worst(&self) -> u64 {
+        self.cont.unwrap_or(0).max(self.ret)
+    }
+}
+
 fn wcet_body(
     body: &[TypedStmt],
     fn_map: &HashMap<String, &crate::ir::TypedFunction>,
     visiting: &mut std::collections::HashSet<String>,
     recursion_bound: Option<u64>,
 ) -> Option<u64> {
-    let mut total: u64 = 0;
-    for s in body {
-        let c = wcet_stmt(s, fn_map, visiting, recursion_bound)?;
-        total = total.saturating_add(c);
-    }
-    Some(total)
+    Some(wcet_body_paths(body, fn_map, visiting, recursion_bound)?.worst())
 }
 
+fn wcet_body_paths(
+    body: &[TypedStmt],
+    fn_map: &HashMap<String, &crate::ir::TypedFunction>,
+    visiting: &mut std::collections::HashSet<String>,
+    recursion_bound: Option<u64>,
+) -> Option<WcetPaths> {
+    let mut cont: u64 = 0;
+    let mut ret: u64 = 0;
+    for s in body {
+        let p = wcet_stmt_paths(s, fn_map, visiting, recursion_bound)?;
+        ret = ret.max(cont.saturating_add(p.ret));
+        match p.cont {
+            Some(c) => cont = cont.saturating_add(c),
+            // every path of `s` returned: the statements after it are
+            // unreachable and cost nothing
+            None => return Some(WcetPaths { cont: None, ret }),
+        }
+    }
+    Some(WcetPaths { cont: Some(cont), ret })
+}
+
+/// One statement's worst cost, whichever way it leaves (used where a
+/// statement list is summed without path tracking, e.g. block
+/// expressions -- an over-approximation, never an under-count).
 fn wcet_stmt(
+    stmt: &TypedStmt,
+    fn_map: &HashMap<String, &crate::ir::TypedFunction>,
+    visiting: &mut std::collections::HashSet<String>,
+    recursion_bound: Option<u64>,
+) -> Option<u64> {
+    Some(wcet_stmt_paths(stmt, fn_map, visiting, recursion_bound)?.worst())
+}
+
+fn wcet_stmt_paths(
+    stmt: &TypedStmt,
+    fn_map: &HashMap<String, &crate::ir::TypedFunction>,
+    visiting: &mut std::collections::HashSet<String>,
+    recursion_bound: Option<u64>,
+) -> Option<WcetPaths> {
+    use TypedStmt as S;
+    if let S::Return { expr } = stmt {
+        let c = 2 + wcet_expr(expr, fn_map, visiting, recursion_bound)?;
+        return Some(WcetPaths { cont: None, ret: c });
+    }
+    if let S::If { cond, then_body, else_body } = stmt {
+        let c = wcet_expr(cond, fn_map, visiting, recursion_bound)?.saturating_add(2);
+        let t = wcet_body_paths(then_body, fn_map, visiting, recursion_bound)?;
+        let e = wcet_body_paths(else_body, fn_map, visiting, recursion_bound)?;
+        let cont = match (t.cont, e.cont) {
+            (None, None) => None,
+            (a, b) => Some(c.saturating_add(a.unwrap_or(0).max(b.unwrap_or(0)))),
+        };
+        let ret = if t.ret == 0 && e.ret == 0 { 0 } else { c.saturating_add(t.ret.max(e.ret)) };
+        return Some(WcetPaths { cont, ret });
+    }
+    if let S::UnsafeBlock { body, .. } = stmt {
+        return wcet_body_paths(body, fn_map, visiting, recursion_bound);
+    }
+    // Loops and everything else: one flat cost. A `return` inside a loop
+    // body is charged as a full iteration (wcet_body = worst of both).
+    Some(WcetPaths::flat(wcet_stmt_flat(stmt, fn_map, visiting, recursion_bound)?))
+}
+
+fn wcet_stmt_flat(
     stmt: &TypedStmt,
     fn_map: &HashMap<String, &crate::ir::TypedFunction>,
     visiting: &mut std::collections::HashSet<String>,
