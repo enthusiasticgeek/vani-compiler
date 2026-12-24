@@ -5102,6 +5102,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             // so the `*parallel` branch above (returned already) is
             // unaffected.
             let step_v = emit_expr(step, ctx, out);
+            let unit_step = matches!(step.constant, Some(crate::ir::TypedConst::Int(1)));
             // Same "prove at compile time when possible, trap at
             // runtime otherwise" discipline as the divisor-zero
             // guard above -- the checker already rejects any KNOWN
@@ -5226,6 +5227,27 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             let next = ctx.fresh_tmp();
             out.push_str(&format!("  {} = load {}, {}* {}\n", now, lty, lty, i_addr));
             let step_op = if *descending { "sub" } else { "add" };
+            // 2026-12-24: with a stride other than 1, `i + step` can pass
+            // the type's MAX (MIN for downto) before reaching `end`: the
+            // counter wrapped and the loop restarted or never ended (u8
+            // 0..255 step 100 hung). Leave when the remaining distance,
+            // taken unsigned so it is exact (i is strictly inside the
+            // range here), is no more than one stride. Step 1 cannot
+            // overshoot, so it keeps the bare increment.
+            if !unit_step {
+                let rem = ctx.fresh_tmp();
+                let last = ctx.fresh_tmp();
+                let inc = ctx.fresh_label("for_inc");
+                if *descending {
+                    out.push_str(&format!("  {} = sub {} {}, {}\n", rem, lty, now, end_v));
+                } else {
+                    out.push_str(&format!("  {} = sub {} {}, {}\n", rem, lty, end_v, now));
+                }
+                out.push_str(&format!("  {} = icmp ule {} {}, {}\n", last, lty, rem, step_v));
+                out.push_str(&format!("  br i1 {}, label %{}, label %{}\n", last, exit, inc));
+                out.push_str(&format!("{}:\n", inc));
+                ctx.current_block = inc;
+            }
             out.push_str(&format!("  {} = {} {} {}, {}\n", next, step_op, lty, now, step_v));
             out.push_str(&format!("  store {} {}, {}* {}\n", lty, next, lty, i_addr));
             out.push_str(&format!("  br label %{}\n", header));
@@ -6784,6 +6806,12 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 dest, mnemonic, ty, l, r_shift
             ));
             dest
+        }
+        TypedExprKind::Unary { op: UnaryOp::Neg, expr: inner }
+            if crate::ir::checked_neg_as_sub(expr, inner).is_some() =>
+        {
+            let sub = crate::ir::checked_neg_as_sub(expr, inner).unwrap();
+            emit_expr(&sub, ctx, out)
         }
         TypedExprKind::Unary { op: UnaryOp::Neg, expr } if is_int_or_bool(&expr.ty) => {
             let inner = emit_expr(expr, ctx, out);

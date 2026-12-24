@@ -1,0 +1,9 @@
+// 2026-12-24: `-x` with x == MIN silently wrapped (C: UB). It must
+// trap like `0 - x`. Expected: prints -5, then exits with the
+// integer-overflow trap.
+fn neg(x: i32) -> i32 { return -x; }
+fn main() -> i64 {
+  print neg(5);
+  print neg(-2147483647 - 1);
+  return 0;
+}

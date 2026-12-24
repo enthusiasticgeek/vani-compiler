@@ -2214,6 +2214,12 @@ fn lower_expr_to_operand(
             }),
         },
         TypedExprKind::Unary { op, expr: inner } => {
+            // Signed `-x` overflows for MIN: lower as a checked `0 - x`.
+            if *op == crate::ast::UnaryOp::Neg {
+                if let Some(sub) = crate::ir::checked_neg_as_sub(expr, inner) {
+                    return lower_expr_to_operand(&sub, b, locals);
+                }
+            }
             let x = lower_expr_to_operand(inner, b, locals)?;
             let v = b.emit(
                 expr.ty.clone(),

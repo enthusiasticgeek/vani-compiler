@@ -1,0 +1,25 @@
+// C backend regressions (2026-12-24):
+//  - `f(x)[i]` and `g(f(x))` where `f` returns `[T; N]` emitted C that
+//    subscripted / passed the array-return wrapper struct itself.
+//  - a 64-bit integer literal was emitted as a bare C `int`, so
+//    `1 << 40` was computed in 32 bits (UB).
+fn mk(n: i64) -> [i64; 4] {
+  let a: [i64; 4] = [n, n + 1, n + 2, n + 3];
+  return a;
+}
+fn sum(a: [i64; 4]) -> i64 {
+  let s: i64 = 0;
+  for i from 0 to 4 { s = s + a[i]; }
+  return s;
+}
+fn main() -> i64 {
+  let y: i64 = 1 << 40;
+  let one: u64 = 1;
+  let z: u64 = one << 63;
+  if mk(5)[3] != 8 { return 1; }
+  if sum(mk(mk(1)[2])) != 18 { return 2; }
+  if y != 1099511627776 { return 3; }
+  if z != 9223372036854775808 { return 4; }
+  print y;
+  return 0;
+}

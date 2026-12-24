@@ -15316,6 +15316,19 @@ return __intent_ret; }}\n",
             // never has a non-default step (rejected at parse time),
             // so the BUG-140 trip-count guard below is unaffected.
             let step_v = emit_expr(step);
+            let unit_step = matches!(step.constant, Some(crate::ir::TypedConst::Int(1)));
+            let (start_v, end_v, step_v) = if *parallel {
+                (start_v, end_v, step_v)
+            } else {
+                let start_n = format!("_vani_start_{}", local);
+                let end_n = format!("_vani_end_{}", local);
+                let step_n = format!("_vani_step_{}", local);
+                out.push_str(&format!(
+                    "  {{ const {0} {1} = {2}; const {0} {3} = {4}; const {0} {5} = {6};\n",
+                    c_ty, start_n, start_v, end_n, end_v, step_n, step_v
+                ));
+                (start_n, end_n, step_n)
+            };
             // The checker already rejects any KNOWN non-positive
             // constant step as a hard compile error -- so a `step`
             // that reaches codegen with a known constant is
@@ -15439,25 +15452,45 @@ return __intent_ret; }}\n",
                 // freely use SIMD without gather/scatter.
                 out.push_str("  _Pragma(\"GCC ivdep\")\n");
             }
-            if *descending {
-                out.push_str(&format!(
-                    "  for ({0} {1} = {2}; {1} > {3}; {1} -= {4}) {{\n",
-                    c_ty,
-                    local,
-                    start_v,
-                    end_v,
-                    step_v
-                ));
+            // 2026-12-24: `end` and `step` are evaluated once, before the
+            // first iteration (as the LLVM backend does), not re-evaluated
+            // by the loop condition every time round. And with a stride
+            // other than 1, `i += step` could pass the type's MAX (MIN for
+            // downto) before reaching `end`: the counter wrapped and the
+            // loop restarted or never ended (u8 0..255 step 100 hung).
+            // When at most one stride is left -- distance taken unsigned,
+            // exact because `i` is strictly inside the range -- the
+            // increment lands on `end`, which ends the loop.
+            // Parallel loops keep the plain shape OpenMP requires.
+            let incr = if unit_step || *parallel {
+                if *descending {
+                    format!("{} -= {}", local, step_v)
+                } else {
+                    format!("{} += {}", local, step_v)
+                }
             } else {
-                out.push_str(&format!(
-                    "  for ({0} {1} = {2}; {1} < {3}; {1} += {4}) {{\n",
-                    c_ty,
-                    local,
-                    start_v,
-                    end_v,
-                    step_v
-                ));
-            }
+                let u = c_unsigned_scalar_type(ty);
+                let dist = if *descending {
+                    format!("({u}){l} - ({u}){e}", u = u, l = local, e = end_v)
+                } else {
+                    format!("({u}){e} - ({u}){l}", u = u, l = local, e = end_v)
+                };
+                format!(
+                    "{l} = ({d} <= ({u}){s}) ? {e} : ({c})({l} {op} {s})",
+                    l = local,
+                    d = dist,
+                    u = u,
+                    s = step_v,
+                    e = end_v,
+                    c = c_ty,
+                    op = if *descending { "-" } else { "+" }
+                )
+            };
+            let cmp = if *descending { ">" } else { "<" };
+            out.push_str(&format!(
+                "  for ({0} {1} = {2}; {1} {3} {4}; {5}) {{\n",
+                c_ty, local, start_v, cmp, end_v, incr
+            ));
             for s in body {
                 emit_stmt(s, out);
             }
@@ -15465,6 +15498,9 @@ return __intent_ret; }}\n",
                 out.push_str(&format!("  __vani_continue_{}:;\n", name));
             }
             out.push_str("  }\n");
+            if !*parallel {
+                out.push_str("  }\n");
+            }
             if let Some(name) = label {
                 out.push_str(&format!("  __vani_break_{}:;\n", name));
             }
@@ -16848,6 +16884,11 @@ fn emit_expr(expr: &TypedExpr) -> String {
         }
         TypedExprKind::Str(text) => format!("\"{}\"", escape_c_string(text)),
         TypedExprKind::Var(name) => local_name(name),
+        TypedExprKind::Unary { op: UnaryOp::Neg, expr: inner }
+            if crate::ir::checked_neg_as_sub(expr, inner).is_some() =>
+        {
+            emit_expr(&crate::ir::checked_neg_as_sub(expr, inner).unwrap())
+        }
         TypedExprKind::Unary { op, expr } => {
             let symbol = match op {
                 UnaryOp::Neg => "-",
@@ -22372,7 +22413,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                 .map(|(i, _)| i)
                 .collect();
             if fresh_positions.is_empty() {
-                let rendered_args = args.iter().map(emit_expr).collect::<Vec<_>>().join(", ");
+                let rendered_args = args.iter().map(emit_call_arg).collect::<Vec<_>>().join(", ");
                 format!("{}({})", symbol, rendered_args)
             } else {
                 // Bind each fresh arg to its own named temp (in
@@ -22396,7 +22437,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                         ));
                         call_args.push(tmp);
                     } else {
-                        call_args.push(emit_expr(a));
+                        call_args.push(emit_call_arg(a));
                     }
                 }
                 let mut frees = String::new();
@@ -22416,9 +22457,27 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
     }
 }
 
+/// A by-value array argument is a C array parameter (decays to a
+/// pointer). An array-returning call yields the `intent_arr_ret_*`
+/// wrapper struct instead, so pass its `.data` member.
+fn emit_call_arg(a: &TypedExpr) -> String {
+    let s = emit_expr(a);
+    if matches!(a.ty, Type::Array { .. }) && matches!(a.kind, TypedExprKind::Call { .. }) {
+        format!("({}).data", s)
+    } else {
+        s
+    }
+}
+
 fn emit_index(array: &TypedExpr, index: &TypedExpr, checked: bool) -> String {
     let index_str = emit_expr(index);
-    let array_str = emit_expr(array);
+    let mut array_str = emit_expr(array);
+    // `f(x)[i]` where `f` returns `[T; N]`: the C function returns the
+    // `intent_arr_ret_<N>_<T>` wrapper struct (C cannot return a raw
+    // array), so subscript its `.data` member, not the struct itself.
+    if matches!(array.ty, Type::Array { .. }) && matches!(array.kind, TypedExprKind::Call { .. }) {
+        array_str = format!("({}).data", array_str);
+    }
     // For Ref/RefMut types, C array decay handles arrays automatically; Vec needs explicit (*ptr).
     let (underlying, is_ref) = match &array.ty {
         Type::Ref(inner) | Type::RefMut(inner) => (&**inner, true),
@@ -22693,7 +22752,16 @@ fn emit_binary(
         _ => emit_expr(right),
     };
 
-    format!("({} {} {})", emit_expr(left), op.display_symbol(), right_expr)
+    // A bare C integer literal has type `int`: with a literal on the
+    // left (`1 << 40`, or `100000 * 100000` once the overflow pass has
+    // discharged its check) C computes in 32 bits -- UB / truncation --
+    // even when the vani type is 64-bit. Widen that operand.
+    let left_str = match (&left.kind, &left.ty) {
+        (TypedExprKind::Int(_), Type::I64) => format!("((int64_t){})", emit_expr(left)),
+        (TypedExprKind::Int(_), Type::U64) => format!("((uint64_t){})", emit_expr(left)),
+        _ => emit_expr(left),
+    };
+    format!("({} {} {})", left_str, op.display_symbol(), right_expr)
 }
 
 fn emit_float_literal(value: f64, ty: &Type) -> String {

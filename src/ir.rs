@@ -398,6 +398,40 @@ pub struct TypedExpr {
     pub binding_decl_span: Option<Span>,
 }
 
+/// `-x` on a signed integer overflows for `MIN` exactly like `0 - x`.
+/// Backends lower a signed-integer `Unary{Neg}` through this checked
+/// subtraction so it traps like every other integer operation (it was
+/// silently wrapping on LLVM and C-level UB on the C backend). Returns
+/// `None` when no check is needed: non-signed operand, a literal, or a
+/// constant the checker already folded and range-checked.
+pub fn checked_neg_as_sub(neg: &TypedExpr, inner: &TypedExpr) -> Option<TypedExpr> {
+    if !inner.ty.is_signed_integer()
+        || neg.constant.is_some()
+        || matches!(inner.kind, TypedExprKind::Int(_))
+    {
+        return None;
+    }
+    let zero = TypedExpr {
+        kind: TypedExprKind::Int(0),
+        ty: inner.ty.clone(),
+        constant: Some(TypedConst::Int(0)),
+        span: inner.span,
+        binding_decl_span: None,
+    };
+    Some(TypedExpr {
+        kind: TypedExprKind::Binary {
+            op: BinaryOp::Sub,
+            left: Box::new(zero),
+            right: Box::new(inner.clone()),
+            checked: true,
+        },
+        ty: inner.ty.clone(),
+        constant: None,
+        span: neg.span,
+        binding_decl_span: None,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypedExprKind {
     Int(i128),
