@@ -15729,9 +15729,14 @@ fn detach_heartbeat_example_succeeds_and_prints_the_deterministic_result_on_both
         // anything about the heartbeat lines' exact shape would be
         // asserting a race outcome, not a semantic guarantee.
         let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        // A multi-argument `print` is emitted as one stdio call per piece
+        // (text, separator, value, newline). Each piece is written
+        // atomically, but a heartbeat piece can land BETWEEN two of main's
+        // (seen under load: `main computation result:[heartbeat] tick 3
+        // 332833500`). So assert each deterministic piece separately.
         assert!(
-            stdout.contains("main computation result: 332833500\n"),
-            "expected the deterministic result line for {:?}, got:\n{}",
+            stdout.contains("main computation result:") && stdout.contains("332833500"),
+            "expected the deterministic result for {:?}, got:\n{}",
             backend_args,
             stdout
         );

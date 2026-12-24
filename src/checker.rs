@@ -24828,7 +24828,7 @@ fn check_unary(
             } else {
                 operand_ty
             };
-            CheckedExpr::new(
+            let negated = CheckedExpr::new(
                 TypedExprKind::Unary {
                     op,
                     expr: Box::new(checked.expr),
@@ -24836,7 +24836,8 @@ fn check_unary(
                 ty,
                 constant,
                 span,
-            )
+            );
+            negated
         }
         UnaryOp::Not => {
             require_type(
@@ -24861,6 +24862,64 @@ fn check_unary(
             )
         }
     }
+}
+
+/// 2026-12-24: an operator applied to two bare integer literals is folded
+/// exactly (128-bit) to a constant typed like a bare literal of that
+/// value: i64 if it fits, else u64 (flexible, like `9223372036854775808`).
+/// So `let z: u64 = 1 << 63` now works, and `let z: i64 = 1 << 63` still
+/// fails with "cannot be represented".
+/// Anything unusual (division by zero, a shift count outside 0..64, a
+/// value outside both ranges) returns None and takes the normal path,
+/// which reports it. Bitwise ops fold only on i64-range operands, where
+/// the 128-bit result is the 64-bit one.
+fn fold_literal_binary(op: BinaryOp, lhs: &CheckedExpr, rhs: &CheckedExpr, span: Span) -> Option<CheckedExpr> {
+    if !lhs.flexible_integer || !rhs.flexible_integer {
+        return None;
+    }
+    let (Some(TypedConst::Int(a)), Some(TypedConst::Int(b))) = (lhs.constant(), rhs.constant()) else {
+        return None;
+    };
+    let (a, b) = (*a, *b);
+    let fits_i64 = |v: i128| v >= i64::MIN as i128 && v <= i64::MAX as i128;
+    let v = match op {
+        BinaryOp::Add => a.checked_add(b)?,
+        BinaryOp::Sub => a.checked_sub(b)?,
+        BinaryOp::Mul => a.checked_mul(b)?,
+        BinaryOp::Div if b != 0 => a.checked_div(b)?,
+        BinaryOp::Rem if b != 0 => a.checked_rem(b)?,
+        BinaryOp::Shl if (0..64).contains(&b) => a.checked_mul(1i128 << b)?,
+        BinaryOp::Shr if (0..64).contains(&b) => a >> b,
+        BinaryOp::BitAnd if fits_i64(a) && fits_i64(b) => a & b,
+        BinaryOp::BitOr if fits_i64(a) && fits_i64(b) => a | b,
+        BinaryOp::BitXor if fits_i64(a) && fits_i64(b) => a ^ b,
+        _ => return None,
+    };
+    let fits_u64 = |v: i128| v >= 0 && v <= u64::MAX as i128;
+    let u64_operand = *lhs.ty() == Type::U64 || *rhs.ty() == Type::U64;
+    // Same result type the unfolded path gives (u64 if an operand was a
+    // literal beyond i64, else i64); only a result that path rejected for
+    // not fitting i64 becomes a new (flexible) u64.
+    let (ty, newly_valid) = if u64_operand {
+        if !fits_u64(v) {
+            return None;
+        }
+        (Type::U64, false)
+    } else if fits_i64(v) {
+        (Type::I64, false)
+    } else if fits_u64(v) {
+        (Type::U64, true)
+    } else {
+        return None;
+    };
+    // Only a value beyond i64 is flexible (it used to be an error, so no
+    // existing program changes meaning). One that fits stays a plain i64
+    // constant, exactly as before: a flexible one would adapt to the other
+    // operand of an enclosing operator, so `x_u32 * (1000 * 1000)` would
+    // silently move from i64 to u32 arithmetic.
+    let mut folded = CheckedExpr::new(TypedExprKind::Int(v), ty, Some(TypedConst::Int(v)), span);
+    folded.flexible_integer = newly_valid;
+    Some(folded)
 }
 
 fn check_binary(
@@ -24912,6 +24971,10 @@ fn check_binary(
     }
     let rhs = check_expr(right, env, signatures, diagnostics);
     let span = left.span.merge(right.span);
+
+    if let Some(folded) = fold_literal_binary(op, &lhs, &rhs, span) {
+        return folded;
+    }
 
     // T2.6 of safety-standard arc — pointer-arithmetic ban
     // (MISRA C 2012 Rule 18.4). Detect operands of raw-pointer
@@ -33669,8 +33732,34 @@ fn check_wrapping_builtin(
         ).with_elaboration(crate::diagnostic_elaborations::wrong_arity(2, args.len())));
         return CheckedExpr::fallback(Type::I64, span);
     }
-    let left = check_expr(&args[0], env, signatures, diagnostics);
-    let right = check_expr(&args[1], env, signatures, diagnostics);
+    let mut left = check_expr(&args[0], env, signatures, diagnostics);
+    let mut right = check_expr(&args[1], env, signatures, diagnostics);
+    // 2026-12-24: a bare integer literal takes the other argument's type
+    // (`wrapping_add(x_u8, 10)`, `wrapping_mul(st[i], -2228)` on i32),
+    // under the same fits-without-loss rule as `let` -- no more
+    // `(10 as u8)` noise. Two literals keep the i64 default.
+    // Literal-valued: a literal, `-literal`, or a folded `literal op literal`.
+    // These calls used to be rejected outright, so adapting them changes
+    // no existing program.
+    let literal_valued = |c: &CheckedExpr| {
+        c.flexible_integer
+            || (matches!(c.constant(), Some(TypedConst::Int(_)))
+                && match &c.expr.kind {
+                    TypedExprKind::Int(_) => true,
+                    TypedExprKind::Unary { op: UnaryOp::Neg, expr } => matches!(expr.kind, TypedExprKind::Int(_)),
+                    _ => false,
+                })
+    };
+    let (left_lit, right_lit) = (literal_valued(&left), literal_valued(&right));
+    if right_lit && !left_lit && left.expr.ty.is_integer() && right.expr.ty != left.expr.ty {
+        let target = left.expr.ty.clone();
+        right.flexible_integer = true;
+        right = coerce_checked(right, &target, args[1].span, &format!("{}() argument", name), diagnostics);
+    } else if left_lit && !right_lit && right.expr.ty.is_integer() && left.expr.ty != right.expr.ty {
+        let target = right.expr.ty.clone();
+        left.flexible_integer = true;
+        left = coerce_checked(left, &target, args[0].span, &format!("{}() argument", name), diagnostics);
+    }
     if !left.expr.ty.is_integer() {
         diagnostics.push(Diagnostic::new(
             args[0].span,
@@ -38341,7 +38430,36 @@ fn coerce_checked(
                     && tgt_elem.is_numeric()
                 {
                     let mut new_elements = Vec::with_capacity(elements.len());
-                    for elem_typed in elements.iter() {
+                    for (idx, elem_typed) in elements.iter().enumerate() {
+                        // 2026-12-24: each element obeys the same implicit
+                        // conversion rule as a plain `let` (a literal that
+                        // fits, or a lossless widening). The cast used to be
+                        // unconditional: `[u8; 3] = [1, 2, 300]` stored 44,
+                        // `[u8; 1] = [x]` with `x: i64` truncated silently.
+                        let as_checked = CheckedExpr {
+                            expr: elem_typed.clone(),
+                            flexible_integer: matches!(elem_typed.constant, Some(TypedConst::Int(_))),
+                            flexible_float: matches!(elem_typed.constant, Some(TypedConst::Float(_))),
+                        };
+                        if elem_typed.ty != **tgt_elem && !can_assign(&as_checked, tgt_elem) {
+                            let shown = match &elem_typed.constant {
+                                Some(TypedConst::Int(v)) => format!("{} (value {})", elem_typed.ty, v),
+                                _ => elem_typed.ty.to_string(),
+                            };
+                            diagnostics.push(
+                                Diagnostic::new(
+                                    elem_typed.span,
+                                    format!(
+                                        "{}: array element {} has type {}, which does not implicitly convert to {} without loss",
+                                        context, idx, shown, tgt_elem
+                                    ),
+                                )
+                                .with_elaboration(crate::diagnostic_elaborations::type_mismatch(
+                                    &tgt_elem.to_string(),
+                                    &elem_typed.ty.to_string(),
+                                )),
+                            );
+                        }
                         if elem_typed.ty == **tgt_elem {
                             new_elements.push(elem_typed.clone());
                         } else {

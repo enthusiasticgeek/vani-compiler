@@ -3609,7 +3609,7 @@ mod tests {
 
     #[test]
     fn pretty_print_round_trips_to_a_useful_textual_form() {
-        let src = "fn main() -> i64 { return 1 + 2; }";
+        let src = "fn main() -> i64 { let a: i64 = 1; return a + 2; }";
         let fnc = lower_main(src);
         let text = format!("{}", fnc);
         // Sanity: text should mention `fn @main` and `return`.

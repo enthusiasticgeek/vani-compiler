@@ -18684,7 +18684,8 @@ fn main() -> i64 {
         let source = r#"
             fn main() -> i64 {
               let bits: u8 = 1 as u8;
-              let shifted: u8 = bits << 3 + 0;
+              let k: i64 = 3;
+              let shifted: u8 = bits << k + 0;
               return shifted as i64;
             }
         "#;
@@ -56999,6 +57000,10 @@ função main() -> i64 {
                 || msg.contains("does not fit")
                 || msg.contains("out of range")
                 || msg.contains("constant")
+                // 2026-12-24: literal op literal folds exactly; the
+                // overflow now surfaces where the u64-range value meets
+                // the i64 slot.
+                || msg.contains("cannot be represented as i64")
         });
         assert!(
             any_overflow_diag,

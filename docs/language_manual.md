@@ -228,6 +228,23 @@ information is visible where it happens. (Before 2026-12-22 any integer
 converted to a float implicitly; code doing `let f: f64 = n_i64;` now writes
 `n_i64 as f64`.)
 
+**Integer literals** take the type their context needs when the value
+fits, and are rejected when it does not:
+
+```vani
+let b: u8 = wrapping_add(a_u8, 10);      // 10 is a u8 here
+let y: i32 = wrapping_mul(x_i32, -2228); // so is -2228 (an i32)
+let m: u64 = 1 << 63;                    // literal op literal: folded exactly
+let n: i64 = 1 << 63;                    // error: does not fit in i64
+let t: [u8; 3] = [1, 2, 300];            // error: 300 is not a u8
+```
+
+An operator on two literals is folded at full precision, then typed like a
+single literal of that value (`i64` if it fits, else `u64`). Each element of
+an array literal follows the same lossless rule as a `let`: a literal that
+does not fit, or a variable whose type would narrow, is an error rather than
+a silent truncation. (Before 2026-12-24, `[u8; 3] = [1, 2, 300]` stored 44.)
+
 
 ### Constants
 
