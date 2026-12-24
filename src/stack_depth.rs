@@ -485,6 +485,9 @@ fn type_size(ty: &Type, ctx: &SizeCtx) -> u64 {
         I32 | U32 | F32 => 4,
         I64 | U64 | F64 => 8,
         Str | OwnedStr => 8, // char*
+        // A slice reference is a {pointer, length} pair.
+        Ref(inner) | RefMut(inner) if matches!(**inner, Slice(_)) => 16,
+        Slice(_) => 16,
         Ref(_) | RefMut(_) => 8,
         Ptr(_) | PtrMut(_) | ArenaRef(_) => 8,
         Handle(_) => 8,

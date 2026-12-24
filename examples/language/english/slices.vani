@@ -1,0 +1,49 @@
+// Slices: one function serves every buffer size.
+// build & run:
+//   vanic run examples/language/english/slices.vani              # LLVM
+//   vanic run examples/language/english/slices.vani --backend=c  # C
+
+intent "Slices (`ref [T]` / `mut ref [T]`): a pointer plus a run-time length, so one function serves every buffer size and every access is checked against the real extent.";
+
+// Sum any run of bytes: a [u8; N] of any N, a Vec<u8>, or part of either.
+fn checksum(data: ref [u8]) -> i64 {
+  let s: i64 = 0;
+  let i: u64 = 0;
+  while i < len(data) {
+    s = s + data[i] as i64;
+    i = i + 1;
+  }
+  return s;
+}
+
+// Write through a mutable slice.
+fn fill(dst: mut ref [u8], v: u8) -> i64 {
+  let i: u64 = 0;
+  while i < len(dst) {
+    dst[i] = v;
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn main() -> i64 {
+  let small: [u8; 4] = [1, 2, 3, 4];
+  let big: [u8; 64] = [1; 64];
+  let v: Vec<u8> = vec(10 as u8, 20 as u8, 30 as u8);
+
+  print "small:", checksum(ref small);
+  print "big:", checksum(ref big);
+  print "vec:", checksum(ref v);
+
+  // slice(r, lo, hi) is elements lo..hi (hi excluded); it traps unless
+  // lo <= hi <= len.
+  print "middle of small:", checksum(slice(ref small, 1, 3));
+
+  let header: ref [u8] = slice(ref big, 0, 8);
+  print "header length:", len(header) as i64;
+
+  let buf: [u8; 8] = [0; 8];
+  let _ = fill(slice(mut ref buf, 2, 6), 255);
+  print "buf[1], buf[2], buf[5], buf[6]:", buf[1] as i64, buf[2] as i64, buf[5] as i64, buf[6] as i64;
+  return 0;
+}

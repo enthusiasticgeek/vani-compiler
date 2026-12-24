@@ -213,6 +213,9 @@ pub fn emit_c_no_std(program: &TypedProgram) -> String {
 }
 
 pub fn emit_c(program: &TypedProgram) -> String {
+    // `ref [T]` typedefs, only when the program uses a slice (keeps every
+    // other program's C output unchanged).
+    let uses_slices = format!("{:?}", program.functions).contains("Slice(");
     TASK_OUTLINES.with(|b| b.borrow_mut().clear());
     TASK_OUTLINE_COUNTER.with(|c| c.set(0));
     // Closure #269: populate the extern-fn registry from the
@@ -2002,6 +2005,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         out.push_str("void  abort(void);\n");
         out.push_str("#define true  1\n");
         out.push_str("#define false 0\n");
+        if uses_slices { out.push_str(&slice_typedefs()); }
         out.push_str("typedef int bool;\n");
     } else {
         // Must precede every system header: glibc gates syscall() and other
@@ -2016,6 +2020,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         out.push_str("#include <stdlib.h>\n");
         out.push_str("#include <string.h>\n");
         out.push_str("#include <math.h>\n");
+        if uses_slices { out.push_str(&slice_typedefs()); }
         // Bug found 2026-08-04 by `tools/localfuzz`: a bare (no
         // custom-message) `assert expr;` used to lower to the native
         // `assert(cond)` macro, which stringifies + `abort()`s on
@@ -16344,6 +16349,16 @@ fn emit_index_assign(
     let index_str = emit_expr(index);
     let value_str = emit_expr(value);
 
+    if matches!(base_ty.deref(), Type::Slice(_)) {
+        let idx = if checked {
+            format!("intent_check_bounds((int64_t)({}), {}.len)", index_str, local)
+        } else {
+            format!("({})", index_str)
+        };
+        out.push_str(&format!("  {}.data[{}] = {};\n", local, idx, value_str));
+        return;
+    }
+
     // Build the per-field suffix once: `.field1.field2…`.
     // Empty for plain `xs[i] = v;`. T1.2 phase 2b follow-up.
     let field_suffix: String = field_path
@@ -16906,6 +16921,11 @@ fn emit_expr(expr: &TypedExpr) -> String {
             emit_binary(*op, left, right, *checked, &expr.ty)
         }
         TypedExprKind::Call { name, args, .. } => emit_call(name, args, &expr.ty),
+        TypedExprKind::Cast { expr, ty }
+            if matches!(ty, Type::Ref(t) | Type::RefMut(t) if matches!(**t, Type::Slice(_))) =>
+        {
+            emit_to_slice_c(expr, ty)
+        }
         TypedExprKind::Cast { expr, ty } => {
             // L28 fix (2026-08-16): float-to-int narrowing casts route
             // through a checked runtime helper instead of a bare C
@@ -20559,6 +20579,19 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         "ref_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
         "addr_ref" => format!("((int64_t*)(uintptr_t)({}))", emit_expr(&args[0])),
         "memory_barrier" => "(__sync_synchronize(), (int64_t)0)".to_string(),
+        "slice" if args.len() == 3 => {
+            let (Type::Ref(t) | Type::RefMut(t)) = result_ty else { unreachable!() };
+            let Type::Slice(element) = &**t else { unreachable!() };
+            format!(
+                "({{ {sn} _s = {src}; int64_t _hi = (int64_t)({hi}); int64_t _lo = (int64_t)({lo}); \
+                 intent_check_bounds(_hi, _s.len + 1); intent_check_bounds(_lo, _hi + 1); \
+                 ({sn}){{ _s.data + _lo, _hi - _lo }}; }})",
+                sn = slice_c_struct(element),
+                src = emit_expr(&args[0]),
+                lo = emit_expr(&args[1]),
+                hi = emit_expr(&args[2]),
+            )
+        }
         "atomic_cas_u32" => format!(
             "__sync_val_compare_and_swap((volatile uint32_t*)((uintptr_t)({})), (uint32_t)({}), (uint32_t)({}))",
             emit_expr(&args[0]), emit_expr(&args[1]), emit_expr(&args[2])
@@ -22482,6 +22515,36 @@ fn sort_runtime_embed() -> String {
     )
 }
 
+/// C struct for a `ref [T]` / `mut ref [T]` value: `{ T* data; int64_t len; }`.
+fn slice_c_struct(element: &Type) -> String {
+    format!("intent_slice_{}", c_scalar_type(element))
+}
+
+fn slice_typedefs() -> String {
+    let mut out = String::new();
+    for t in ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "float", "double", "bool"] {
+        out.push_str(&format!("typedef struct {{ {t}* data; int64_t len; }} intent_slice_{t};\n", t = t));
+    }
+    out
+}
+
+/// `ref [T; N]` / `ref Vec<T>` / `ref [T]` (or `mut ref`) -> slice value.
+fn emit_to_slice_c(inner: &TypedExpr, target: &Type) -> String {
+    let src = emit_expr(inner);
+    let (Type::Ref(t) | Type::RefMut(t)) = target else { unreachable!() };
+    let Type::Slice(element) = &**t else { unreachable!() };
+    let sn = slice_c_struct(element);
+    match inner.ty.deref() {
+        Type::Slice(_) => src,
+        Type::Array { length, element } => format!("(({sn}){{ ({ct}*)({src}), {len} }})", sn = sn, ct = c_scalar_type(element), src = src, len = length),
+        Type::Vec(_) => {
+            let sep = if inner.ty.is_any_ref() { "->" } else { "." };
+            format!("(({sn}){{ ({src}){sep}data, (int64_t)({src}){sep}len }})", sn = sn, src = src, sep = sep)
+        }
+        other => unreachable!("checker: slice from {:?}", other),
+    }
+}
+
 fn emit_call_arg(a: &TypedExpr) -> String {
     let s = emit_expr(a);
     if matches!(a.ty, Type::Array { .. }) && matches!(a.kind, TypedExprKind::Call { .. }) {
@@ -22494,6 +22557,13 @@ fn emit_call_arg(a: &TypedExpr) -> String {
 fn emit_index(array: &TypedExpr, index: &TypedExpr, checked: bool) -> String {
     let index_str = emit_expr(index);
     let mut array_str = emit_expr(array);
+    if let Type::Slice(_) = array.ty.deref() {
+        return if checked {
+            format!("(({a}).data[intent_check_bounds((int64_t)({i}), ({a}).len)])", a = array_str, i = index_str)
+        } else {
+            format!("(({a}).data[{i}])", a = array_str, i = index_str)
+        };
+    }
     // `f(x)[i]` where `f` returns `[T; N]`: the C function returns the
     // `intent_arr_ret_<N>_<T>` wrapper struct (C cannot return a raw
     // array), so subscript its `.data` member, not the struct itself.
@@ -22601,6 +22671,7 @@ fn emit_len(array: &TypedExpr, static_length: u64) -> String {
         other => (other, false),
     };
     match underlying {
+        Type::Slice(_) => format!("((uint64_t)({}).len)", emit_expr(array)),
         Type::Array { .. } => format!("((uint64_t){})", static_length),
         Type::Vec(element) => {
             // Fresh-Vec operand: bind to a brace-scoped tmp,
@@ -22882,6 +22953,7 @@ pub(crate) fn c_leaf_type(ty: &Type) -> &'static str {
         Type::OwnedStr => "char*",
         Type::Array { .. } => "/* array */",
         Type::Vec(_) => "/* vec */",
+        Type::Slice(_) => "/* slice */",
         Type::Ref(_) => "/* ref */",
         Type::RefMut(_) => "/* ref mut */",
         // `Task` lowers to a small handle struct: the
@@ -23387,6 +23459,7 @@ fn format_declarator(ty: &Type, name: &str) -> String {
             // [Tuple; N]` / `ref [Struct; N]` params.
             Type::Array { element, .. } => format!("const {}* {}", c_element_storage(element), name),
             Type::Vec(element) => format!("const {}* {}", vec_c_struct(element), name),
+            Type::Slice(element) => format!("{} {}", slice_c_struct(element), name),
             // `&Atomic<T>` drops the `const` qualifier: atomic
             // operations always conceptually mutate the cell;
             // C11 atomics don't model a "read-only borrow" any
@@ -23448,6 +23521,7 @@ fn format_declarator(ty: &Type, name: &str) -> String {
             // BUG-78 (mut ref side): same fix as the `ref`/bare arms.
             Type::Array { element, .. } => format!("{}* {}", c_element_storage(element), name),
             Type::Vec(element) => format!("{}* {}", vec_c_struct(element), name),
+            Type::Slice(element) => format!("{} {}", slice_c_struct(element), name),
             Type::Atomic(element) => format!("{}* {}", c_atomic_storage(element), name),
             Type::Channel(element, capacity) => {
                 format!("{}* {}", c_channel_storage(element, *capacity), name)
@@ -23856,7 +23930,7 @@ fn divisor_helper(ty: &Type) -> &'static str {
         Type::U64 => "intent_check_u64_divisor",
         Type::F32 => "intent_check_f32_divisor",
         Type::F64 => "intent_check_f64_divisor",
-        Type::Bool | Type::Str | Type::OwnedStr | Type::Array { .. } | Type::Vec(_) | Type::Vec128(_) | Type::Vec256(_) | Type::Vec512(_) | Type::Ref(_) | Type::RefMut(_) | Type::Task | Type::TaskR(_) | Type::Atomic(_) | Type::Channel(_, _) | Type::Mutex(_) | Type::Guard(_) | Type::Condvar | Type::Barrier | Type::FileHandle | Type::RwLock(_) | Type::ReadGuard(_) | Type::WriteGuard(_) | Type::Deque(_) | Type::HashSet(_) | Type::HashMap(_, _) | Type::BTreeSet(_) | Type::BTreeMap(_, _) | Type::UnionFind | Type::BinaryHeap(_) | Type::BloomFilter | Type::Bst(_) | Type::Graph | Type::Trie | Type::SkipList | Type::FnPtr(_, _) | Type::Closure(_, _) | Type::Tuple(_) | Type::Struct(_) | Type::Enum(_) | Type::Apply { .. } | Type::Param(_) | Type::Object(_) | Type::Ptr(_) | Type::PtrMut(_) | Type::Pool(_) | Type::Handle(_) | Type::Tainted(_) | Type::BoundedPtr(_) | Type::Region | Type::ArenaRef(_) | Type::Box(_) => {
+        Type::Bool | Type::Str | Type::OwnedStr | Type::Array { .. } | Type::Vec(_) | Type::Slice(_) | Type::Vec128(_) | Type::Vec256(_) | Type::Vec512(_) | Type::Ref(_) | Type::RefMut(_) | Type::Task | Type::TaskR(_) | Type::Atomic(_) | Type::Channel(_, _) | Type::Mutex(_) | Type::Guard(_) | Type::Condvar | Type::Barrier | Type::FileHandle | Type::RwLock(_) | Type::ReadGuard(_) | Type::WriteGuard(_) | Type::Deque(_) | Type::HashSet(_) | Type::HashMap(_, _) | Type::BTreeSet(_) | Type::BTreeMap(_, _) | Type::UnionFind | Type::BinaryHeap(_) | Type::BloomFilter | Type::Bst(_) | Type::Graph | Type::Trie | Type::SkipList | Type::FnPtr(_, _) | Type::Closure(_, _) | Type::Tuple(_) | Type::Struct(_) | Type::Enum(_) | Type::Apply { .. } | Type::Param(_) | Type::Object(_) | Type::Ptr(_) | Type::PtrMut(_) | Type::Pool(_) | Type::Handle(_) | Type::Tainted(_) | Type::BoundedPtr(_) | Type::Region | Type::ArenaRef(_) | Type::Box(_) => {
             unreachable!("non-numeric type cannot be a divisor")
         }
     }
@@ -23879,6 +23953,7 @@ fn shift_helper(ty: &Type) -> &'static str {
         | Type::OwnedStr
         | Type::Array { .. }
         | Type::Vec(_)
+        | Type::Slice(_)
         | Type::Ref(_)
         | Type::RefMut(_)
         | Type::Task

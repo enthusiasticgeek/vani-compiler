@@ -437,6 +437,7 @@ fn llvm_byte_size(ty: &Type) -> u64 {
         Type::I32 | Type::U32 | Type::F32 => 4,
         Type::I64 | Type::U64 | Type::F64 => 8,
         Type::Str | Type::OwnedStr => 8, // char*
+        Type::Ref(inner) | Type::RefMut(inner) if matches!(**inner, Type::Slice(_)) => 16, // {T*, i64}
         Type::Ref(_) | Type::RefMut(_) => 8, // T*
         Type::FnPtr(_, _) => 8, // function pointer
         Type::Closure(_, _) => 16, // Arc 5c: {env_ptr, call_ptr}
@@ -487,6 +488,7 @@ fn llvm_byte_size(ty: &Type) -> u64 {
         Type::SkipList => 64, // closure #341: 8 fields incl. tail_node for O(1) max
         Type::Object(_) => 16, // fat pointer: vtable + data
         Type::Vec(_) => 24, // {data, len, cap} on 64-bit
+        Type::Slice(_) => 16, // {data, len}
         Type::Array { element, length } => llvm_byte_size(element) * length,
         Type::Tuple(elements) => elements.iter().map(llvm_byte_size).sum::<u64>().max(8),
         Type::Struct(name) => {
@@ -5452,6 +5454,19 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 value_ty, v, value_ty, elem_p
             ));
         }
+        TypedStmt::IndexAssign { name, index, value, base_ty, checked, .. }
+            if matches!(base_ty.deref(), Type::Slice(_)) =>
+        {
+            let Type::Slice(element) = base_ty.deref().clone() else { unreachable!() };
+            let sv = match ctx.locals.get(name) {
+                Some((_, a)) => a.clone(),
+                None => unreachable!("checker: index-assign on undeclared binding '{}'", name),
+            };
+            let val = emit_expr(value, ctx, out);
+            let p = emit_slice_elem_ptr(&sv, &element, index, *checked, ctx, out);
+            let elt = llvm_type_string(&element);
+            out.push_str(&format!("  store {} {}, {}* {}\n", elt, val, elt, p));
+        }
         TypedStmt::IndexAssign { name, index, field_path, value, base_ty, .. } => {
             let underlying = base_ty.deref().clone();
             let addr = match ctx.locals.get(name) {
@@ -6866,6 +6881,11 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             let dest = ctx.fresh_tmp();
             out.push_str(&format!("  {} = xor i1 {}, 1\n", dest, inner));
             dest
+        }
+        TypedExprKind::Cast { expr: inner, ty }
+            if matches!(ty, Type::Ref(t) | Type::RefMut(t) if matches!(**t, Type::Slice(_))) =>
+        {
+            emit_to_slice(inner, ty, ctx, out)
         }
         TypedExprKind::Cast { expr: inner, ty } => {
             let src_ty = inner.ty.clone();
@@ -12737,6 +12757,34 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 out.push_str(&format!("  {} = ptrtoint {} {} to i64\n", dest, pty, p));
                 return dest;
             }
+            if name == "slice" && args.len() == 3 {
+                let pair = llvm_type_string(&expr.ty);
+                let Type::Slice(element) = expr.ty.deref().clone() else { unreachable!() };
+                let elt = llvm_type_string(&element);
+                let sv = emit_expr(&args[0], ctx, out);
+                let lo = emit_expr(&args[1], ctx, out);
+                let hi = emit_expr(&args[2], ctx, out);
+                let data = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 0\n", data, pair, sv));
+                let len = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 1\n", len, pair, sv));
+                // lo <= hi <= len, as two bounds checks: hi < len + 1, lo < hi + 1.
+                let len1 = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = add i64 {}, 1\n", len1, len));
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", hi, len1));
+                let hi1 = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = add i64 {}, 1\n", hi1, hi));
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", lo, hi1));
+                let p = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = getelementptr inbounds {}, {}* {}, i64 {}\n", p, elt, elt, data, lo));
+                let n = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = sub i64 {}, {}\n", n, hi, lo));
+                let a = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = insertvalue {} undef, {}* {}, 0\n", a, pair, elt, p));
+                let b = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 1\n", b, pair, a, n));
+                return b;
+            }
             if name == "memory_barrier" {
                 out.push_str("  fence seq_cst\n");
                 return "0".to_string();
@@ -18423,6 +18471,15 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             dest
             } // close the `else` from the `__intent_atomic_` branch
         }
+        TypedExprKind::Index { array, index, checked } if matches!(array.ty.deref(), Type::Slice(_)) => {
+            let Type::Slice(element) = array.ty.deref().clone() else { unreachable!() };
+            let sv = emit_expr(array, ctx, out);
+            let p = emit_slice_elem_ptr(&sv, &element, index, *checked, ctx, out);
+            let elt = llvm_type_string(&element);
+            let v = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = load {}, {}* {}\n", v, elt, elt, p));
+            v
+        }
         TypedExprKind::Index { array, index, .. } => {
             // For a `Var(name)` collection base we know its alloca (or
             // for a ref param, the pointer itself). Strip Ref/RefMut
@@ -18808,6 +18865,12 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 "backend: Index on unsupported base — kind={:?}, ty={:?}",
                 array.kind, array.ty
             );
+        }
+        TypedExprKind::Len { array, .. } if matches!(array.ty.deref(), Type::Slice(_)) => {
+            let sv = emit_expr(array, ctx, out);
+            let v = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = extractvalue {} {}, 1\n", v, llvm_type_string(&array.ty), sv));
+            v
         }
         TypedExprKind::Len { array, length } => {
             // Array: the checker baked in the compile-time length.
@@ -20808,6 +20871,71 @@ fn widen_int_to_64(
 /// dominated by it (vani-sbc's unrolled filterbanks on the Pi 1).
 /// Unsigned indices keep the checked form: a u64 wrap lands in [0, c),
 /// which could be in range.
+/// `ref [T; N]` / `ref Vec<T>` / `ref [T]` (or `mut ref`) -> the slice
+/// value `{ T*, i64 }` covering the source's whole extent.
+fn emit_to_slice(inner: &TypedExpr, target: &Type, ctx: &mut FnCtx, out: &mut String) -> String {
+    let src = emit_expr(inner, ctx, out);
+    let src_inner = inner.ty.deref().clone();
+    let pair = llvm_type_string(target);
+    let (data, len) = match &src_inner {
+        Type::Slice(_) => return src,
+        Type::Array { element, length } => {
+            let agg = llvm_type_string(&src_inner);
+            let elt = llvm_type_string(element);
+            let p = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = getelementptr inbounds {}, {}* {}, i64 0, i64 0\n", p, agg, agg, src));
+            let _ = elt;
+            (p, length.to_string())
+        }
+        Type::Vec(element) => {
+            let s_ty = vec_struct_name(element);
+            let elt = llvm_type_string(element);
+            let dp = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = getelementptr {}, {}* {}, i64 0, i32 0\n", dp, s_ty, s_ty, src));
+            let d = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = load {}*, {}** {}\n", d, elt, elt, dp));
+            let lp = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = getelementptr {}, {}* {}, i64 0, i32 1\n", lp, s_ty, s_ty, src));
+            let l = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = load i64, i64* {}\n", l, lp));
+            (d, l)
+        }
+        other => unreachable!("checker: slice from {:?}", other),
+    };
+    let a = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = insertvalue {} undef, {}* {}, 0\n", a, pair, llvm_type_string(match &src_inner { Type::Array { element, .. } | Type::Vec(element) => element, _ => unreachable!() }), data));
+    let b = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 1\n", b, pair, a, len));
+    b
+}
+
+/// Pointer to element `index` of the slice value `sv` (`{ T*, i64 }`),
+/// bounds-checked against the slice's run-time length unless `checked`
+/// is false (proven in range).
+fn emit_slice_elem_ptr(
+    sv: &str,
+    element: &Type,
+    index: &TypedExpr,
+    checked: bool,
+    ctx: &mut FnCtx,
+    out: &mut String,
+) -> String {
+    let elt = llvm_type_string(element);
+    let pair = format!("{{ {}*, i64 }}", elt);
+    let data = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = extractvalue {} {}, 0\n", data, pair, sv));
+    let idx_v = emit_index_expr(index, ctx, out);
+    let idx = widen_index_to_64(&idx_v, &index.ty, ctx, out);
+    if checked {
+        let len = ctx.fresh_tmp();
+        out.push_str(&format!("  {} = extractvalue {} {}, 1\n", len, pair, sv));
+        out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", idx, len));
+    }
+    let p = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = getelementptr inbounds {}, {}* {}, i64 {}\n", p, elt, elt, data, idx));
+    p
+}
+
 fn emit_index_expr(index: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
     if let Some(v) = emit_index_affine(index, 0, ctx, out) {
         return v;
@@ -50026,6 +50154,11 @@ pub fn llvm_type_string(ty: &Type) -> String {
             format!("[{} x {}]", length, llvm_type_string(element))
         }
         Type::Vec(element) => vec_struct_name(element),
+        // `ref [T]` / `mut ref [T]`: a {pointer, length} pair by value.
+        Type::Ref(inner) | Type::RefMut(inner) if matches!(**inner, Type::Slice(_)) => {
+            let Type::Slice(element) = &**inner else { unreachable!() };
+            format!("{{ {}*, i64 }}", llvm_type_string(element))
+        }
         Type::Ref(inner) | Type::RefMut(inner) => {
             format!("{}*", llvm_type_string(inner))
         }

@@ -72,6 +72,7 @@ pub fn canonical_shape(ty: &Type, depth: u32) -> String {
         Type::OwnedStr => "OwnedStr".to_string(),
         Type::Array { element, length } => format!("Array<{},{}>", rec(element), length),
         Type::Vec(inner) => format!("Vec<{}>", rec(inner)),
+        Type::Slice(inner) => format!("[{}]", rec(inner)),
         Type::Vec128(inner) => format!("Vec128<{}>", rec(inner)),
         Type::Vec256(inner) => format!("Vec256<{}>", rec(inner)),
         Type::Vec512(inner) => format!("Vec512<{}>", rec(inner)),

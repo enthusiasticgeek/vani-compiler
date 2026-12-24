@@ -2660,6 +2660,13 @@ impl Parser {
             .is_some()
         {
             let element = self.parse_type()?;
+            // `[T]` (no `; N`): a slice, valid behind `ref` / `mut ref`.
+            if self
+                .match_token(|kind| matches!(kind, TokenKind::RBracket))
+                .is_some()
+            {
+                return Ok(Type::Slice(Box::new(element)));
+            }
             self.expect_keyword("';'", |kind| matches!(kind, TokenKind::Semicolon))?;
             let length_token = self.bump();
             // Accept either an integer literal or an

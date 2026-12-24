@@ -427,6 +427,18 @@ implement Drawable for Point {
 | `UnionFind` | | path-compression + union-by-rank; `union_find_new/union/find` |
 | `BloomFilter` | | probabilistic membership; `bloom_filter_insert/contains` |
 
+### Slices
+
+`ref [T]` / `mut ref [T]` is a view of a run of `T` with a run-time length
+(integer, float or `bool` elements). A `ref`/`mut ref` to `[T; N]` or
+`Vec<T>` converts to it implicitly; `mut ref [T]` needs a `mut ref` source.
+`len(s)` is its length (`u64`); `s[i]` and `s[i] = v` are checked against it
+(elided when proven). `slice(r, lo, hi)` is elements `lo..hi` of an array,
+Vec or slice reference, keeping its mutability, and traps unless
+`lo <= hi <= len(r)`. A slice is a borrow of its source for aliasing and
+escape purposes. See the tutorial "Slices: one function for every buffer
+size" and docs/slices_design.md.
+
 ---
 
 ## Strings

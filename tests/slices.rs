@@ -1,0 +1,140 @@
+//! Slices `ref [T]` / `mut ref [T]` (docs/slices_design.md, stage 1),
+//! on both tree backends, including the cases that must trap or be
+//! rejected.
+
+use std::process::Command;
+use vani::compile;
+
+fn run(src: &str, backend_c: bool) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!(
+        "vani-slices-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.vani");
+    std::fs::write(&path, src).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vanic"));
+    cmd.arg("run").arg(&path);
+    if backend_c {
+        cmd.arg("--backend=c");
+    }
+    let out = cmd.output().expect("run vanic");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn expect_output(src: &str, expected: &str) {
+    for c in [false, true] {
+        let (code, out, err) = run(src, c);
+        assert_eq!(code, 0, "backend_c={} stderr:\n{}", c, err);
+        assert_eq!(out.trim(), expected.trim(), "backend_c={}", c);
+    }
+}
+
+fn expect_trap(src: &str) {
+    for c in [false, true] {
+        let (code, out, err) = run(src, c);
+        assert_ne!(code, 0, "backend_c={} must trap; out={:?} err={:?}", c, out, err);
+        assert!(err.contains("out of bounds"), "backend_c={} stderr:\n{}", c, err);
+    }
+}
+
+fn errors(src: &str) -> Vec<String> {
+    match compile(src) {
+        Ok(_) => Vec::new(),
+        Err(d) => d.into_iter().filter(|d| d.is_error()).map(|d| d.message).collect(),
+    }
+}
+
+const HELPERS: &str = r#"
+fn total(xs: ref [i64]) -> i64 {
+  let s: i64 = 0;
+  let i: u64 = 0;
+  while i < len(xs) { s = s + xs[i]; i = i + 1; }
+  return s;
+}
+fn fill(dst: mut ref [u8], v: u8) -> i64 {
+  let i: u64 = 0;
+  while i < len(dst) { dst[i] = v; i = i + 1; }
+  return 0;
+}
+fn at(xs: ref [i64], i: u64) -> i64 { return xs[i]; }
+"#;
+
+#[test]
+fn arrays_vecs_and_subslices_coerce_and_run() {
+    let src = format!(
+        "{}{}",
+        HELPERS,
+        r#"
+fn main() -> i64 {
+  let a: [i64; 6] = [1, 2, 3, 4, 5, 6];
+  let v: Vec<i64> = vec(10, 20, 30);
+  print total(ref a);
+  print total(ref v);
+  print total(slice(ref a, 1, 4));
+  print total(slice(slice(ref a, 1, 5), 2, 4));
+  print total(slice(ref v, 3, 3));
+  let b: [u8; 6] = [0; 6];
+  let _ = fill(slice(mut ref b, 2, 5), 9);
+  print b[1] as i64;
+  print b[2] as i64;
+  print b[4] as i64;
+  print b[5] as i64;
+  return 0;
+}
+"#
+    );
+    expect_output(&src, "21\n60\n9\n9\n0\n0\n9\n9\n0");
+}
+
+#[test]
+fn index_equal_to_len_traps() {
+    let src = format!("{}{}", HELPERS, "fn main() -> i64 { let a: [i64; 4] = [1, 2, 3, 4]; print at(slice(ref a, 1, 3), 2); return 0; }\n");
+    expect_trap(&src);
+}
+
+#[test]
+fn write_past_the_end_traps() {
+    let src = r#"
+fn poke(d: mut ref [u8], i: u64) -> i64 { d[i] = 1; return 0; }
+fn main() -> i64 { let b: [u8; 8] = [0; 8]; let _ = poke(slice(mut ref b, 0, 4), 4); print b[4] as i64; return 0; }
+"#;
+    expect_trap(src);
+}
+
+#[test]
+fn bad_slice_bounds_trap() {
+    let lo_gt_hi = format!("{}{}", HELPERS, "fn main() -> i64 { let a: [i64; 4] = [1, 2, 3, 4]; print total(slice(ref a, 3, 2)); return 0; }\n");
+    expect_trap(&lo_gt_hi);
+    let hi_gt_len = format!("{}{}", HELPERS, "fn main() -> i64 { let a: [i64; 4] = [1, 2, 3, 4]; print total(slice(ref a, 1, 5)); return 0; }\n");
+    expect_trap(&hi_gt_len);
+}
+
+#[test]
+fn shared_slices_are_read_only() {
+    let e = errors("fn w(d: ref [u8]) -> i64 { d[0] = 1; return 0; }\nfn main() -> i64 { return 0; }\n");
+    assert!(!e.is_empty(), "writing through `ref [u8]` must be rejected");
+    let e = errors(&format!("{}{}", HELPERS, "fn main() -> i64 { let b: [u8; 4] = [0; 4]; let _ = fill(ref b, 1); return 0; }\n"));
+    assert!(!e.is_empty(), "`ref` cannot become `mut ref [u8]`");
+}
+
+#[test]
+fn two_mutable_slices_of_one_buffer_are_rejected() {
+    let src = r#"
+fn cp(d: mut ref [u8], s: mut ref [u8]) -> i64 { d[0] = s[0]; return 0; }
+fn main() -> i64 { let b: [u8; 8] = [0; 8]; let _ = cp(mut ref b, mut ref b); return 0; }
+"#;
+    assert!(errors(src).iter().any(|m| m.contains("argument list aliases")), "{:?}", errors(src));
+}
+
+#[test]
+fn element_type_must_match() {
+    let e = errors(&format!("{}{}", HELPERS, "fn main() -> i64 { let a: [i32; 4] = [1, 2, 3, 4]; print total(ref a); return 0; }\n"));
+    assert!(!e.is_empty(), "[i32; 4] must not become [i64]");
+}

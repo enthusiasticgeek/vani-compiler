@@ -648,6 +648,11 @@ fn ssa_type_supported(ty: &Type) -> bool {
     if matches!(ty, Type::Array { .. }) {
         return false;
     }
+    // Slices (`ref [T]`) are lowered by the tree backends only
+    // (docs/slices_design.md, stage 1).
+    if format!("{:?}", ty).contains("Slice(") {
+        return false;
+    }
     // BUG-218: see `ty_contains_non_i64_mutex_family`'s own doc
     // comment above.
     if ty_contains_non_i64_mutex_family(ty) {

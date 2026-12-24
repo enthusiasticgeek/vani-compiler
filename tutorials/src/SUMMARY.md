@@ -71,6 +71,7 @@
 - [Debugging with gdb/lldb -- primer](intermediate/10d_debugging_primer.md)
 - [`Option<T>` and the option builtins](intermediate/13_option.md)
 - [`HashMap<K,V>` and `HashSet<T>`](intermediate/14_collections.md)
+- [Slices: one function for every buffer size](intermediate/14b_slices.md)
 - [Math, random numbers, and clone](intermediate/15_math_rng.md)
 - [Math library deep-dive: special functions, ML activations, bit ops](intermediate/15a_math_deep.md)
 - [Vec statistics and combinators](intermediate/15b_vec_stats.md)

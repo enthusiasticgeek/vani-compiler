@@ -1,0 +1,108 @@
+# Slices: one function for every buffer size
+
+A **slice** is a view of a run of elements: a pointer plus a length known at
+run time. `ref [T]` is a read-only slice, `mut ref [T]` a writable one. A
+function that takes a slice works on a `[T; N]` of any `N`, on a `Vec<T>`,
+or on any part of either, and every access is checked against the slice's
+real length.
+
+Before slices, a routine over "some bytes" had to be written once per array
+size, or take a larger array plus an offset and a length that it had to
+check by hand.
+
+## Taking a slice
+
+```vani
+fn checksum(data: ref [u8]) -> i64 {
+  let s: i64 = 0;
+  let i: u64 = 0;
+  while i < len(data) {
+    s = s + data[i] as i64;
+    i = i + 1;
+  }
+  return s;
+}
+```
+
+`len(data)` is the slice's length (a `u64`), and `data[i]` is bounds-checked
+against it. When the compiler can prove an index is in range, the check is
+removed.
+
+## Passing arrays, Vecs and parts of them
+
+A `ref` to an array or a Vec converts to a slice automatically: the slice
+covers the whole thing. `slice(r, lo, hi)` is the part from `lo` up to (not
+including) `hi`:
+
+```vani
+let small: [u8; 4] = [1, 2, 3, 4];
+let big: [u8; 64] = [1; 64];
+let v: Vec<u8> = vec(10 as u8, 20 as u8, 30 as u8);
+
+print "small:", checksum(ref small);
+print "big:", checksum(ref big);
+print "vec:", checksum(ref v);
+print "middle of small:", checksum(slice(ref small, 1, 3));
+
+let header: ref [u8] = slice(ref big, 0, 8);
+print "header length:", len(header) as i64;
+```
+
+`slice` traps at run time unless `lo <= hi <= len(r)`.
+
+## Writing through a slice
+
+```vani
+fn fill(dst: mut ref [u8], v: u8) -> i64 {
+  let i: u64 = 0;
+  while i < len(dst) {
+    dst[i] = v;
+    i = i + 1;
+  }
+  return 0;
+}
+
+let buf: [u8; 8] = [0; 8];
+let _ = fill(slice(mut ref buf, 2, 6), 255);
+```
+
+A `mut ref [T]` can only come from a `mut ref`; a `ref` gives a read-only
+slice, and writing through it is a compile error.
+
+## Running it
+
+The full program is `examples/language/english/slices.vani`:
+
+```console
+$ vanic run examples/language/english/slices.vani
+small: 10
+big: 64
+vec: 60
+middle of small: 5
+header length: 8
+buf[1], buf[2], buf[5], buf[6]: 0 255 255 0
+```
+
+`--backend=c` prints the same.
+
+## Rules
+
+- A slice never owns its elements; it is always behind `ref` or `mut ref`.
+- Element types: integers, floats and `bool`.
+- Converting `[T; N]` or `Vec<T>` to `[T]` needs the same `T`: a `[i32; 4]`
+  is not a `ref [i64]`.
+- A mutable slice is a mutable borrow of its source. Passing two mutable
+  slices of one buffer to the same call is rejected, as is a `mut ref`
+  argument next to another use of the same buffer.
+- Each slice is two words (pointer and length): the stack-depth analysis
+  counts 16 bytes per slice parameter.
+
+## Errors you may see
+
+- `index out of bounds: 2, len 2`: an index equal to or past the slice's
+  length, at run time.
+- `cannot index-assign through reference to ...` / `must be assignable to
+  mut ref [u8]`: writing through, or asking for, a writable slice of
+  something borrowed read-only.
+- `argument list aliases 'b'`: the same buffer passed twice where one use
+  is mutable.
