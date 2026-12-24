@@ -2130,12 +2130,28 @@ fn check_impl(
         }
     } else {
         let tls_snapshot = TlsSnapshot::capture();
-        let indices: Vec<usize> = (0..num_functions).collect();
-        let chunk_size = (num_functions + n_threads - 1) / n_threads;
+        // 2026-12-24: dynamic scheduling. Fixed contiguous chunks left a
+        // thread holding a run of huge functions (DhruvaOS: a few take
+        // 10-20 s each) while the rest sat idle -- about 2 of 4 cores busy.
+        // Threads now pull the next function from a shared counter,
+        // largest (by source extent) first, so the long ones start early
+        // and the small ones fill the gaps. Results are re-sorted by
+        // index below, so output order is unchanged.
+        let fn_extent = |f: &crate::ast::Function| -> usize {
+            match (f.body.first(), f.body.last()) {
+                (Some(a), Some(b)) => b.span().end.saturating_sub(a.span().start),
+                _ => 0,
+            }
+        };
+        let mut order: Vec<usize> = (0..num_functions).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(fn_extent(&program.functions[i])));
+        let next = std::sync::atomic::AtomicUsize::new(0);
         let results_mutex: std::sync::Mutex<Vec<(usize, TypedFunction, Vec<Diagnostic>)>> =
             std::sync::Mutex::new(Vec::with_capacity(num_functions));
         std::thread::scope(|scope| {
-            for chunk in indices.chunks(chunk_size) {
+            for _ in 0..n_threads {
+                let order = &order;
+                let next = &next;
                 let tls_snapshot = &tls_snapshot;
                 let program_functions = &program.functions;
                 let signatures = &signatures;
@@ -2146,8 +2162,10 @@ fn check_impl(
                 let results_mutex = &results_mutex;
                 scope.spawn(move || {
                     tls_snapshot.restore();
-                    let mut local_results = Vec::with_capacity(chunk.len());
-                    for &idx in chunk {
+                    let mut local_results = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&idx) = order.get(k) else { break };
                         let function = &program_functions[idx];
                         let mut local_diags = Vec::new();
                         let fn_t0 = std::time::Instant::now();
@@ -26899,7 +26917,7 @@ fn check_call(
         );
     }
 
-    check_arg_aliasing(args, env, span, diagnostics);
+    check_arg_aliasing(args, &signature.params, env, span, diagnostics);
 
     // Cross-function double-acquire check. For each
     // parameter the callee marks as "this function locks
@@ -27195,32 +27213,62 @@ enum ArgKind {
     RefMut,
 }
 
-fn classify_arg(arg: &Expr, env: &Env) -> Option<(String, ArgKind)> {
+/// Root variable and field path of a borrowed place: `s` -> ("s", []),
+/// `s.a.b` -> ("s", ["a", "b"]). Anything else (an index, a call) is not a
+/// tracked place.
+fn arg_place(e: &Expr) -> Option<(String, Vec<String>)> {
+    match &e.kind {
+        ExprKind::Var(name) => Some((name.clone(), Vec::new())),
+        ExprKind::FieldAccess { object, field } => {
+            let (root, mut path) = arg_place(object)?;
+            path.push(field.clone());
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+/// 2026-12-24: places are tracked through field paths (`mut ref s.v` used
+/// to be invisible, so `f(mut ref s.v, mut ref s.v)` passed two live
+/// `&mut` to one Vec), and passing a `mut ref` binding itself is a
+/// reborrow of what it points at (`f(x, x)` with `x: mut ref T` was
+/// likewise accepted).
+fn classify_arg(arg: &Expr, param: Option<&Type>, env: &Env) -> Option<(String, Vec<String>, ArgKind)> {
     match &arg.kind {
         ExprKind::Var(name) => {
             let info = env.lookup(name)?;
-            if info.ty.is_copy() {
-                // Copy types (including ref types) don't cause aliasing in
-                // their primary form. Re-borrows of `&T` / `&mut T` could
-                // alias the underlying owner but we don't track that yet.
-                None
-            } else {
-                Some((name.clone(), ArgKind::Move))
+            match &info.ty {
+                // A `mut ref Vec<T>` binding handed to a `mut ref`
+                // parameter is a second live `&mut` to the same Vec (a
+                // `ref` parameter makes it a shared reborrow). Scoped to
+                // Vec on purpose: Vec parameters get LLVM `noalias`, and a
+                // Vec cannot be fabricated from an address. Byte buffers
+                // passed as both source and destination of an in-place
+                // operation (`copy(buf, 0, buf, off, n)`) stay allowed --
+                // existing code relies on it, and they get no `noalias`.
+                Type::RefMut(inner) if matches!(**inner, Type::Vec(_)) => {
+                    if matches!(param, Some(Type::Ref(_))) {
+                        Some((name.clone(), Vec::new(), ArgKind::Ref))
+                    } else {
+                        Some((name.clone(), Vec::new(), ArgKind::RefMut))
+                    }
+                }
+                Type::Ref(inner) if matches!(**inner, Type::Vec(_)) => {
+                    Some((name.clone(), Vec::new(), ArgKind::Ref))
+                }
+                Type::Ref(_) | Type::RefMut(_) => None,
+                // Other Copy values don't alias anything.
+                ty if ty.is_copy() => None,
+                _ => Some((name.clone(), Vec::new(), ArgKind::Move)),
             }
         }
         ExprKind::Ref { inner } => {
-            if let ExprKind::Var(name) = &inner.kind {
-                Some((name.clone(), ArgKind::Ref))
-            } else {
-                None
-            }
+            let (root, path) = arg_place(inner)?;
+            Some((root, path, ArgKind::Ref))
         }
         ExprKind::RefMut { inner } => {
-            if let ExprKind::Var(name) = &inner.kind {
-                Some((name.clone(), ArgKind::RefMut))
-            } else {
-                None
-            }
+            let (root, path) = arg_place(inner)?;
+            Some((root, path, ArgKind::RefMut))
         }
         _ => None,
     }
@@ -27228,20 +27276,43 @@ fn classify_arg(arg: &Expr, env: &Env) -> Option<(String, ArgKind)> {
 
 fn check_arg_aliasing(
     args: &[Expr],
+    params: &[Type],
     env: &Env,
     span: Span,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut by_target: HashMap<String, Vec<ArgKind>> = HashMap::new();
-    for arg in args {
-        if let Some((target, kind)) = classify_arg(arg, env) {
-            by_target.entry(target).or_default().push(kind);
+    let mut by_target: std::collections::BTreeMap<String, Vec<(Vec<String>, ArgKind)>> =
+        std::collections::BTreeMap::new();
+    for (i, arg) in args.iter().enumerate() {
+        if let Some((target, path, kind)) = classify_arg(arg, params.get(i), env) {
+            by_target.entry(target).or_default().push((path, kind));
         }
     }
-    for (target, kinds) in &by_target {
-        let mut_count = kinds.iter().filter(|k| **k == ArgKind::RefMut).count();
-        let move_count = kinds.iter().filter(|k| **k == ArgKind::Move).count();
-        if mut_count > 0 && kinds.len() > 1 {
+    for (target, uses) in &by_target {
+        // Two uses overlap when one place contains the other (`s` and
+        // `s.v`, or `s.v` twice); `s.v` and `s.w` are disjoint.
+        let overlaps = |a: &Vec<String>, b: &Vec<String>| {
+            let n = a.len().min(b.len());
+            a[..n] == b[..n]
+        };
+        let mut mut_conflict = false;
+        let mut move_conflict = false;
+        for x in 0..uses.len() {
+            for y in (x + 1)..uses.len() {
+                let (pa, ka) = &uses[x];
+                let (pb, kb) = &uses[y];
+                if !overlaps(pa, pb) {
+                    continue;
+                }
+                if *ka == ArgKind::RefMut || *kb == ArgKind::RefMut {
+                    mut_conflict = true;
+                }
+                if *ka == ArgKind::Move || *kb == ArgKind::Move {
+                    move_conflict = true;
+                }
+            }
+        }
+        if mut_conflict {
             diagnostics.push(
                 Diagnostic::new(
                     span,
@@ -27256,7 +27327,7 @@ fn check_arg_aliasing(
                 ),
             );
         }
-        if move_count > 0 && kinds.len() > 1 {
+        if move_conflict {
             diagnostics.push(
                 Diagnostic::new(
                     span,

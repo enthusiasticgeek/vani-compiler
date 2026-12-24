@@ -2967,9 +2967,25 @@ fn emit_function(
         if i > 0 || sret {
             out.push_str(", ");
         }
+        // 2026-12-24: a `mut ref Vec<T>` parameter is the only live path
+        // to that Vec for the duration of the call -- the borrow checker
+        // rejects passing it twice, through a field path, or alongside a
+        // stored `mut ref` to it, and a Vec cannot be fabricated from an
+        // address. Telling LLVM (`noalias`) lets it keep the Vec's data
+        // pointer and length in registers across stores to other buffers
+        // instead of reloading them (graph BFS: -26%). Not for
+        // `#[no_mangle]` functions, whose C/asm callers are unchecked.
+        let noalias = if !function.no_mangle
+            && matches!(&param.ty, Type::RefMut(inner) if matches!(**inner, Type::Vec(_)))
+        {
+            " noalias"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "{} %arg_{}",
+            "{}{} %arg_{}",
             llvm_type_string(&param.ty),
+            noalias,
             llvm_mangle_ident(&param.name)
         ));
     }

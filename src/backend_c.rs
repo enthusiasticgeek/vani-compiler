@@ -12265,14 +12265,20 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
                 sn = struct_name,
                 ct = ct,
             ));
+            // 2026-12-24: default `sort()` uses the same runtime as the
+            // LLVM backend (radix for i64, pdqsort with a heapsort depth
+            // limit for f64) instead of a plain function-pointer quicksort
+            // with no O(n^2) guard. Embedded, not linked, so `vanic emit
+            // --backend=c` output still compiles on its own.
+            out.push_str(&sort_runtime_embed());
+            let entry = if matches!(element, Type::I64) { "vani_sort_i64" } else { "vani_sort_f64" };
             out.push_str(&format!(
                 "static INTENT_UNUSED int64_t {sn}__sort({sn}* xs) {{\
-\n    if (xs->len > 1) {{\
-\n        {sn}__qsort_impl(xs->data, 0, (int64_t)xs->len - 1, {sn}__cmp_ascending);\
-\n    }}\
+\n    {entry}(xs->data, (int64_t)xs->len);\
 \n    return 0;\
 \n}}\n",
                 sn = struct_name,
+                entry = entry,
             ));
         }
         out.push_str(&format!(
@@ -22460,6 +22466,22 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
 /// A by-value array argument is a C array parameter (decays to a
 /// pointer). An array-returning call yields the `intent_arr_ret_*`
 /// wrapper struct instead, so pass its `.data` member.
+/// `src/sort_runtime.c` as embeddable C: include-guarded (emitted once
+/// even when both Vec<i64> and Vec<f64> need it), without its file-wide
+/// `#pragma GCC optimize` (which would apply to all the user code after
+/// it), and with its internal macros undefined afterwards.
+fn sort_runtime_embed() -> String {
+    let body = include_str!("sort_runtime.c")
+        .replace("#pragma GCC optimize(\"O3,unroll-loops,prefetch-loop-arrays\")", "");
+    format!(
+        "#ifndef VANI_SORT_RUNTIME_EMBEDDED\n#define VANI_SORT_RUNTIME_EMBEDDED 1\n#define VANI_SORT_NO_VEC_WRAPPERS 1\n{}\n#undef VANI_SORT_NO_VEC_WRAPPERS\n\
+         #undef ISORT\n#undef BLOCK\n#undef NINTHER\n#undef RADIX_MIN\n#undef RADIX_BITS\n\
+         #undef RADIX_SIZE\n#undef DEFINE_SORT\n#undef VANI_SORT_MASK_GE\n#undef VANI_SORT_MASK_LT\n\
+         #endif\n",
+        body
+    )
+}
+
 fn emit_call_arg(a: &TypedExpr) -> String {
     let s = emit_expr(a);
     if matches!(a.ty, Type::Array { .. }) && matches!(a.kind, TypedExprKind::Call { .. }) {

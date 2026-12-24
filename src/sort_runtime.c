@@ -91,6 +91,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct { int64_t *data; int64_t len; int64_t cap; } VecI64;
 typedef struct { double  *data; int64_t len; int64_t cap; } VecF64;
@@ -485,44 +487,103 @@ static int ilog2_n(int64_t n) {
     return n > 1 ? (int)(63 - __builtin_clzll((uint64_t)n)) : 0;
 }
 
-/* Public entry points — names match `declare` in backend_llvm.rs. */
+/* LSD radix sort for i64 (2026-12-24). Integer keys need no comparisons:
+ * 8-bit digits (256 output streams scatter far better than 2048: measured
+ * 14 vs 22 ms), sign bit flipped so the unsigned order is the signed
+ * order. A first sweep ORs every key's difference from the first key, so a
+ * digit position where all keys agree is skipped entirely (31-bit values:
+ * 4 passes, not 8). O(n) time, n words of scratch. Returns 0 -- caller
+ * falls back to pdqsort -- below the size threshold or if the scratch
+ * allocation fails. Integers that compare equal are indistinguishable, so
+ * stability is moot. 1M random 31-bit i64: 85 ms (pdqsort) -> 14 ms; full 64-bit: 29 ms. */
+#define RADIX_MIN 1024
+#define RADIX_BITS 8
+#define RADIX_SIZE (1u << RADIX_BITS)
+static int si_radix(int64_t *a, int64_t n) {
+    if (n < RADIX_MIN) return 0;
+    const uint64_t flip = (uint64_t)1 << 63;
+    uint64_t *src = (uint64_t *)a;
+    uint64_t first = src[0] ^ flip, diff = 0;
+    for (int64_t i = 0; i < n; i++) diff |= (src[i] ^ flip) ^ first;
+    if (diff == 0) return 1;                 /* all equal: already sorted */
+    int active[8], np = 0;
+    for (int sh = 0; sh < 64; sh += RADIX_BITS)
+        if ((diff >> sh) & (RADIX_SIZE - 1)) active[np++] = sh;
+    uint64_t *tmp = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    if (!tmp) return 0;
+    size_t (*cnt)[RADIX_SIZE] = calloc((size_t)np, sizeof *cnt);
+    if (!cnt) { free(tmp); return 0; }
+    /* One sweep builds every active digit's histogram. */
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t k = src[i] ^ flip;
+        for (int p = 0; p < np; p++) cnt[p][(k >> active[p]) & (RADIX_SIZE - 1)]++;
+    }
+    uint64_t *dst = tmp;
+    for (int p = 0; p < np; p++) {
+        size_t sum = 0;
+        for (unsigned d = 0; d < RADIX_SIZE; d++) { size_t c = cnt[p][d]; cnt[p][d] = sum; sum += c; }
+        const int sh = active[p];
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = src[i];
+            dst[cnt[p][((k ^ flip) >> sh) & (RADIX_SIZE - 1)]++] = k;
+        }
+        uint64_t *t = src; src = dst; dst = t;
+    }
+    if (src != (uint64_t *)a) memcpy(a, src, (size_t)n * sizeof(uint64_t));
+    free(cnt);
+    free(tmp);
+    return 1;
+}
 
-int64_t intent_vec_i64__sort(VecI64 *xs) {
-    int64_t n = xs->len;
-    if (n < 2) return 0;
-    int64_t *a = xs->data;
+/* Plain-array entry points, shared by the Vec wrappers below and by the
+ * C backend (which embeds this file). */
+void vani_sort_i64(int64_t *a, int64_t n) {
+    if (n < 2) return;
     /* Pattern detection: reverse-sorted → reverse in O(n) and return.
-     * Uses >= so that equal-element runs are treated as non-ascending
-     * (reversing a run of equal elements is a no-op, so this is safe).
-     * For random data the scan stops at the first ascending pair
-     * (expected at position 1), costing 1 comparison. */
+     * Already-ascending input is caught by si_recurse's own scan. */
     { int64_t *p = a;
       while (p + 1 < a + n && *p >= *(p+1)) p++;
       if (p + 1 == a + n) {
           int64_t *l = a, *r = a + n - 1;
           while (l < r) { int64_t t = *l; *l++ = *r; *r-- = t; }
-          return 0;
+          return;
       }
     }
+    { int64_t *p = a;
+      while (p + 1 < a + n && *p <= *(p+1)) p++;
+      if (p + 1 == a + n) return;
+    }
+    if (si_radix(a, n)) return;
     si_recurse(a, a + n - 1, 2 * ilog2_n(n));
-    return 0;
 }
 
-int64_t intent_vec_double__sort(VecF64 *xs) {
-    int64_t n = xs->len;
-    if (n < 2) return 0;
-    double *a = xs->data;
-    /* Pattern detection: reverse-sorted → reverse in O(n) and return.
-     * NaN: *p >= *(p+1) is false when either is NaN, so the scan stops
-     * early and we fall through to the general sort (correct behavior). */
+void vani_sort_f64(double *a, int64_t n) {
+    if (n < 2) return;
+    /* NaN: *p >= *(p+1) is false when either is NaN, so the scan stops
+     * early and we fall through to the general sort. */
     { double *p = a;
       while (p + 1 < a + n && *p >= *(p+1)) p++;
       if (p + 1 == a + n) {
           double *l = a, *r = a + n - 1;
           while (l < r) { double t = *l; *l++ = *r; *r-- = t; }
-          return 0;
+          return;
       }
     }
     sd_recurse(a, a + n - 1, 2 * ilog2_n(n));
+}
+
+/* Public entry points — names match `declare` in backend_llvm.rs.
+ * Left out when the C backend embeds this file: it defines its own
+ * `intent_vec_double__sort` for its own Vec struct. */
+#ifndef VANI_SORT_NO_VEC_WRAPPERS
+
+int64_t intent_vec_i64__sort(VecI64 *xs) {
+    vani_sort_i64(xs->data, xs->len);
     return 0;
 }
+
+int64_t intent_vec_double__sort(VecF64 *xs) {
+    vani_sort_f64(xs->data, xs->len);
+    return 0;
+}
+#endif /* VANI_SORT_NO_VEC_WRAPPERS */

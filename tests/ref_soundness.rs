@@ -86,3 +86,72 @@ fn coercion_does_not_grant_write_access_or_go_the_other_way() {
     let up = "static S: [u8; 16];\nfn main() -> i64 { let r: ref [u8; 16] = addr_view(S, 16); let w: mut ref [u8; 16] = r; return 0; }\n";
     assert!(!errors(up).is_empty(), "ref -> mut ref must be rejected");
 }
+
+// 2026-12-24: call-argument aliasing through field paths and reborrows.
+const ALIAS_PRELUDE: &str = r#"
+struct S { v: Vec<i64>, w: Vec<i64> }
+fn f(x: mut ref Vec<i64>, y: mut ref Vec<i64>) -> i64 { let _ = push(x, 1); return len(y) as i64; }
+fn g(x: ref Vec<i64>, y: mut ref Vec<i64>) -> i64 { let _ = push(y, 1); return len(x) as i64; }
+fn k(x: ref Vec<i64>, y: ref Vec<i64>) -> i64 { return len(x) as i64 + len(y) as i64; }
+"#;
+
+fn alias_errors(body: &str) -> Vec<String> {
+    let src = format!(
+        "{}fn main() -> i64 {{\n  let s: S = S {{ v: vec_with_capacity(4), w: vec_with_capacity(4) }};\n  {}\n  return 0;\n}}\n",
+        ALIAS_PRELUDE, body
+    );
+    errors(&src).into_iter().filter(|m| m.contains("argument list aliases")).collect()
+}
+
+#[test]
+fn two_mut_borrows_of_the_same_field_are_rejected() {
+    assert!(!alias_errors("print f(mut ref s.v, mut ref s.v);").is_empty());
+    assert!(!alias_errors("print g(ref s.v, mut ref s.v);").is_empty());
+}
+
+#[test]
+fn disjoint_fields_and_shared_borrows_are_accepted() {
+    assert!(alias_errors("print f(mut ref s.v, mut ref s.w);").is_empty());
+    assert!(alias_errors("print k(ref s.v, ref s.v);").is_empty());
+}
+
+#[test]
+fn a_mut_ref_vec_parameter_passed_twice_is_rejected() {
+    let src = format!(
+        "{}fn h(x: mut ref Vec<i64>) -> i64 {{ return f(x, x); }}\nfn main() -> i64 {{ return 0; }}\n",
+        ALIAS_PRELUDE
+    );
+    assert!(errors(&src).iter().any(|m| m.contains("argument list aliases 'x'")), "{:?}", errors(&src));
+    // Two shared reborrows of it are fine.
+    let ok = format!(
+        "{}fn h(x: mut ref Vec<i64>) -> i64 {{ return k(x, x); }}\nfn main() -> i64 {{ return 0; }}\n",
+        ALIAS_PRELUDE
+    );
+    assert!(errors(&ok).is_empty(), "{:?}", errors(&ok));
+}
+
+#[test]
+fn in_place_byte_buffer_operations_stay_allowed() {
+    // copy(dst, src) on one buffer: existing kernel code relies on this.
+    let src = r#"
+fn cp(d: mut ref [u8; 8], s: ref [u8; 8]) -> i64 { d[0] = s[1]; return 0; }
+fn h(b: mut ref [u8; 8]) -> i64 { return cp(b, b); }
+fn main() -> i64 { return 0; }
+"#;
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn mut_ref_vec_parameters_are_noalias_in_llvm_ir() {
+    let src = format!(
+        "{}fn a(x: [u8; 4], y: mut ref [u8; 4]) -> i64 {{ y[0] = x[0]; return 0; }}\nfn main() -> i64 {{ return 0; }}\n",
+        ALIAS_PRELUDE
+    );
+    let ir = compile_to_llvm(&src).expect("compiles");
+    let f_line = ir.lines().find(|l| l.starts_with("define") && l.contains("@fn_f(")).expect("fn_f");
+    assert_eq!(f_line.matches("noalias").count(), 2, "{}", f_line);
+    let g_line = ir.lines().find(|l| l.starts_with("define") && l.contains("@fn_g(")).expect("fn_g");
+    assert_eq!(g_line.matches("noalias").count(), 1, "{}", g_line);
+    let a_line = ir.lines().find(|l| l.starts_with("define") && l.contains("@fn_a(")).expect("fn_a");
+    assert!(!a_line.contains("noalias"), "{}", a_line);
+}
