@@ -138,3 +138,65 @@ fn element_type_must_match() {
     let e = errors(&format!("{}{}", HELPERS, "fn main() -> i64 { let a: [i32; 4] = [1, 2, 3, 4]; print total(ref a); return 0; }\n"));
     assert!(!e.is_empty(), "[i32; 4] must not become [i64]");
 }
+
+#[test]
+fn disjoint_constant_subslices_of_one_buffer_may_be_passed_together() {
+    let pre = "const K: i64 = 4;\nfn cp(d: mut ref [u8], s: ref [u8]) -> i64 { d[0] = s[0]; return 0; }\n";
+    let ok = |call: &str| {
+        let src = format!("{}fn main() -> i64 {{ let b: [u8; 8] = [0; 8]; let _ = {}; return 0; }}\n", pre, call);
+        errors(&src).iter().all(|m| !m.contains("argument list aliases"))
+    };
+    assert!(ok("cp(slice(mut ref b, 0, 4), slice(ref b, 4, 8))"));
+    assert!(ok("cp(slice(mut ref b, K, K + 4), slice(ref b, 0, K))"));
+    assert!(ok("cp(slice(slice(mut ref b, 4, 8), 0, 4), slice(ref b, 0, 4))"));
+    // Overlapping, nested-overlapping, whole-buffer, or unknown ranges are rejected.
+    assert!(!ok("cp(slice(mut ref b, 0, 5), slice(ref b, 4, 8))"));
+    assert!(!ok("cp(slice(slice(mut ref b, 0, 8), 0, 4), slice(ref b, 2, 3))"));
+    assert!(!ok("cp(mut ref b, slice(ref b, 4, 8))"));
+    let unknown = format!(
+        "{}fn g(b: mut ref [u8], n: u64) -> i64 {{ return cp(slice(mut ref b, n, n + 1), slice(ref b, 0, 1)); }}\nfn main() -> i64 {{ return 0; }}\n",
+        pre
+    );
+    assert!(errors(&unknown).iter().any(|m| m.contains("argument list aliases")));
+}
+
+#[test]
+fn addr_slice_views_a_static_with_checked_length() {
+    let src = r#"
+static BUF: [u8; 16];
+fn fill(dst: mut ref [u8], v: u8) -> i64 {
+  let i: u64 = 0;
+  while i < len(dst) { dst[i] = v; i = i + 1; }
+  return 0;
+}
+fn main() -> i64 {
+  let s: mut ref [u8] = addr_slice(BUF, 16);
+  let _ = fill(slice(s, 4, 8), 7);
+  let r: ref [u8] = addr_slice(BUF, 16);
+  print r[3] as i64;
+  print r[4] as i64;
+  print r[7] as i64;
+  print len(r) as i64;
+  return 0;
+}
+"#;
+    expect_output(src, "0\n7\n7\n16");
+    let oob = r#"
+static BUF: [u8; 16];
+fn main() -> i64 { let s: ref [u8] = addr_slice(BUF, 8); print s[8] as i64; return 0; }
+"#;
+    expect_trap(oob);
+}
+
+#[test]
+fn ref_addr_of_a_slice_is_its_data_address() {
+    let src = r#"
+static BUF: [u8; 16];
+fn main() -> i64 {
+  let s: ref [u8] = slice(addr_slice(BUF, 16), 4, 8);
+  print ref_addr(s) - BUF;
+  return 0;
+}
+"#;
+    expect_output(src, "4");
+}

@@ -94,6 +94,12 @@ buf[1], buf[2], buf[5], buf[6]: 0 255 255 0
 - A mutable slice is a mutable borrow of its source. Passing two mutable
   slices of one buffer to the same call is rejected, as is a `mut ref`
   argument next to another use of the same buffer.
+- Two sub-slices of the same buffer can go to one call, one of them
+  mutable, when their bounds are constants that do not overlap:
+  `copy(slice(mut ref buf, 0, 16), slice(ref buf, 16, 32))`.
+- `addr_slice(a, n)` is `n` bytes at a fixed address (a `static`, a device
+  window) as a `mut ref [u8]`: the address is trusted, every access is
+  checked against `n`.
 - Each slice is two words (pointer and length): the stack-depth analysis
   counts 16 bytes per slice parameter.
 

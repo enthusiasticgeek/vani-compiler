@@ -20576,6 +20576,9 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
             "(*((const volatile uint32_t*)((uintptr_t)({}))))",
             emit_expr(&args[0])
         ),
+        "ref_addr" if matches!(args[0].ty.deref(), Type::Slice(_)) => {
+            format!("((int64_t)(uintptr_t)(({}).data))", emit_expr(&args[0]))
+        }
         "ref_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
         "addr_ref" => format!("((int64_t*)(uintptr_t)({}))", emit_expr(&args[0])),
         "memory_barrier" => "(__sync_synchronize(), (int64_t)0)".to_string(),
@@ -20597,6 +20600,11 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
             emit_expr(&args[0]), emit_expr(&args[1]), emit_expr(&args[2])
         ),
         "str_addr" => format!("((int64_t)(uintptr_t)({}))", emit_expr(&args[0])),
+        "addr_slice" if args.len() == 2 => format!(
+            "((intent_slice_uint8_t){{ (uint8_t*)(uintptr_t)({}), (int64_t)({}) }})",
+            emit_expr(&args[0]),
+            emit_expr(&args[1])
+        ),
         "addr_bytes" | "addr_view" => format!("(({})(uintptr_t)({}))", c_type_name(result_ty), emit_expr(&args[0])),
         "mmio_write_u32" => format!(
             "((*((volatile uint32_t*)((uintptr_t)({})))) = ({}), (int64_t)0)",

@@ -12750,12 +12750,34 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             // preserves volatile across optimization passes —
             // no coalescing, no reordering across other volatile
             // ops, no elision. `align 4` matches the u32 width.
+            if name == "ref_addr" && matches!(args[0].ty.deref(), Type::Slice(_)) {
+                // A slice's address is its data pointer.
+                let sv = emit_expr(&args[0], ctx, out);
+                let Type::Slice(element) = args[0].ty.deref().clone() else { unreachable!() };
+                let elt = llvm_type_string(&element);
+                let d = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 0\n", d, llvm_type_string(&args[0].ty), sv));
+                let dest = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = ptrtoint {}* {} to i64\n", dest, elt, d));
+                return dest;
+            }
             if name == "ref_addr" {
                 let p = emit_expr(&args[0], ctx, out);
                 let pty = format!("{}*", llvm_type_string(args[0].ty.deref()));
                 let dest = ctx.fresh_tmp();
                 out.push_str(&format!("  {} = ptrtoint {} {} to i64\n", dest, pty, p));
                 return dest;
+            }
+            if name == "addr_slice" && args.len() == 2 {
+                let a = emit_expr(&args[0], ctx, out);
+                let n = emit_expr(&args[1], ctx, out);
+                let p = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = inttoptr i64 {} to i8*\n", p, a));
+                let x = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = insertvalue {{ i8*, i64 }} undef, i8* {}, 0\n", x, p));
+                let y = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = insertvalue {{ i8*, i64 }} {}, i64 {}, 1\n", y, x, n));
+                return y;
             }
             if name == "slice" && args.len() == 3 {
                 let pair = llvm_type_string(&expr.ty);
