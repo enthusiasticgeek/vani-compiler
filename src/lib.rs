@@ -52087,10 +52087,102 @@ função main() -> i64 {
         let errors = compile(source)
             .expect_err("must reject stack_cost combined with another attribute on extern");
         assert!(
-            errors.iter().any(|e| e.message.contains("only `#[stack_cost(bytes=N)]` is meaningful")),
+            errors.iter().any(|e| e.message.contains("only `#[stack_cost(bytes=N)]` and `#[wcet(cycles=N)]` are meaningful")),
             "unexpected errors: {:?}",
             errors
         );
+    }
+
+    // 2026-12-23: WCET of foreign functions. An extern used to cost its
+    // empty body (0 cycles + the call), so a budget over assembly
+    // primitives was "proven" with free primitives.
+
+    #[test]
+    fn wcet_undeclared_extern_is_unbounded_and_named() {
+        let source = r#"
+            extern "C" fn asm_prim() -> i64;
+            #[wcet(cycles=1000)]
+            fn caller() -> i64 { return asm_prim(); }
+            fn main() -> i64 { return caller(); }
+        "#;
+        let errors = compile(source).expect_err("an undeclared extern cost must not pass a budget");
+        assert!(
+            errors.iter().any(|e| e.message.contains("calls `extern \"C\" fn asm_prim`") && e.message.contains("UNBOUNDED")),
+            "unexpected errors: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn wcet_declared_extern_cost_is_charged() {
+        let fits = r#"
+            #[wcet(cycles=50)]
+            extern "C" fn asm_prim() -> i64;
+            #[wcet(cycles=100)]
+            fn caller() -> i64 { return asm_prim(); }
+            fn main() -> i64 { return caller(); }
+        "#;
+        compile(fits).expect("declared 50 + call fits a 100-cycle budget");
+        let over = r#"
+            #[wcet(cycles=500)]
+            extern "C" fn asm_prim() -> i64;
+            #[wcet(cycles=100)]
+            fn caller() -> i64 { return asm_prim(); }
+            fn main() -> i64 { return caller(); }
+        "#;
+        let errors = compile(over).expect_err("declared 500 cannot fit 100");
+        assert!(errors.iter().any(|e| e.message.contains("exceeds its `#[wcet(cycles=100)]` budget")), "{:?}", errors);
+    }
+
+    #[test]
+    fn extern_declaration_satisfied_by_no_mangle_definition() {
+        // a package declares an accessor; a vani consumer supplies it
+        let source = r#"
+            #[wcet(cycles=40)]
+            extern "C" fn get_byte(x: i64) -> i64;
+            fn user(x: i64) -> i64 { return get_byte(x) + 1; }
+            #[no_mangle]
+            fn get_byte(x: i64) -> i64 { return x * 2; }
+            fn main() -> i64 { return user(20); }
+        "#;
+        let checked = compile(source).expect("declaration + matching #[no_mangle] definition compile");
+        let ll = crate::backend_llvm::LlvmBackend.emit(&checked.ir);
+        assert!(!ll.contains("declare i64 @get_byte("), "no declare next to the definition:\n{ll}");
+        assert!(ll.contains("define i64 @get_byte("), "the definition is emitted:\n{ll}");
+    }
+
+    #[test]
+    fn extern_declaration_needs_matching_no_mangle_definition() {
+        let no_mangle_missing = r#"
+            extern "C" fn get_byte(x: i64) -> i64;
+            fn get_byte(x: i64) -> i64 { return x; }
+            fn main() -> i64 { return get_byte(1); }
+        "#;
+        assert!(compile(no_mangle_missing).is_err(), "without #[no_mangle] it stays a duplicate");
+        let mismatch = r#"
+            extern "C" fn get_byte(x: i64) -> i64;
+            #[no_mangle]
+            fn get_byte(x: u32) -> i64 { return 0; }
+            fn main() -> i64 { return get_byte(1 as u32); }
+        "#;
+        assert!(compile(mismatch).is_err(), "a different signature stays a duplicate");
+    }
+
+    #[test]
+    fn wcet_definition_must_keep_the_extern_declarations_promise() {
+        let source = r#"
+            #[wcet(cycles=5)]
+            extern "C" fn get_byte(x: i64) -> i64;
+            #[no_mangle]
+            fn get_byte(x: i64) -> i64 {
+              let s: i64 = 0;
+              for i from 0 to 64 { s = s + x; }
+              return s;
+            }
+            fn main() -> i64 { return get_byte(1); }
+        "#;
+        let errors = compile(source).expect_err("a definition costing more than its declared contract is refused");
+        assert!(errors.iter().any(|e| e.message.contains("is declared `#[wcet(cycles=5)] extern")), "{:?}", errors);
     }
 
     #[test]

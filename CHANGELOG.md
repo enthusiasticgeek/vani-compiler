@@ -4,6 +4,21 @@
 
 ### Fixed
 
+- WCET: a call to an `extern "C" fn` cost its empty body (0 cycles plus
+  the call), so a budget over assembly primitives was "proven" with free
+  primitives. An extern may now declare its cost, `#[wcet(cycles=N)] extern
+  "C" fn ...`: a contract, checked against a definition when the program
+  has one. Without a declaration, the estimate is UNBOUNDED and the
+  diagnostic names the extern. `VANIC_WCET_DUMP=1` now says which extern made a
+  function UNBOUNDED. DhruvaOS: 14 budgets (irq_dispatch,
+  timer_tick_dispatch, the scheduler pickers, hrtimer_irq, ...) depended on
+  free primitives, and its irq_dispatch budget rose 3.1x.
+- An `extern "C" fn` declaration may be satisfied by a `#[no_mangle]`
+  definition with the same signature in the same program (C's declaration
+  plus definition; no `declare` is emitted). A vani consumer can now supply
+  what a package declares, e.g. the vani-ssh and vani-tls13 byte accessors,
+  whose host tests could not link before.
+
 - LLVM backend: an array returned by value (`fn f() -> [T; N]`) was a
   first-class `[N x T]` value at every call, return and copy. LLVM's
   instruction selection splits such a value into N scalars, each with its

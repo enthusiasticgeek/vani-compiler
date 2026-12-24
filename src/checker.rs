@@ -2407,6 +2407,28 @@ fn collect_signatures(
                 ),
             );
         }
+        // 2026-12-23: an `extern "C" fn` declaration may be satisfied by a
+        // `#[no_mangle]` definition in the same program (C's declaration +
+        // definition): a package declares an accessor its consumer supplies,
+        // and a consumer written in vani supplies it. Same parameter and
+        // return types required; the definition's signature wins (calls are
+        // ordinary vani calls), and the backends emit no `declare` for it.
+        if let Some(prev) = signatures.get(&function.name) {
+            let other = program.functions.iter().find(|o| o.name == function.name && !std::ptr::eq(*o, function));
+            if let Some(o) = other {
+                let (decl, def) = if function.is_extern { (function, o) } else { (o, function) };
+                let same = decl.params.len() == def.params.len()
+                    && decl.params.iter().zip(def.params.iter()).all(|(a, b)| a.ty == b.ty)
+                    && decl.return_type == def.return_type;
+                if decl.is_extern && !def.is_extern && def.no_mangle && same {
+                    let _ = prev;
+                    if function.is_extern {
+                        continue;               // keep the definition's signature
+                    }
+                    signatures.remove(&function.name);
+                }
+            }
+        }
         if signatures
             .insert(
                 function.name.clone(),
@@ -12458,7 +12480,7 @@ fn check_function(
             safety_standard: None,
             bounded_stack: None,
             stack_cost_bytes: function.stack_cost_bytes,
-            wcet_cycles: None,
+            wcet_cycles: function.wcet_cycles,   // 2026-12-23: an extern's declared cost
             deterministic_timing: false,
             vectorize: false,
             is_test: false,

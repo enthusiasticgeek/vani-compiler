@@ -2915,6 +2915,11 @@ fn emit_function(
     // @name(i64)` for size-8 all-integer structs and
     // `{i64, i64}` for size-9..16, with bitcast at call
     // sites.
+    if function.is_extern && LLVM_NO_MANGLE_FN_REGISTRY.with(|r| r.borrow().contains(function.name.as_str())) {
+        // 2026-12-23: declared here and defined (#[no_mangle]) in this same
+        // program -- the definition is emitted; a `declare` too would clash
+        return;
+    }
     if function.is_extern {
         // Closure #288 + Arc 7 remainder: lower small all-integer
         // structs to their System V x86-64 packed-register ABI

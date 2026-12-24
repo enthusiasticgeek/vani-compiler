@@ -2292,18 +2292,22 @@ impl Parser {
             if bound_value.is_some() || no_heap || no_float || no_nan || no_recursion
                 || interrupt || inline || no_mangle || vectorize
                 || link_section.is_some() || bounded_stack.is_some()
-                || wcet_cycles.is_some() || deterministic_timing
+                || deterministic_timing
                 || safety_standard.is_some() || is_test || is_should_panic
             {
                 return Err(Diagnostic::new(
                     self.current().span,
-                    "only `#[stack_cost(bytes=N)]` is meaningful on an \
-                     `extern \"C\" fn` declaration -- it has no vani-source \
-                     body for any other attribute here to apply to",
+                    "only `#[stack_cost(bytes=N)]` and `#[wcet(cycles=N)]` are \
+                     meaningful on an `extern \"C\" fn` declaration -- it has no \
+                     vani-source body for any other attribute here to apply to",
                 ));
             }
             let mut ef = self.parse_extern_fn()?;
             ef.stack_cost_bytes = stack_cost_bytes;
+            // 2026-12-23: the DECLARED worst-case cost of the foreign
+            // function -- a contract its provider must meet (checked when
+            // the program also defines it: safety::enforce_wcet).
+            ef.wcet_cycles = wcet_cycles;
             return Ok(ef);
         }
         // Continue with the fn declaration. Supports both

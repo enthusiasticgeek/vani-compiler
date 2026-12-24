@@ -1156,10 +1156,47 @@ pub fn enforce_bounded_stack(program: &TypedProgram, diagnostics: &mut Vec<Diagn
 /// requires architecture-specific timing (pipeline depth, cache
 /// model, branch predictor). This pass establishes the audit
 /// trail and catches obvious budget overruns. DO-178C Level A.
+thread_local! {
+    /// The first `extern "C" fn` without a declared `#[wcet(cycles=N)]`
+    /// the current estimate reached (it made the estimate UNBOUNDED).
+    static WCET_UNDECLARED_EXTERN: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
 pub fn enforce_wcet(program: &TypedProgram, diagnostics: &mut Vec<Diagnostic>) {
+    // 2026-12-23: a real definition wins over an `extern "C" fn`
+    // declaration of the same name (a consumer supplying what a package
+    // declares): the estimate uses the body that will actually run.
     let mut fn_map: HashMap<String, &crate::ir::TypedFunction> = HashMap::new();
     for f in &program.functions {
+        if f.is_extern && fn_map.get(&f.name).map(|g| !g.is_extern).unwrap_or(false) {
+            continue;
+        }
         fn_map.insert(f.name.clone(), f);
+    }
+    // ... and that body must keep the extern declaration's promise: a
+    // package's budgets were computed with the DECLARED cost.
+    for f in &program.functions {
+        let (true, Some(declared)) = (f.is_extern, f.wcet_cycles) else { continue };
+        let Some(def) = fn_map.get(&f.name) else { continue };
+        if def.is_extern {
+            continue;
+        }
+        let mut visiting: std::collections::HashSet<String> = std::collections::HashSet::new();
+        visiting.insert(def.name.clone());
+        let est = wcet_body(&def.body, &fn_map, &mut visiting, def.recursion_bound);
+        let over = match est { None => true, Some(n) => n > declared };
+        if over {
+            diagnostics.push(Diagnostic::new(
+                def.span,
+                format!(
+                    "'{}' is declared `#[wcet(cycles={})] extern \"C\" fn` (callers' budgets \
+                     were computed with that cost), but this definition's estimate is {} -- \
+                     make it cheaper, or raise the declared cost and re-check the callers",
+                    def.name, declared,
+                    est.map(|n| format!("{} cycles", n)).unwrap_or_else(|| "UNBOUNDED".to_string())
+                ),
+            ));
+        }
     }
     // VANIC_WCET_DUMP=1 (2026-12-01): print every function's estimate to
     // stderr -- for finding where a budget overrun comes from.
@@ -1167,9 +1204,13 @@ pub fn enforce_wcet(program: &TypedProgram, diagnostics: &mut Vec<Diagnostic>) {
         for f in &program.functions {
             let mut visiting: std::collections::HashSet<String> = std::collections::HashSet::new();
             visiting.insert(f.name.clone());
+            WCET_UNDECLARED_EXTERN.with(|r| *r.borrow_mut() = None);
             match wcet_body(&f.body, &fn_map, &mut visiting, f.recursion_bound) {
                 Some(n) => eprintln!("wcet {} {}", f.name, n),
-                None => eprintln!("wcet {} UNBOUNDED", f.name),
+                None => match WCET_UNDECLARED_EXTERN.with(|r| r.borrow_mut().take()) {
+                    Some(x) => eprintln!("wcet {} UNBOUNDED (extern {} has no declared cost)", f.name, x),
+                    None => eprintln!("wcet {} UNBOUNDED", f.name),
+                },
             }
         }
     }
@@ -1179,8 +1220,22 @@ pub fn enforce_wcet(program: &TypedProgram, diagnostics: &mut Vec<Diagnostic>) {
         };
         let mut visiting: std::collections::HashSet<String> = std::collections::HashSet::new();
         visiting.insert(f.name.clone());
+        WCET_UNDECLARED_EXTERN.with(|r| *r.borrow_mut() = None);
         let estimate = wcet_body(&f.body, &fn_map, &mut visiting, f.recursion_bound);
+        let undeclared = WCET_UNDECLARED_EXTERN.with(|r| r.borrow_mut().take());
         match estimate {
+            None if undeclared.is_some() => {
+                diagnostics.push(Diagnostic::new(
+                    f.span,
+                    format!(
+                        "'{}' has `#[wcet(cycles={})]` but calls `extern \"C\" fn {}`, whose cost \
+                         is unknown, so the estimate is UNBOUNDED. Declare it: \
+                         `#[wcet(cycles=N)] extern \"C\" fn {}(...)` (a contract the provider \
+                         must meet; checked when the program defines it), or define it in vani.",
+                        f.name, budget, undeclared.clone().unwrap(), undeclared.unwrap()
+                    ),
+                ));
+            }
             None => {
                 diagnostics.push(Diagnostic::new(
                     f.span,
@@ -1664,6 +1719,17 @@ fn wcet_expr(
             if let Some(callee) = fn_map.get(name) {
                 if let Some(callee_budget) = callee.wcet_cycles {
                     return Some(args_cost.saturating_add(callee_budget).saturating_add(5));
+                }
+                // 2026-12-23: a foreign function with no declared cost is
+                // not free (it was costed as its empty body: 0 cycles +
+                // the call). Its cost is unknown: UNBOUNDED, and the
+                // budget's diagnostic names it (enforce_wcet).
+                if callee.is_extern {
+                    WCET_UNDECLARED_EXTERN.with(|r| {
+                        let mut r = r.borrow_mut();
+                        if r.is_none() { *r = Some(name.clone()); }
+                    });
+                    return None;
                 }
                 if visiting.contains(name) {
                     // Recursive — try the recursion_bound
