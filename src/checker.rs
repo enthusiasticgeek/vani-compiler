@@ -216,18 +216,22 @@ const BUILTIN_FUNCTION_NAMES: &[&str] =
 
 #[derive(Clone, Debug)]
 struct Env {
-    scopes: Vec<BTreeMap<String, VarInfo>>,
+    // Copy-on-write: `Env` is cloned at every `if`/`while`/loop (to merge
+    // branch states), and a large program's root scope holds thousands of
+    // bindings. Sharing the maps makes that clone O(#scopes); a scope is
+    // copied only when a branch actually mutates it (`Arc::make_mut`).
+    scopes: Vec<std::sync::Arc<BTreeMap<String, VarInfo>>>,
     /// Registry of user-declared struct types (built once
     /// from `Program::structs` before checking begins).
     /// Refines T1.2.
-    structs: BTreeMap<String, StructInfo>,
+    structs: std::sync::Arc<BTreeMap<String, StructInfo>>,
     /// Registry of user-declared enum types. T1.3.
-    enums: BTreeMap<String, EnumInfo>,
+    enums: std::sync::Arc<BTreeMap<String, EnumInfo>>,
     /// Names of user-declared interfaces (BUG-144). Just the name
     /// set, not full `InterfaceDecl`s -- the only current consumer
     /// is `type_references_unknown_name`'s `Type::Object` arm, via
     /// `Stmt::Let`'s annotation validation.
-    interfaces: std::collections::HashSet<String>,
+    interfaces: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -262,10 +266,10 @@ fn lookup_enum_variant_payload(
 impl Env {
     fn new() -> Self {
         Self {
-            scopes: vec![BTreeMap::new()],
-            structs: BTreeMap::new(),
-            enums: BTreeMap::new(),
-            interfaces: std::collections::HashSet::new(),
+            scopes: vec![std::sync::Arc::new(BTreeMap::new())],
+            structs: std::sync::Arc::new(BTreeMap::new()),
+            enums: std::sync::Arc::new(BTreeMap::new()),
+            interfaces: std::sync::Arc::new(std::collections::HashSet::new()),
         }
     }
 
@@ -342,12 +346,13 @@ impl Env {
     }
 
     fn push_scope(&mut self) {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(std::sync::Arc::new(BTreeMap::new()));
     }
 
     fn pop_scope(&mut self) -> BTreeMap<String, VarInfo> {
         assert!(self.scopes.len() > 1, "cannot pop the root scope");
-        self.scopes.pop().unwrap()
+        let scope = self.scopes.pop().unwrap();
+        std::sync::Arc::try_unwrap(scope).unwrap_or_else(|shared| (*shared).clone())
     }
 
     fn lookup(&self, name: &str) -> Option<&VarInfo> {
@@ -373,7 +378,7 @@ impl Env {
     fn lookup_mut(&mut self, name: &str) -> Option<&mut VarInfo> {
         for scope in self.scopes.iter_mut().rev() {
             if scope.contains_key(name) {
-                return scope.get_mut(name);
+                return std::sync::Arc::make_mut(scope).get_mut(name);
             }
         }
         None
@@ -391,7 +396,7 @@ impl Env {
     }
 
     fn insert_current(&mut self, name: String, info: VarInfo) {
-        self.scopes.last_mut().unwrap().insert(name, info);
+        std::sync::Arc::make_mut(self.scopes.last_mut().unwrap()).insert(name, info);
     }
 
     fn current_scope(&self) -> &BTreeMap<String, VarInfo> {
@@ -2145,6 +2150,7 @@ fn check_impl(
                     for &idx in chunk {
                         let function = &program_functions[idx];
                         let mut local_diags = Vec::new();
+                        let fn_t0 = std::time::Instant::now();
                         let tf = check_function(
                             function,
                             signatures,
@@ -2154,6 +2160,9 @@ fn check_impl(
                             const_registry,
                             &mut local_diags,
                         );
+                        if std::env::var_os("VANIC_PROFILE_FNS").is_some() {
+                            eprintln!("[profile:fn] {:>10.3} ms  {}", fn_t0.elapsed().as_secs_f64() * 1e3, function.name);
+                        }
                         local_results.push((idx, tf, local_diags));
                     }
                     results_mutex.lock().unwrap().extend(local_results);
@@ -12489,9 +12498,9 @@ fn check_function(
         };
     }
     let mut env = Env::new();
-    env.structs = structs.clone();
-    env.enums = enums.clone();
-    env.interfaces = interface_names.clone();
+    env.structs = std::sync::Arc::new(structs.clone());
+    env.enums = std::sync::Arc::new(enums.clone());
+    env.interfaces = std::sync::Arc::new(interface_names.clone());
 
     // T4.15: seed each top-level `const` into the root
     // scope as an immutable VarInfo carrying its
@@ -13091,7 +13100,11 @@ fn clear_constants_for(
     names: &std::collections::HashSet<String>,
 ) {
     for scope in env.scopes.iter_mut() {
-        for (name, info) in scope.iter_mut() {
+        // Only un-share a scope that actually holds one of `names`.
+        if !scope.keys().any(|k| names.contains(k)) {
+            continue;
+        }
+        for (name, info) in std::sync::Arc::make_mut(scope).iter_mut() {
             if names.contains(name) {
                 info.invalidate_facts_on_opaque_mutation();
             }
@@ -18776,7 +18789,7 @@ fn find_live_mut_borrow_of<'a>(
     exclude: Option<&str>,
 ) -> Option<&'a str> {
     for scope in &env.scopes {
-        for (name, info) in scope {
+        for (name, info) in scope.iter() {
             if Some(name.as_str()) == exclude || name == target {
                 continue;
             }
@@ -18801,7 +18814,7 @@ fn find_live_borrow_of<'a>(
     exclude: Option<&str>,
 ) -> Option<(&'a str, bool)> {
     for scope in &env.scopes {
-        for (name, info) in scope {
+        for (name, info) in scope.iter() {
             if Some(name.as_str()) == exclude || name == target {
                 continue;
             }
@@ -39650,6 +39663,30 @@ fn mentioned_vars<'v, 'e>(
     }
 }
 
+/// 2026-12-24 (compile time): `vars` starts as every binding in scope --
+/// on DhruvaOS that is thousands of globals -- and the SMT layer declared
+/// each one in every query, then hashed, sanitized and matched all of them
+/// again while parsing the verdict. A declaration nothing in the goal or a
+/// surviving fact mentions cannot change satisfiability, so keep only the
+/// mentioned ones. Falls back to the full list whenever the mention walk
+/// cannot vouch for completeness (`collect_versioned_mentions` == false).
+fn prune_vars_to_mentions(
+    goal: &Expr,
+    facts: &[Expr],
+    vars: Vec<(String, Type)>,
+) -> Vec<(String, Type)> {
+    let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if !collect_versioned_mentions(goal, &mut names) {
+        return vars;
+    }
+    for f in facts {
+        if !collect_versioned_mentions(f, &mut names) {
+            return vars;
+        }
+    }
+    vars.into_iter().filter(|(n, _)| names.contains(n.as_str())).collect()
+}
+
 fn filter_relevant_facts(
     goal: &Expr,
     facts: Vec<Expr>,
@@ -43041,6 +43078,7 @@ fn prove_with_calls_extra(
     // transitively by `vani-symbolic`/`vani-ml`) made full SMT
     // verification effectively hang.
     let rewritten_facts = filter_relevant_facts(&prove_rewritten, rewritten_facts, &vars);
+    let vars = prune_vars_to_mentions(&prove_rewritten, &rewritten_facts, vars);
 
     let versions = env.array_versions();
     let verdict = try_prove(&prove_rewritten, &rewritten_facts, &vars, &versions);
