@@ -13,6 +13,7 @@ pub mod big_o;
 pub mod safety;
 pub mod stack_depth;
 pub mod format;
+pub mod interval;
 pub mod ir;
 pub mod lexer;
 pub mod lsp;

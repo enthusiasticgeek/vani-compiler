@@ -43269,8 +43269,38 @@ fn prove_with_calls_extra(
     let rewritten_facts = filter_relevant_facts(&prove_rewritten, rewritten_facts, &vars);
     let vars = prune_vars_to_mentions(&prove_rewritten, &rewritten_facts, vars);
 
+    // Cheap linear/interval pre-pass: when it proves the obligation, z3
+    // is not asked (see src/interval.rs). VANIC_INTERVAL_AUDIT=1 asks z3
+    // anyway and reports any disagreement.
+    let interval_proven = crate::interval::proves(&prove_rewritten, &rewritten_facts, &vars);
+    let audit = std::env::var_os("VANIC_INTERVAL_AUDIT").is_some();
+    if interval_proven && !audit {
+        if crate::smt::smt_debug_enabled() {
+            eprintln!("--- SMT obligation discharged by the interval pre-pass ---\n{:?}\n---", prove_rewritten);
+        }
+        return Verdict::Proven;
+    }
+
     let versions = env.array_versions();
     let verdict = try_prove(&prove_rewritten, &rewritten_facts, &vars, &versions);
+    if audit {
+        // A conflict is z3 finding a counterexample to something the
+        // pre-pass proved. z3 declining (unsupported/unknown) is not one.
+        let conflict = interval_proven && matches!(verdict, Verdict::Disproven { .. });
+        let tag = if conflict {
+            "MISMATCH"
+        } else if interval_proven && matches!(verdict, Verdict::Proven) {
+            "agree"
+        } else if interval_proven {
+            "interval-only"
+        } else {
+            "skip"
+        };
+        eprintln!("[interval-audit] {} interval={} z3={:?}", tag, interval_proven, std::mem::discriminant(&verdict));
+        if conflict {
+            eprintln!("[interval-audit] goal: {:?}\n[interval-audit] facts: {:?}", prove_rewritten, rewritten_facts);
+        }
+    }
     match verdict {
         Verdict::Disproven { counterexample } => Verdict::Disproven {
             counterexample: counterexample.map(|c| relabel_call_vars(&c, &display_names)),

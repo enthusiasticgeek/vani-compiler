@@ -4510,11 +4510,12 @@ fn intentc_check_smt_debug_flag_dumps_smt_query() {
         std::process::id()
     ));
     // The prove must NOT constant-fold — otherwise the verifier
-    // short-circuits and never makes an SMT call. A parameter-
-    // dependent inequality ensures z3 is consulted.
+    // short-circuits and never makes an SMT call. It must also be
+    // nonlinear: a linear range fact (`a + 1 > 0`) is discharged by the
+    // interval pre-pass (src/interval.rs) without consulting z3.
     std::fs::write(
         &tmp,
-        b"fn f(a: i64) -> i64\nrequires a >= 0;\nrequires a < 1000;\n{\n  prove a + 1 > 0;\n  return a + 1;\n}\nfn main() -> i64 { return 0; }\n",
+        b"fn f(a: i64) -> i64\nrequires a >= 0;\nrequires a < 1000;\n{\n  prove a * a >= 0;\n  return a + 1;\n}\nfn main() -> i64 { return 0; }\n",
     )
     .expect("write tmp");
 
