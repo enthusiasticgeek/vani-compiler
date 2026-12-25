@@ -27617,14 +27617,13 @@ fn check_arg_aliasing(
                     span,
                     format!(
                         "argument list aliases '{}': the same buffer is passed as a `mut ref` and \
-                         again in the same call; this will become an error. Pass slices of the \
+                         again in the same call. Pass slices of the \
                          parts each argument uses instead: disjoint constant ranges of one buffer \
                          may be passed together, e.g. `f(slice(ref b, 0, 16), slice(mut ref b, 16, 32))`",
                         target
                     ),
                 )
-                .with_elaboration(crate::diagnostic_elaborations::alias_mut_with_shared(target))
-                .as_warning(),
+                .with_elaboration(crate::diagnostic_elaborations::alias_mut_with_shared(target)),
             );
         }
         if move_conflict {

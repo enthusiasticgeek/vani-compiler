@@ -131,14 +131,27 @@ fn a_mut_ref_vec_parameter_passed_twice_is_rejected() {
 }
 
 #[test]
-fn in_place_byte_buffer_operations_stay_allowed() {
-    // copy(dst, src) on one buffer: existing kernel code relies on this.
+fn one_byte_buffer_as_mut_and_shared_argument_is_rejected() {
+    // 2026-12-25: was a warning while DhruvaOS migrated; now an error.
     let src = r#"
 fn cp(d: mut ref [u8; 8], s: ref [u8; 8]) -> i64 { d[0] = s[1]; return 0; }
 fn h(b: mut ref [u8; 8]) -> i64 { return cp(b, b); }
 fn main() -> i64 { return 0; }
 "#;
-    assert!(errors(src).is_empty(), "{:?}", errors(src));
+    assert!(errors(src).iter().any(|m| m.contains("argument list aliases 'b'")), "{:?}", errors(src));
+    let raw = r#"
+fn cp(d: mut ref i64, s: ref i64) -> i64 { return 0; }
+fn h(b: mut ref i64) -> i64 { return cp(b, b); }
+fn main() -> i64 { return 0; }
+"#;
+    assert!(errors(raw).iter().any(|m| m.contains("argument list aliases 'b'")), "{:?}", errors(raw));
+    // Disjoint constant slices of the buffer stay allowed.
+    let ok = r#"
+fn cp(d: mut ref [u8], s: ref [u8]) -> i64 { d[0] = s[0]; return 0; }
+fn h(b: mut ref [u8; 8]) -> i64 { return cp(slice(b, 0, 4), slice(b, 4, 8)); }
+fn main() -> i64 { return 0; }
+"#;
+    assert!(errors(ok).is_empty(), "{:?}", errors(ok));
 }
 
 #[test]
