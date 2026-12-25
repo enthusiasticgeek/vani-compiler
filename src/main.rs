@@ -4962,7 +4962,11 @@ fn build_program_llvm(
     // the right instruction-set backend. Without this the host triple
     // is used (x86-64 on most dev machines).
     if let Some(triple) = target {
+        let triple = &llvm_cross_triple(triple);
         llc_cmd.arg(format!("--mtriple={}", triple));
+        // 2026-12-25: the platform's standard ABI, so objects link against
+        // the distro's libc/libm (riscv64 needed lp64d; armhf hard-float).
+        llc_cmd.args(linux_abi_llc_args(triple));
         // Bare-metal / noOS targets need position-independent code
         // disabled (PIE relocations don't exist on ELF-for-ROM).
         // For Linux cross-targets keep PIC — the dynamic linker needs it.
@@ -5373,12 +5377,41 @@ fn with_target_triple(ll: String, target: Option<&str>) -> String {
 fn opt_target_args(target: Option<&str>, mcpu: Option<&str>) -> Vec<String> {
     let mut args = vec!["-O3".to_string()];
     if let Some(triple) = target {
-        args.push(format!("--mtriple={}", triple));
+        args.push(format!("--mtriple={}", llvm_cross_triple(triple)));
     }
     if let Some(cpu_name) = mcpu {
         args.push(format!("--mcpu={}", cpu_name));
     }
     args
+}
+
+/// 2026-12-25 (kosh `targets` CI): the bare `arm-*-gnueabihf` triple makes
+/// LLVM pick a generic ARMv4 CPU without VFP. Debian/Ubuntu armhf's baseline
+/// is ARMv7-A, so use that; an explicit `armv6-...`/`armv7-...` is kept.
+fn llvm_cross_triple(triple: &str) -> String {
+    if let Some(rest) = triple.strip_prefix("arm-") {
+        if triple.ends_with("gnueabihf") {
+            return format!("armv7-{}", rest);
+        }
+    }
+    triple.to_string()
+}
+
+/// `llc` flags selecting the platform's standard ABI for hosted Linux
+/// cross targets. Without them riscv64 objects used the soft-float ABI
+/// (link failed: "failed to merge target specific data", `__adddf3`), and
+/// armhf objects passed floats in integer registers (wrong results/crashes
+/// against the hard-float libc).
+fn linux_abi_llc_args(triple: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    if triple.starts_with("riscv64") && triple.contains("linux") {
+        v.push("-mattr=+m,+a,+f,+d,+c".to_string());
+        v.push("-target-abi=lp64d".to_string());
+    }
+    if triple.ends_with("gnueabihf") {
+        v.push("-float-abi=hard".to_string());
+    }
+    v
 }
 
 /// Returns true for target triples that target bare-metal / no-OS environments.
@@ -5665,6 +5698,11 @@ mod tests {
         );
         // Host build: no triple (opt uses the host's), CPU native.
         assert_eq!(opt_target_args(None, Some("native")), vec!["-O3", "--mcpu=native"]);
+        assert_eq!(llvm_cross_triple("arm-unknown-linux-gnueabihf"), "armv7-unknown-linux-gnueabihf");
+        assert_eq!(llvm_cross_triple("armv6-unknown-linux-gnueabihf"), "armv6-unknown-linux-gnueabihf");
+        assert_eq!(linux_abi_llc_args("riscv64-unknown-linux-gnu"), vec!["-mattr=+m,+a,+f,+d,+c", "-target-abi=lp64d"]);
+        assert_eq!(linux_abi_llc_args("armv7-unknown-linux-gnueabihf"), vec!["-float-abi=hard"]);
+        assert!(linux_abi_llc_args("aarch64-unknown-linux-gnu").is_empty());
     }
 
     #[test]
