@@ -595,6 +595,10 @@ a recursive lock, so lines from concurrent tasks never interleave (a `print`
 whose item calls a function that prints still works). `eprint` is not
 locked.
 
+When `main` returns while a detached task is still running, the process
+ends there: printed output is flushed, no line is cut in half, and the task
+stops wherever it was (it is not joined).
+
 ---
 
 ## Async / await

@@ -1980,7 +1980,16 @@ pub fn emit_c(program: &TypedProgram) -> String {
     body.push_str(&function_bodies);
 
     body.push_str("int main(void) {\n");
-    body.push_str("  return (int)fn_main();\n");
+    if crate::backend_llvm::program_detaches(program) && !NO_STD_MODE.with(|f| f.get()) {
+        // A detached task may still be printing: hold the print lock, flush,
+        // and _exit (no stdio/threading teardown under the task).
+        body.push_str("  int r = (int)fn_main();\n");
+        body.push_str("  intent_print_lock();\n");
+        body.push_str("  fflush(NULL);\n");
+        body.push_str("  _Exit(r);\n");
+    } else {
+        body.push_str("  return (int)fn_main();\n");
+    }
     body.push_str("}\n");
 
     let mut out = String::new();

@@ -2593,8 +2593,21 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
     }
     out.push_str("  %r = call i64 @fn_main()\n");
     out.push_str("  %t = trunc i64 %r to i32\n");
-    out.push_str("  ret i32 %t\n");
-    out.push_str("}\n");
+    if program_detaches(program) {
+        // See `program_detaches`. Holding the print lock means no task is
+        // mid-line; _exit skips the teardown the tasks may still be using.
+        if out.contains("call void @__intent_print_lock()") {
+            out.push_str("  call void @__intent_print_lock()\n");
+        }
+        out.push_str("  %fl = call i32 @fflush(i8* null)\n");
+        out.push_str("  call void @_exit(i32 %t)\n");
+        out.push_str("  unreachable\n");
+        out.push_str("}\n");
+        out.push_str("declare void @_exit(i32) noreturn\n");
+    } else {
+        out.push_str("  ret i32 %t\n");
+        out.push_str("}\n");
+    }
     drop_declares_shadowed_by_defines(out)
 }
 
@@ -2639,6 +2652,22 @@ fn is_sret_fn(name: &str) -> bool {
 /// as a value (`FnRef`), not spawned as a task by name, not an
 /// interface method (vtable trampolines call it with the old signature),
 /// not a hoisted closure body. Those keep the aggregate return.
+/// 2026-12-25: does any function `detach` a task? Such a program can still
+/// have a task running (and printing) when `main` returns; `exit()` then
+/// tears down stdio and the threading runtime under it (crashes under
+/// load). Its `main` ends with: print lock, flush, `_exit`.
+pub(crate) fn program_detaches(program: &TypedProgram) -> bool {
+    let mut found = false;
+    for f in &program.functions {
+        let mut cb = |v: IrVisit<'_>| {
+            if let IrVisit::Stmt(TypedStmt::Detach { .. }) = v { found = true; }
+        };
+        for st in &f.body { ir_walk_stmt(st, &mut cb); }
+        if found { break; }
+    }
+    found
+}
+
 fn compute_sret_fns(program: &TypedProgram) -> std::collections::HashSet<String> {
     let excluded = address_taken_fns(program);
     let mut set = std::collections::HashSet::new();
@@ -2921,14 +2950,14 @@ fn sret_walk_expr(e: &TypedExpr, ex: &mut std::collections::HashSet<String>) {
 
 /// One node seen by `ir_walk_stmt` / `ir_walk_expr` (pre-order).
 #[derive(Clone, Copy)]
-enum IrVisit<'a> {
+pub(crate) enum IrVisit<'a> {
     Stmt(&'a TypedStmt),
     Expr(&'a TypedExpr),
 }
 
 /// Generic pre-order walk over every statement and expression (same
 /// exhaustive shape as `sret_walk_*`).
-fn ir_walk_stmt<'a>(st: &'a TypedStmt, ex: &mut dyn FnMut(IrVisit<'a>)) {
+pub(crate) fn ir_walk_stmt<'a>(st: &'a TypedStmt, ex: &mut dyn FnMut(IrVisit<'a>)) {
     ex(IrVisit::Stmt(st));
     match st {
         TypedStmt::Let { expr, .. }
