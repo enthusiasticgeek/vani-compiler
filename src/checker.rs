@@ -403,6 +403,16 @@ impl Env {
         self.scopes.last().unwrap()
     }
 
+    /// Like `all_bindings`, with each binding's scope index (0 = root:
+    /// top-level consts/statics).
+    fn bindings_with_depth(&self) -> impl Iterator<Item = (usize, &String, &VarInfo)> {
+        self.scopes.iter().enumerate().rev().flat_map(|(d, s)| s.iter().map(move |(n, i)| (d, n, i)))
+    }
+
+    fn root_scope(&self) -> &BTreeMap<String, VarInfo> {
+        &self.scopes[0]
+    }
+
     /// Iterate over all bindings across all scopes, innermost first.
     fn all_bindings(&self) -> impl Iterator<Item = (&String, &VarInfo)> {
         self.scopes.iter().rev().flat_map(|s| s.iter())
@@ -2110,6 +2120,7 @@ fn check_impl(
     // function count too small to be worth thread-spawn overhead --
     // correctness doesn't depend on which path runs; only speed does.
     let num_functions = program.functions.len();
+    let root_gen = NEXT_ROOT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -2125,6 +2136,7 @@ fn check_impl(
                 &enum_registry,
                 &interface_names_for_type_check,
                 &const_registry,
+                root_gen,
                 &mut diagnostics,
             ));
         }
@@ -2176,6 +2188,7 @@ fn check_impl(
                             enum_registry,
                             interface_names_for_type_check,
                             const_registry,
+                            root_gen,
                             &mut local_diags,
                         );
                         if std::env::var_os("VANIC_PROFILE_FNS").is_some() {
@@ -12374,6 +12387,11 @@ fn extern_return_rejection_hint(
 /// far outside any i64 literal, so it can never be a real const value.
 pub(crate) const STATIC_ADDR_SENTINEL: i128 = i128::MIN + 0x5157;
 
+static NEXT_ROOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+thread_local! {
+    static FN_ROOT_ENV: std::cell::RefCell<Option<(u64, Env)>> = const { std::cell::RefCell::new(None) };
+}
+
 fn check_function(
     function: &Function,
     signatures: &HashMap<String, Signature>,
@@ -12381,6 +12399,7 @@ fn check_function(
     enums: &BTreeMap<String, EnumInfo>,
     interface_names: &std::collections::HashSet<String>,
     consts: &BTreeMap<String, (Type, TypedConst, Span)>,
+    root_gen: u64,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> TypedFunction {
     // Test-fw Phase C (2026-08-14): `#[should_panic]` only means
@@ -12515,6 +12534,17 @@ fn check_function(
             span: function.span,
         };
     }
+    // 2026-12-25: the registries and the const root scope are built once
+    // per program (per checker thread) and shared by every function via
+    // Arc; each function used to deep-copy all of them (DhruvaOS: thousands
+    // of consts and structs per function). Params and locals go in a fresh
+    // scope above the shared root.
+    let cached = FN_ROOT_ENV.with(|c| {
+        c.borrow().as_ref().filter(|(g, _)| *g == root_gen).map(|(_, e)| e.clone())
+    });
+    let mut env = if let Some(e) = cached {
+        e
+    } else {
     let mut env = Env::new();
     env.structs = std::sync::Arc::new(structs.clone());
     env.enums = std::sync::Arc::new(enums.clone());
@@ -12548,6 +12578,10 @@ fn check_function(
             },
         );
     }
+    FN_ROOT_ENV.with(|c| *c.borrow_mut() = Some((root_gen, env.clone())));
+    env
+    };
+    env.push_scope();
 
     // Layer 1.1+ of `unsafe.md` — gate raw pointer types in
     // function return types on hosted. The per-param gate
@@ -40198,6 +40232,27 @@ fn prune_vars_to_mentions(
     vars.into_iter().filter(|(n, _)| names.contains(n.as_str())).collect()
 }
 
+/// True when `e` holds a call none of whose arguments mention a variable
+/// (or a node this walk does not inspect -- conservatively true).
+fn expr_has_varfree_call(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) => false,
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => expr_has_varfree_call(expr),
+        ExprKind::Binary { left, right, .. } => expr_has_varfree_call(left) || expr_has_varfree_call(right),
+        ExprKind::Index { array, index } => expr_has_varfree_call(array) || expr_has_varfree_call(index),
+        ExprKind::Len { array } => expr_has_varfree_call(array),
+        ExprKind::FieldAccess { object, .. } => expr_has_varfree_call(object),
+        ExprKind::TupleAccess { tuple, .. } => expr_has_varfree_call(tuple),
+        ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => {
+            let mut names = std::collections::HashSet::new();
+            let complete = args.iter().all(|a| collect_versioned_mentions(a, &mut names));
+            !complete || names.is_empty() || args.iter().any(expr_has_varfree_call)
+                || matches!(&e.kind, ExprKind::MethodCall { receiver, .. } if expr_has_varfree_call(receiver))
+        }
+        _ => true,
+    }
+}
+
 fn filter_relevant_facts(
     goal: &Expr,
     facts: Vec<Expr>,
@@ -43423,12 +43478,43 @@ fn prove_with_calls_extra(
 ) -> crate::smt::Verdict {
     use crate::smt::{try_prove, Verdict};
 
-    let mut vars: Vec<(String, Type)> = env
-        .all_bindings()
-        .map(|(name, info)| (name.clone(), info.ty.clone()))
+    let mut facts = current_smt_facts(smt_facts, env);
+    // 2026-12-25 (compile time): the root scope holds every top-level
+    // const/static (thousands on DhruvaOS). Only the ones the goal or a
+    // fact mentions are collected here; more are added after the call
+    // rewrite below if a callee's contract mentions them. Falls back to
+    // all of them when the mention walk cannot vouch for completeness.
+    let root_mentions: Option<std::collections::HashSet<String>> = {
+        let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let complete = collect_versioned_mentions(prove_expr, &mut names)
+            && facts.iter().all(|f| collect_versioned_mentions(f, &mut names));
+        if complete { Some(names.into_iter().map(|n| n.to_string()).collect()) } else { None }
+    };
+    // Bindings considered: every non-root one, plus the mentioned root
+    // ones looked up directly (not by walking the whole root scope).
+    let root_scope = env.root_scope();
+    let considered: Vec<(&String, &VarInfo)> = {
+        let mut v: Vec<(&String, &VarInfo)> = env
+            .bindings_with_depth()
+            .take_while(|(d, _, _)| *d > 0)
+            .map(|(_, n, i)| (n, i))
+            .collect();
+        match &root_mentions {
+            Some(m) => {
+                let mut r: Vec<(&String, &VarInfo)> =
+                    m.iter().filter_map(|n| root_scope.get_key_value(n.as_str())).collect();
+                r.sort_by(|a, b| a.0.cmp(b.0)); // root-scope (BTreeMap) order, deterministic
+                v.extend(r);
+            }
+            None => v.extend(root_scope.iter()),
+        }
+        v
+    };
+    let mut vars: Vec<(String, Type)> = considered
+        .iter()
+        .map(|(name, info)| ((*name).clone(), info.ty.clone()))
         .collect();
     vars.extend(extra_vars.iter().cloned());
-    let mut facts = current_smt_facts(smt_facts, env);
 
     // Struct-field SMT plumbing: for every binding that was
     // initialized with a struct literal `P { x: e1, y: e2 }`,
@@ -43443,7 +43529,7 @@ fn prove_with_calls_extra(
     let mut field_facts: Vec<Expr> = Vec::new();
     let mut modeled_struct_fields: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
-    for (name, info) in env.all_bindings() {
+    for &(name, info) in &considered {
         let Some(field_inits) = &info.struct_literal_fields else { continue };
         let struct_name = match &info.ty {
             Type::Struct(n) => n.clone(),
@@ -43487,7 +43573,7 @@ fn prove_with_calls_extra(
     // clauses can relate fields to each other (e.g. `r.lo <= r.hi`)
     // instead of unconditionally bailing with "structs not supported
     // in SMT v1", even though no concrete field value is known here.
-    for (name, info) in env.all_bindings() {
+    for &(name, info) in &considered {
         let struct_name = match info.ty.deref() {
             Type::Struct(n) => n.clone(),
             _ => continue,
@@ -43504,6 +43590,27 @@ fn prove_with_calls_extra(
         }
     }
     vars.extend(field_vars);
+    // 2026-12-25 (compile time): drop facts with no variable path to the
+    // goal BEFORE the per-fact rewrites below (they used to rewrite every
+    // fact in scope, then `filter_relevant_facts` threw most away). The
+    // relevance closure here is over the raw facts, seeded by the goal
+    // and every struct-field fact; it keeps a superset of what the later
+    // filter keeps, since a rewrite only replaces `f(args)` by a fresh
+    // variable tied to `args` and `p.x` by `p__x`. A fact holding a call
+    // with no variable arguments (whose fresh variable could link it to
+    // the goal) is always kept.
+    {
+        let mut seed = prove_expr.clone();
+        for ff in &field_facts {
+            seed = Expr {
+                kind: ExprKind::Binary { op: BinaryOp::And, left: Box::new(seed), right: Box::new(ff.clone()) },
+                span: prove_expr.span,
+            };
+        }
+        let (always, rest): (Vec<Expr>, Vec<Expr>) = facts.into_iter().partition(expr_has_varfree_call);
+        facts = filter_relevant_facts(&seed, rest, &vars);
+        facts.extend(always);
+    }
     facts.extend(field_facts);
 
     // Pre-pass: substitute literal-index reads on vec-literal-init
@@ -43588,6 +43695,25 @@ fn prove_with_calls_extra(
     // `vani-matrix`/`vani-algebra` dependency chain (pulled in
     // transitively by `vani-symbolic`/`vani-ml`) made full SMT
     // verification effectively hang.
+    // Root-scope names a rewritten (callee-contract) fact brought in.
+    if root_mentions.is_some() {
+        let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let complete = collect_versioned_mentions(&prove_rewritten, &mut names)
+            && rewritten_facts.iter().all(|f| collect_versioned_mentions(f, &mut names));
+        let have: std::collections::HashSet<String> = vars.iter().map(|(n, _)| n.clone()).collect();
+        let root = env.root_scope();
+        let add: Vec<(String, Type)> = if complete {
+{
+                let mut a: Vec<(String, Type)> = names.iter().filter(|n| !have.contains(**n))
+                    .filter_map(|n| root.get(*n).map(|i| (n.to_string(), i.ty.clone()))).collect();
+                a.sort_by(|x, y| x.0.cmp(&y.0));
+                a
+            }
+        } else {
+            root.iter().filter(|(n, _)| !have.contains(*n)).map(|(n, i)| (n.clone(), i.ty.clone())).collect()
+        };
+        vars.extend(add);
+    }
     let rewritten_facts = filter_relevant_facts(&prove_rewritten, rewritten_facts, &vars);
     let vars = prune_vars_to_mentions(&prove_rewritten, &rewritten_facts, vars);
 
