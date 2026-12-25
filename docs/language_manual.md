@@ -901,7 +901,10 @@ vanic vendor                             # copy all deps into vendor/
 vanic search query                       # search registry by name
 vanic update                             # re-resolve deps to latest compatible
 vanic audit-safety prog.vani             # #[bounded_stack]/#[wcet] coverage where eligible
-vanic publish                            # audit-safety gate + build tarball + create GitHub Release
+vanic publish                            # gates: audit-safety + the package's tests on both backends;
+                                         # then tarball + GitHub Release with a "Tested" section
+vanic publish --dry-run                  # run every gate, upload nothing (prints the release notes)
+vanic publish --skip-tests "reason"      # tests cannot run here (e.g. need a GPU); reason recorded
 ```
 
 **Diagnostic environment variables** (output on stderr):

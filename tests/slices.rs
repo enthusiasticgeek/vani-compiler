@@ -267,13 +267,14 @@ fn main() -> i64 {
 
 #[test]
 fn slice_programs_take_the_ssa_path_on_both_backends() {
-    // 2026-12-25: slices are lowered by the SSA backends (array and Vec
-    // sources, index, store, len, slice(), copy_within).
+    // 2026-12-25: slices are lowered by the SSA backends (Vec sources;
+    // programs with arrays stay on the tree backends), index, store, len,
+    // slice(), copy_within.
     let src = r#"
 fn total(xs: ref [i64]) -> i64 { let s: i64 = 0; for x in xs { s = s + x; } return s; }
 fn bump(d: mut ref [i64]) -> i64 { d[0] = d[0] + 100; return 0; }
 fn main() -> i64 {
-  let a: [i64; 6] = [1, 2, 3, 4, 5, 6];
+  let a: Vec<i64> = vec(1, 2, 3, 4, 5, 6);
   let v: Vec<i64> = vec(7, 8, 9);
   print total(ref a);
   print total(slice(slice(ref a, 1, 5), 2, 4));
@@ -301,4 +302,14 @@ fn main() -> i64 {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "21\n9\n212\n24\n2", "backend_c={}", c);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn array_copies_are_independent_on_every_path() {
+    // 2026-12-25: with arrays briefly on the SSA path, `let b = a;` and a
+    // by-value array parameter aliased the source.
+    expect_output(
+        "fn f(x: [i64; 3]) -> i64 { x[0] = 50; return x[0]; }\nfn main() -> i64 { let a: [i64; 3] = [1, 2, 3]; let b: [i64; 3] = a; b[0] = 9; print a[0]; print b[0]; print f(a); print a[0]; return 0; }\n",
+        "1\n9\n50\n1",
+    );
 }

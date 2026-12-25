@@ -577,6 +577,12 @@ struct VarInfo {
     /// scope-escape analyzer resolves a Var-typed ref through
     /// this list to find the depth bound.
     ref_aliases: Vec<String>,
+    /// 2026-12-25: for a reference-typed local, the binding whose buffer
+    /// it points to (`let q = p;` -> p, `let r = mut ref a;` -> a,
+    /// `let s = slice(mut ref b, ..);` -> b), followed transitively. Read
+    /// only by the call-argument alias check, so passing `q` and `p` to one
+    /// call counts as passing one buffer twice.
+    ref_source: Option<String>,
 }
 
 impl VarInfo {
@@ -12575,6 +12581,7 @@ fn check_function(
                 struct_literal_fields: None,
                 moved_fields: std::collections::BTreeMap::new(),
                 ref_aliases: Vec::new(),
+                ref_source: None,
             },
         );
     }
@@ -12641,6 +12648,7 @@ fn check_function(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 },
             );
 
@@ -12689,6 +12697,7 @@ fn check_function(
                 struct_literal_fields: None,
                 moved_fields: std::collections::BTreeMap::new(),
                 ref_aliases: Vec::new(),
+                ref_source: None,
             },
         );
         for ens in &function.ensures {
@@ -13989,6 +13998,7 @@ fn check_while_loop_as_let_init(
         struct_literal_fields: None,
         moved_fields: std::collections::BTreeMap::new(),
         ref_aliases: Vec::new(),
+        ref_source: None,
     });
     body.push(TypedStmt::Let {
         name: temp_name.clone(),
@@ -14049,6 +14059,7 @@ fn check_while_loop_as_let_init(
         struct_literal_fields: None,
         moved_fields: std::collections::BTreeMap::new(),
         ref_aliases: Vec::new(),
+        ref_source: None,
     });
     body.push(TypedStmt::Let {
         name: name.to_string(),
@@ -14280,6 +14291,7 @@ fn check_one_stmt(
                                 struct_literal_fields: None,
                                 moved_fields: std::collections::BTreeMap::new(),
                                 ref_aliases: Vec::new(),
+                                ref_source: None,
                             },
                         );
                         CheckedExpr::new(
@@ -14549,6 +14561,7 @@ fn check_one_stmt(
             // call, alias-inheriting Var, or a struct literal with a
             // ref-valued field), `Vec::new()` otherwise.
             let ref_aliases = compute_ref_aliases_from_let_rhs(expr, env, signatures);
+            let ref_source = if var_ty.is_any_ref() { let_ref_source(expr, env) } else { None };
             env.insert_current(
                 name.clone(),
                 VarInfo {
@@ -14564,6 +14577,7 @@ fn check_one_stmt(
                     struct_literal_fields,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases,
+                    ref_source,
                 },
             );
 
@@ -14834,6 +14848,7 @@ fn check_one_stmt(
             } else {
                 None
             };
+            let new_ref_source = if existing.ty.is_any_ref() { Some(let_ref_source(expr, env)) } else { None };
             let drop_old = !existing.ty.is_copy() && existing.moved.is_none();
             let mut rhs = coerced.expr;
             inject_branch_drops(&mut rhs);  // closure #179
@@ -14867,6 +14882,9 @@ fn check_one_stmt(
                 info.moved = None;
                 if let Some(aliases) = new_ref_aliases {
                     info.ref_aliases = aliases;
+                }
+                if let Some(src) = new_ref_source {
+                    info.ref_source = src;
                 }
             }
             // Reassignment invalidates any prior facts about `name`.
@@ -15675,6 +15693,7 @@ fn check_one_stmt(
                         struct_literal_fields: None,
                         moved_fields: std::collections::BTreeMap::new(),
                         ref_aliases: Vec::new(),
+                        ref_source: None,
                     },
                 );
             }
@@ -16697,6 +16716,7 @@ fn check_one_stmt(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 },
             );
 
@@ -17184,6 +17204,7 @@ fn check_one_stmt(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 };
             }
             let _ = head_is_ref;  // kept for future codegen refinement
@@ -17340,6 +17361,7 @@ fn check_one_stmt(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 },
             );
 
@@ -17653,6 +17675,7 @@ fn check_one_stmt(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 },
             );
 
@@ -17982,6 +18005,7 @@ fn check_one_stmt(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 },
             );
             // For each name, emit a Let binding that reads
@@ -18070,6 +18094,7 @@ fn check_one_stmt(
                         struct_literal_fields: None,
                         moved_fields: std::collections::BTreeMap::new(),
                         ref_aliases: Vec::new(),
+                        ref_source: None,
                     },
                 );
             }
@@ -18153,6 +18178,7 @@ fn check_one_stmt(
                     struct_literal_fields: None,
                     moved_fields: std::collections::BTreeMap::new(),
                     ref_aliases: Vec::new(),
+                    ref_source: None,
                 });
 
                 // Build cond: __sel_rN != -2
@@ -18207,6 +18233,7 @@ fn check_one_stmt(
                         struct_literal_fields: None,
                         moved_fields: std::collections::BTreeMap::new(),
                         ref_aliases: Vec::new(),
+                        ref_source: None,
                     });
                 }
 
@@ -18387,6 +18414,7 @@ fn check_iflet_stmt(
         struct_literal_fields: None,
         moved_fields: std::collections::BTreeMap::new(),
         ref_aliases: Vec::new(),
+        ref_source: None,
     });
     let tmp_var_expr = TypedExpr {
         kind: TypedExprKind::Var(tmp_name.clone()),
@@ -18468,6 +18496,7 @@ fn check_iflet_stmt(
             struct_literal_fields: None,
             moved_fields: std::collections::BTreeMap::new(),
             ref_aliases: Vec::new(),
+            ref_source: None,
         });
     }
     let then_terminated = check_stmt_list(
@@ -18680,6 +18709,7 @@ fn check_whilelet_stmt(
         struct_literal_fields: None,
         moved_fields: std::collections::BTreeMap::new(),
         ref_aliases: Vec::new(),
+        ref_source: None,
     });
     if let (Some(binding), Some(ref p_ty)) = (opt_binding, &payload_ty) {
         let view_ty = match p_ty {
@@ -18723,6 +18753,7 @@ fn check_whilelet_stmt(
             struct_literal_fields: None,
             moved_fields: std::collections::BTreeMap::new(),
             ref_aliases: Vec::new(),
+            ref_source: None,
         });
     }
     // BUG-183 (2026-08-12): unlike `Stmt::While`/`Stmt::For`, this function
@@ -19004,6 +19035,25 @@ fn collect_var_ref_aliases(
 /// for a `let r: ref T = EXPR;` binding. The returned names
 /// are the root source bindings whose lifetimes bound `r`'s.
 /// See the rules near the call site in the Stmt::Let handler.
+/// See `VarInfo::ref_source`.
+fn let_ref_source(expr: &Expr, env: &Env) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Var(name) => match env.lookup(name) {
+            Some(info) if info.ty.is_any_ref() => Some(info.ref_source.clone().unwrap_or_else(|| name.clone())),
+            _ => None,
+        },
+        ExprKind::Ref { inner } | ExprKind::RefMut { inner } => {
+            let root = root_var_of_expr(inner)?;
+            match env.lookup(&root) {
+                Some(info) if info.ty.is_any_ref() => Some(info.ref_source.clone().unwrap_or(root)),
+                _ => Some(root),
+            }
+        }
+        ExprKind::Call { name, args, .. } if name == "slice" && !args.is_empty() => let_ref_source(&args[0], env),
+        _ => None,
+    }
+}
+
 fn compute_ref_aliases_from_let_rhs(
     expr: &Expr,
     env: &Env,
@@ -20732,6 +20782,7 @@ fn check_match_slice(
                         struct_literal_fields: None,
                         moved_fields: std::collections::BTreeMap::new(),
                         ref_aliases: Vec::new(),
+                        ref_source: None,
                     });
                 }
                 // BUG-20 fix (2026-07-27): type-check the optional
@@ -23202,6 +23253,7 @@ fn check_expr(
                         struct_literal_fields: None,
                         moved_fields: std::collections::BTreeMap::new(),
                         ref_aliases: Vec::new(),
+                        ref_source: None,
                     });
                     // M3: type-check optional guard with binding in scope.
                     let guard_typed = arm.guard.as_ref().map(|g| {
@@ -23577,6 +23629,7 @@ fn check_expr(
                                 struct_literal_fields: None,
                                 moved_fields: std::collections::BTreeMap::new(),
                                 ref_aliases: Vec::new(),
+                                ref_source: None,
                             });
                             typed_stmts.push(TypedStmt::Reassign {
                                 name: name.clone(),
@@ -23598,6 +23651,7 @@ fn check_expr(
                                 struct_literal_fields: None,
                                 moved_fields: std::collections::BTreeMap::new(),
                                 ref_aliases: Vec::new(),
+                                ref_source: None,
                             });
                             typed_stmts.push(TypedStmt::Let {
                                 name: name.clone(),
@@ -24008,6 +24062,7 @@ fn check_expr(
                 struct_literal_fields: None,
                 moved_fields: std::collections::BTreeMap::new(),
                 ref_aliases: Vec::new(),
+                ref_source: None,
             });
             let body_checked = check_expr(body, env, signatures, diagnostics);
             env.pop_scope();
@@ -27641,7 +27696,25 @@ fn check_arg_aliasing(
         std::collections::BTreeMap::new();
     for (i, arg) in args.iter().enumerate() {
         if let Some((target, path, kind, strict, range)) = classify_arg_ranged(arg, params.get(i), env) {
-            by_target.entry(target).or_default().push((path, kind, strict, range));
+            // 2026-12-25: a reference local (`let q = p;`, `let s =
+            // slice(mut ref b, ..);`) stands for the buffer it points to.
+            // Its own field path / range is not recorded, so it counts as
+            // the whole source (conservative).
+            let sources: Vec<String> = match env.lookup(&target) {
+                Some(info) if info.ty.is_any_ref() => info.ref_source.clone().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            if sources.is_empty() {
+                by_target.entry(target).or_default().push((path, kind, strict, range));
+            } else {
+                for src in sources {
+                    if src == target {
+                        by_target.entry(src).or_default().push((path.clone(), kind, strict, range));
+                    } else {
+                        by_target.entry(src).or_default().push((Vec::new(), kind, strict, None));
+                    }
+                }
+            }
         }
     }
     for (target, uses) in &by_target {
@@ -39893,6 +39966,7 @@ fn verify_ensures_at_return(
             struct_literal_fields: None,
             moved_fields: std::collections::BTreeMap::new(),
             ref_aliases: Vec::new(),
+            ref_source: None,
         },
     );
     let mut subs: HashMap<String, Expr> = HashMap::new();

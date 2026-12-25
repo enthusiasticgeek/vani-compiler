@@ -645,8 +645,14 @@ fn ssa_type_supported(ty: &Type) -> bool {
     // struct-wrap also lives in tree-side emit. Fix by
     // gating away from SSA when an array return appears
     // anywhere in the program.
-    // 2026-12-25: only the RETURN position is the problem (#239); that
-    // is checked in `ssa_path_supports`. Array locals/params are lowered.
+    // 2026-12-25: tried lowering array locals/params through SSA; reverted
+    // the same day -- SSA treats an array value as its alloca pointer, so
+    // `let b = a;` and passing an array by value aliased the source
+    // (writes through the copy changed the original). Arrays stay on the
+    // tree backends until SSA copies them.
+    if matches!(ty, Type::Array { .. }) {
+        return false;
+    }
     // Slices (`ref [T]`): SSA-lowered since 2026-12-25 for scalar
     // elements behind a reference; a slice nested in another type
     // (array of slices, Vec of slices, ...) stays on the tree backends.
@@ -3559,11 +3565,22 @@ fn run() -> Result<ExitCode, String> {
         // --allow-partial-safety-coverage is passed (added with MAINT-1's
         // audit-safety gate, 2026-07-21).
         "publish" => {
-            let allow_partial_coverage = args.iter().skip(2)
-                .any(|a| a == "--allow-partial-safety-coverage");
-            for a in args.iter().skip(2) {
-                if a != "--allow-partial-safety-coverage" {
-                    return Err(format!("unexpected argument '{}'", a));
+            // 2026-12-25: --dry-run (run every gate, upload nothing) and
+            // --skip-tests "<reason>" (tests cannot run here; the reason is
+            // recorded in the release notes).
+            let mut allow_partial_coverage = false;
+            let mut dry_run = false;
+            let mut skip_tests: Option<String> = None;
+            let mut it = args.iter().skip(2);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--allow-partial-safety-coverage" => allow_partial_coverage = true,
+                    "--dry-run" => dry_run = true,
+                    "--skip-tests" => {
+                        let r = it.next().ok_or("--skip-tests needs a reason, e.g. --skip-tests \"needs the CUDA SDK\"")?;
+                        skip_tests = Some(r.clone());
+                    }
+                    other => return Err(format!("unexpected argument '{}'", other)),
                 }
             }
             let cwd = std::env::current_dir()
@@ -3575,6 +3592,8 @@ fn run() -> Result<ExitCode, String> {
             let result = vani::manifest::publish_package(
                 &manifest_path,
                 allow_partial_coverage,
+                skip_tests,
+                dry_run,
                 |msg| eprintln!("{}", msg),
             )?;
             eprintln!(

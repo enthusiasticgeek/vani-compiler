@@ -1547,17 +1547,79 @@ pub fn registry_blacklist(
 /// 4. Computes its SHA-256.
 /// 5. Creates a GitHub Release in `kosh-index` with the tarball as asset.
 /// 6. Appends a NDJSON line to `index/<name>.json` in `kosh-index`.
+/// 2026-12-25: run every test program of a package (`test/*.vani`,
+/// `tests/*.vani` with a `fn main`) on both backends with this vanic, for
+/// the publish gate and the release notes' "Tested" section. Returns one
+/// `(file, backend, passed)` row per run.
+pub fn run_package_tests(root: &Path, on_status: &dyn Fn(&str)) -> Result<Vec<(String, &'static str, bool)>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for dir in ["test", "tests"] {
+        if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().map_or(false, |x| x == "vani")
+                    && std::fs::read_to_string(&p).map_or(false, |t| t.contains("fn main"))
+                {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut rows = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().into_owned();
+        for (be, extra) in [("llvm", None), ("c", Some("--backend=c"))] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.current_dir(root).arg("run").arg(&rel);
+            if let Some(x) = extra { cmd.arg(x); }
+            let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
+            on_status(&format!("  test {} [{}]: {}", rel, be, if ok { "PASS" } else { "FAIL" }));
+            rows.push((rel.clone(), be, ok));
+        }
+    }
+    Ok(rows)
+}
+
+/// Markdown body of a release: what this vanic verified at publish time.
+fn release_notes(audit: &str, tests: &Result<Vec<(String, &'static str, bool)>, String>, skip_reason: Option<&str>) -> String {
+    let mut s = String::from("Published via `vanic publish`.\n\n### Tested\n\n");
+    s.push_str(&format!("- vanic {} on {}-{}\n", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, std::env::consts::OS));
+    s.push_str(&format!("- audit-safety: {}\n", audit));
+    match (skip_reason, tests) {
+        (Some(r), _) => s.push_str(&format!("- tests: NOT RUN ({})\n", r)),
+        (None, Ok(rows)) if rows.is_empty() => s.push_str("- tests: none found (`test/*.vani` with `fn main`)\n"),
+        (None, Ok(rows)) => {
+            s.push_str("- tests (both backends):\n\n| test | llvm | c |\n|---|---|---|\n");
+            let mut names: Vec<&String> = rows.iter().map(|r| &r.0).collect();
+            names.dedup();
+            for n in names {
+                let get = |b: &str| rows.iter().find(|r| &r.0 == n && r.1 == b).map_or("-", |r| if r.2 { "pass" } else { "FAIL" });
+                s.push_str(&format!("| `{}` | {} | {} |\n", n, get("llvm"), get("c")));
+            }
+        }
+        (None, Err(e)) => s.push_str(&format!("- tests: error ({})\n", e)),
+    }
+    s.push_str("\nCross-target builds (x86_64, aarch64, armv6, riscv64): see kosh-index's `targets` CI workflow.\n");
+    s
+}
+
 pub fn publish_package<F: Fn(&str)>(
     manifest_path: &Path,
     allow_partial_coverage: bool,
+    skip_tests: Option<String>,
+    dry_run: bool,
     on_status: F,
 ) -> Result<PublishResult, String> {
     // Set cafile before any HTTP calls (auth check fetches governance.json).
     if let Ok(m) = load_manifest(manifest_path) {
         set_cafile(m.registry_cafile);
     }
-    on_status("  checking publish authorization...");
-    check_publish_auth(DEFAULT_REGISTRY)?;
+    if !dry_run {
+        on_status("  checking publish authorization...");
+        check_publish_auth(DEFAULT_REGISTRY)?;
+    }
 
     let manifest = load_manifest(manifest_path).map_err(|e| e.to_string())?;
     let version = manifest.package_version.clone().ok_or_else(|| {
@@ -1565,6 +1627,7 @@ pub fn publish_package<F: Fn(&str)>(
     })?;
     let name = manifest.package_name.clone();
 
+    let mut audit_summary = String::from("skipped (--allow-partial-safety-coverage)");
     if allow_partial_coverage {
         on_status("  audit-safety: skipped (--allow-partial-safety-coverage).");
     } else {
@@ -1589,6 +1652,33 @@ pub fn publish_package<F: Fn(&str)>(
             "  audit-safety: OK ({} function(s) checked).",
             report.checked
         ));
+        audit_summary = format!("OK ({} functions)", report.checked);
+    }
+
+    // 2026-12-25: test gate. Every test program must pass on both backends
+    // (or `--skip-tests "<reason>"`, recorded in the release notes).
+    let tests = if skip_tests.is_some() {
+        on_status("  tests: skipped (--skip-tests).");
+        Ok(Vec::new())
+    } else {
+        on_status("  running package tests on both backends...");
+        run_package_tests(&manifest.root_dir, &on_status)
+    };
+    if let Ok(rows) = &tests {
+        let failed: Vec<String> = rows.iter().filter(|r| !r.2).map(|r| format!("{} [{}]", r.0, r.1)).collect();
+        if !failed.is_empty() {
+            return Err(format!(
+                "Refusing to publish: test(s) failed: {}. Fix them, or pass --skip-tests \"<reason>\" \
+                 if they cannot run here (the reason goes into the release notes).",
+                failed.join(", ")
+            ));
+        }
+    }
+    let notes = release_notes(&audit_summary, &tests, skip_tests.as_deref());
+    if dry_run {
+        on_status("  --dry-run: all gates passed; nothing uploaded. Release notes would be:\n");
+        on_status(&notes);
+        return Ok(PublishResult { name, version, cksum: String::new(), release_url: "(dry run)".to_string() });
     }
 
     on_status(&format!("  building tarball for {} v{}...", name, version));
@@ -1612,7 +1702,7 @@ pub fn publish_package<F: Fn(&str)>(
             "--title",
             &format!("{} v{}", name, version),
             "--notes",
-            "Published via `vanic publish`.",
+            &notes,
             &tarball.to_string_lossy().into_owned(),
         ])
         .output()

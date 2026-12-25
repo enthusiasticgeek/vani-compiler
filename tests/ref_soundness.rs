@@ -213,3 +213,40 @@ fn main() -> i64 {
     // One binding passed by value and by reference in one call.
     assert!(!define_line(&ir, "byval").contains("noalias"));
 }
+
+#[test]
+fn a_reference_local_counts_as_its_source_buffer_in_a_call() {
+    // 2026-12-25 (adversarial testing): `let q = p;` then `h(q, p)` passed
+    // one buffer as mut and shared; Vec params are noalias, so this was UB.
+    let vec_alias = r#"
+fn h(d: mut ref Vec<i64>, s: ref Vec<i64>) -> i64 { let b: i64 = s[0]; d[0] = 99; return b + s[0]; }
+fn g(p: mut ref Vec<i64>) -> i64 { let q: mut ref Vec<i64> = p; return h(q, p); }
+fn main() -> i64 { return 0; }
+"#;
+    assert!(errors(vec_alias).iter().any(|m| m.contains("argument list aliases 'p'")), "{:?}", errors(vec_alias));
+    let arr_alias = r#"
+fn h(d: mut ref [u8; 4], s: ref [u8; 4]) -> i64 { d[0] = s[1]; return 0; }
+fn g(p: mut ref [u8; 4]) -> i64 { let q: mut ref [u8; 4] = p; let r: mut ref [u8; 4] = q; return h(r, p); }
+fn main() -> i64 { return 0; }
+"#;
+    assert!(errors(arr_alias).iter().any(|m| m.contains("argument list aliases 'p'")), "{:?}", errors(arr_alias));
+    // Overlapping slices stored in locals.
+    let slices = r#"
+fn h(d: mut ref [u8], s: ref [u8]) -> i64 { d[0] = s[0]; return 0; }
+fn main() -> i64 { let a: [u8; 8] = [0; 8]; let s1: mut ref [u8] = slice(mut ref a, 0, 4); let s2: ref [u8] = slice(ref a, 2, 6); return h(s1, s2); }
+"#;
+    assert!(!errors(slices).is_empty());
+    // Still allowed: inline disjoint sub-slices, and a reference copy used
+    // next to raw pointer arithmetic on the same buffer (DhruvaOS pattern).
+    let ok = r#"
+fn h(d: mut ref [u8], s: ref [u8]) -> i64 { d[0] = s[0]; return 0; }
+fn k(a: mut ref i64, b: mut ref i64) -> i64 { return 0; }
+fn g(kbuf: mut ref i64) -> i64 {
+  let pass: mut ref i64 = kbuf;
+  let salt: mut ref i64 = addr_ref(ref_addr(kbuf) + 32);
+  return k(pass, salt);
+}
+fn main() -> i64 { let a: [u8; 8] = [0; 8]; return h(slice(mut ref a, 4, 8), slice(ref a, 0, 4)); }
+"#;
+    assert!(errors(ok).is_empty(), "{:?}", errors(ok));
+}

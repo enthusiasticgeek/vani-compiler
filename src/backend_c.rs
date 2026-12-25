@@ -13703,6 +13703,7 @@ fn emit_function(function: &TypedFunction, out: &mut String) {
         out.push('(');
         emit_params(function, out);
         out.push_str(") {\n");
+        emit_array_param_copies(function, out);
         out.push_str(&format!(
             "  int __depth_guard __attribute__((cleanup({}))) = 0;\n  (void)__depth_guard;\n",
             dec_helper
@@ -13740,6 +13741,7 @@ fn emit_function(function: &TypedFunction, out: &mut String) {
     out.push('(');
     emit_params(function, out);
     out.push_str(") {\n");
+    emit_array_param_copies(function, out);
 
     emit_requires_guards(function, out);
 
@@ -13804,7 +13806,26 @@ fn emit_params(function: &TypedFunction, out: &mut String) {
         if index > 0 {
             out.push_str(", ");
         }
-        out.push_str(&format_declarator(&param.ty, &local_name(&param.name)));
+        // 2026-12-25: a by-value array parameter arrives as a pointer in C
+        // (array parameters decay), so writes in the callee changed the
+        // caller's array. It is received as `<name>__arg` and copied into a
+        // local `<name>` at entry (`emit_array_param_copies`).
+        if matches!(param.ty, Type::Array { .. }) {
+            out.push_str(&format_declarator(&param.ty, &format!("{}__arg", local_name(&param.name))));
+        } else {
+            out.push_str(&format_declarator(&param.ty, &local_name(&param.name)));
+        }
+    }
+}
+
+/// See `emit_params`: the callee's own copy of each by-value array.
+fn emit_array_param_copies(function: &TypedFunction, out: &mut String) {
+    for param in &function.params {
+        if matches!(param.ty, Type::Array { .. }) {
+            let n = local_name(&param.name);
+            out.push_str(&format!("  {};\n", format_declarator(&param.ty, &n)));
+            out.push_str(&format!("  __builtin_memcpy({n}, {n}__arg, sizeof({n}));\n", n = n));
+        }
     }
 }
 

@@ -64983,13 +64983,13 @@ fn main() -> i64 { return leak_check(); }
             c
         );
         assert!(
-            c.contains("sum_array_tuple(intent_tuple_int64_t_int64_t v_arr[5])") || c.contains("sum_array_tuple(intent_tuple_int64_t_int64_t v_arr[5]"),
+            c.contains("sum_array_tuple(intent_tuple_int64_t_int64_t v_arr__arg[5]"),
             "expected the real tuple bundle struct name in the array parameter \
              declarator; got:\n{}",
             c
         );
         assert!(
-            c.contains("sum_array_struct(Struct_Pt v_arr[3])") || c.contains("sum_array_struct(Struct_Pt v_arr[3]"),
+            c.contains("sum_array_struct(Struct_Pt v_arr__arg[3]"),
             "expected the real Struct_Pt name in the array parameter \
              declarator; got:\n{}",
             c
