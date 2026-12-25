@@ -154,10 +154,10 @@ thread 2 starting phase 2
 (Verified against the real compiler on both backends -- the barrier
 semantics hold exactly: every "finished phase 1" line precedes "All
 threads at barrier," and every "starting phase 2" line follows it,
-on every run. The exact byte layout above can differ run to run, and
-individual lines can even interleave mid-line, since `print` calls
-from different threads aren't synchronized against each other --
-only `barrier_wait` itself is.)
+on every run. The order of lines within a phase can differ run to
+run, but each line comes out whole: a `print` statement writes its
+line under a lock, so two threads never interleave pieces of one
+line (since 2026-12-25). `eprint` lines are not covered.)
 
 ## A real-world example
 

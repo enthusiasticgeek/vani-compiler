@@ -1244,6 +1244,7 @@ fn lower_stmt(
                     crate::ir::TypedPrintItem::Str(_, _) => None,
                 })
                 .unwrap_or_default();
+            b.emit(Type::I64, span, InstrKind::Call { name: "intent_print_lock".to_string(), args: vec![] });
             for (i, item) in items.iter().enumerate() {
                 // For OwnedStr items, track whether the operand
                 // came from a heap-producing expression we own.
@@ -1329,6 +1330,7 @@ fn lower_stmt(
                     args: vec![Operand::Const(Const::Int(10))],
                 },
             );
+            b.emit(Type::I64, span, InstrKind::Call { name: "intent_print_unlock".to_string(), args: vec![] });
             Ok(())
         }
         TypedStmt::Prove { .. } => {

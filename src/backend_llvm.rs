@@ -2575,6 +2575,9 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
     // the LLVM backend's equivalent of the C backend's
     // `__attribute__((constructor))` installer, without needing
     // `@llvm.global_ctors`.
+    if out.contains("call void @__intent_print_lock()") {
+        out.push_str(crate::ssa_backend_llvm::print_lock_helpers_ir());
+    }
     out.push_str("define i32 @main() {\n");
     if !host_uses_win32_threading() {
         out.push_str(
@@ -20551,6 +20554,7 @@ fn emit_print_items(
     out: &mut String,
 ) {
     use crate::ir::TypedPrintItem;
+    out.push_str("  call void @__intent_print_lock()\n");
     for (i, item) in items.iter().enumerate() {
         match item {
             TypedPrintItem::Str(text, _) => {
@@ -20593,6 +20597,7 @@ fn emit_print_items(
         nl
     ));
     out.push_str(&format!("  call i32 (i8*, ...) @printf(i8* {}, i32 10)\n", nl));
+    out.push_str("  call void @__intent_print_unlock()\n");
 }
 
 /// Lower `eprint item1, item2, …;` — same as `emit_print_items` but writes

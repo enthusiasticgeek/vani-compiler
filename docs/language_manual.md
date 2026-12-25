@@ -574,6 +574,11 @@ let v: i64 = channel_recv(ref ch);  // blocks if empty
 | `Condvar` | Wait until a non-trivial predicate is true |
 | `Barrier` | All N threads reach a checkpoint before proceeding |
 
+`print` is line-atomic: each `print` statement writes its whole line under
+a recursive lock, so lines from concurrent tasks never interleave (a `print`
+whose item calls a function that prints still works). `eprint` is not
+locked.
+
 ---
 
 ## Async / await

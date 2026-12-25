@@ -2007,6 +2007,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         out.push_str("#define false 0\n");
         if uses_slices { out.push_str(&slice_typedefs()); }
         out.push_str("typedef int bool;\n");
+        out.push_str("#define intent_print_lock() ((void)0)\n#define intent_print_unlock() ((void)0)\n");
     } else {
         // Must precede every system header: glibc gates syscall() and other
         // GNU/BSD extensions behind _GNU_SOURCE, and the compiler is invoked
@@ -2020,6 +2021,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         out.push_str("#include <stdlib.h>\n");
         out.push_str("#include <string.h>\n");
         out.push_str("#include <math.h>\n");
+        out.push_str(PRINT_LOCK_C);
         if uses_slices { out.push_str(&slice_typedefs()); }
         // Bug found 2026-08-04 by `tools/localfuzz`: a bare (no
         // custom-message) `assert expr;` used to lower to the native
@@ -16590,8 +16592,25 @@ fn emit_index_assign_leaf_free_c(lv: &str, lty: &Type, out: &mut String) {
 /// Emit a `print item1, item2, …;` statement. Each item is printed
 /// without a newline; a single space separates adjacent items; a
 /// final newline terminates the line.
+pub(crate) const PRINT_LOCK_C: &str = "\
+/* Line-atomic print (2026-12-25): recursive spin lock per print line. */\n\
+static _Thread_local char __intent_pl_tag;\n\
+static _Atomic(intptr_t) __intent_pl_owner;\n\
+static long __intent_pl_depth;\n\
+static inline __attribute__((unused)) void intent_print_lock(void) {\n\
+  intptr_t me = (intptr_t)&__intent_pl_tag;\n\
+  if (atomic_load_explicit(&__intent_pl_owner, memory_order_relaxed) == me) { __intent_pl_depth++; return; }\n\
+  intptr_t z = 0;\n\
+  while (!atomic_compare_exchange_weak_explicit(&__intent_pl_owner, &z, me, memory_order_acquire, memory_order_relaxed)) z = 0;\n\
+  __intent_pl_depth = 1;\n\
+}\n\
+static inline __attribute__((unused)) void intent_print_unlock(void) {\n\
+  if (--__intent_pl_depth == 0) atomic_store_explicit(&__intent_pl_owner, 0, memory_order_release);\n\
+}\n";
+
 fn emit_print_items(items: &[crate::ir::TypedPrintItem], out: &mut String) {
     use crate::ir::TypedPrintItem;
+    out.push_str("  intent_print_lock();\n");
     for (i, item) in items.iter().enumerate() {
         match item {
             TypedPrintItem::Str(s, _) => {
@@ -16609,6 +16628,7 @@ fn emit_print_items(items: &[crate::ir::TypedPrintItem], out: &mut String) {
         }
     }
     out.push_str("  putchar('\\n');\n");
+    out.push_str("  intent_print_unlock();\n");
 }
 
 /// #27: builds the printf flags+width portion of a format

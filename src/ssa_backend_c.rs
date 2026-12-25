@@ -230,6 +230,7 @@ fn preamble(out: &mut String) {
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
     out.push_str("#include <string.h>\n\n");
+    out.push_str(crate::backend_c::PRINT_LOCK_C);
     // Match the tree-C preamble's INTENT_UNUSED macro so Vec
     // runtime helpers (emitted via the shared
     // `emit_vec_bundle`) compile cleanly. The helpers tag
@@ -1974,6 +1975,10 @@ fn emit_instr(
                     c_operand(arg)
                 )
                 .unwrap();
+                return Ok(());
+            }
+            if name == "intent_print_lock" || name == "intent_print_unlock" {
+                writeln!(out, "  {}();", name).unwrap();
                 return Ok(());
             }
             if name == "intent_print_putc" {

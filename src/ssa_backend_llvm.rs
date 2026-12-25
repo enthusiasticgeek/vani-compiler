@@ -876,6 +876,9 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
     // entry point is `main()` returning the result of
     // `@fn_main()`; we provide it when the module defines a
     // function named `main`.
+    if out.contains("call void @__intent_print_lock()") {
+        out.push_str(print_lock_helpers_ir());
+    }
     if module.functions.iter().any(|f| f.name == "main") {
         out.push_str("define i32 @main() {\n");
         out.push_str("entry:\n");
@@ -888,6 +891,49 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
     // program's own definition or `extern "C"` declaration of a C-runtime
     // symbol replaces the prelude's `declare` (LLVM rejects duplicates).
     Ok(crate::backend_llvm::drop_declares_shadowed_by_defines(out))
+}
+
+/// Line-atomic `print` (2026-12-25): a recursive spin lock held for one
+/// whole `print` line, so lines from concurrent tasks never interleave.
+/// Recursive (owner = address of a thread-local), so a `print` whose
+/// item calls a function that itself prints cannot deadlock. Emitted
+/// only into modules that print.
+pub(crate) fn print_lock_helpers_ir() -> &'static str {
+    "@__intent_pl_owner = internal global i64 0, align 8\n\
+@__intent_pl_depth = internal global i64 0, align 8\n\
+@__intent_pl_tag = internal thread_local global i8 0\n\
+define internal void @__intent_print_lock() {\n\
+entry:\n\
+  %me = ptrtoint i8* @__intent_pl_tag to i64\n\
+  %o = load atomic i64, i64* @__intent_pl_owner monotonic, align 8\n\
+  %mine = icmp eq i64 %o, %me\n\
+  br i1 %mine, label %rec, label %spin\n\
+rec:\n\
+  %d = load i64, i64* @__intent_pl_depth, align 8\n\
+  %d1 = add i64 %d, 1\n\
+  store i64 %d1, i64* @__intent_pl_depth, align 8\n\
+  ret void\n\
+spin:\n\
+  %p = cmpxchg weak i64* @__intent_pl_owner, i64 0, i64 %me acquire monotonic\n\
+  %ok = extractvalue { i64, i1 } %p, 1\n\
+  br i1 %ok, label %got, label %spin\n\
+got:\n\
+  store i64 1, i64* @__intent_pl_depth, align 8\n\
+  ret void\n\
+}\n\
+define internal void @__intent_print_unlock() {\n\
+entry:\n\
+  %d = load i64, i64* @__intent_pl_depth, align 8\n\
+  %d1 = sub i64 %d, 1\n\
+  store i64 %d1, i64* @__intent_pl_depth, align 8\n\
+  %z = icmp eq i64 %d1, 0\n\
+  br i1 %z, label %rel, label %done\n\
+rel:\n\
+  store atomic i64 0, i64* @__intent_pl_owner release, align 8\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}\n"
 }
 
 #[derive(Debug, Clone)]
@@ -3825,6 +3871,10 @@ fn emit_instr(
                     "  call i32 (i8*, ...) @printf(i8* {}, {} {})\n",
                     fmt_ptr, conv_ty, arg_expr
                 ));
+                return Ok(());
+            }
+            if name == "intent_print_lock" || name == "intent_print_unlock" {
+                out.push_str(&format!("  call void @__{}()\n", name));
                 return Ok(());
             }
             if name == "intent_print_putc" {

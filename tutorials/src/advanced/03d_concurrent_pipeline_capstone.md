@@ -228,9 +228,9 @@ mutex total confirms: 204
 
 (Verified against the real compiler on both backends, run
 repeatedly. The four `worker ... derived ...` lines can appear in
-any order -- and the heartbeat's own lines can land anywhere,
-including interleaved mid-line with other output, since it's
-detached and genuinely unsynchronized -- but `checkpoint reached`,
+any order -- and the heartbeat's own lines can land anywhere
+between them, since it's detached and unsynchronized (each line still
+comes out whole: `print` is line-atomic) -- but `checkpoint reached`,
 `grand total`, and `mutex total confirms` always report `204`,
 exactly, every run: that's the Barrier + Mutex combination's actual
 correctness guarantee, not a coincidence of scheduling.)
