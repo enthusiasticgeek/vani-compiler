@@ -442,7 +442,9 @@ escape purposes: two sub-slices of one buffer may be passed to the same call
 not overlap, e.g. `f(slice(ref s, 0, 32), slice(mut ref s, 32, 64))`.
 `addr_slice(a, n) -> mut ref [u8]` is `n` bytes at the address `a` (a
 `static`, an MMIO window): the address is trusted, every access is checked
-against `n`. See the tutorial "Slices: one function for every buffer
+against `n`. `copy_within(buf, src_lo, dst_lo, n) -> i64` moves `n` elements
+inside one `mut ref` array, Vec or slice (overlap-safe, like `memmove`) and
+traps unless both ranges fit. See the tutorial "Slices: one function for every buffer
 size" and docs/slices_design.md.
 
 ---

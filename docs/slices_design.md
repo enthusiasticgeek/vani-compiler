@@ -37,6 +37,8 @@ let c2: u32 = checksum(ref v);                  // Vec<u8> -> [u8]
 - `s[i]` read, `s[i] = v` write (`mut` only): bounds-checked against the
   runtime length; elided when proven, like Vec indexing (`<s>_len` symbol).
 - `len(s)` -> `u64`.
+- `copy_within(buf, src_lo, dst_lo, n)`: memmove inside one `mut ref`
+  buffer; traps unless both ranges fit (2026-12-25).
 - `for x in s` (or `for x in ref s`) over a slice: an index loop, each
   element bounds-checked like `s[i]` (2026-12-24).
 

@@ -12824,6 +12824,42 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 1\n", b, pair, a, n));
                 return b;
             }
+            if name == "copy_within" && args.len() == 4 {
+                let sty = args[0].ty.clone();
+                let pair = llvm_type_string(&sty);
+                let Type::Slice(element) = sty.deref().clone() else { unreachable!() };
+                let elt = llvm_type_string(&element);
+                let sv = emit_expr(&args[0], ctx, out);
+                let so = emit_expr(&args[1], ctx, out);
+                let d = emit_expr(&args[2], ctx, out);
+                let n = emit_expr(&args[3], ctx, out);
+                let data = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 0\n", data, pair, sv));
+                let len = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 1\n", len, pair, sv));
+                let len1 = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = add i64 {}, 1\n", len1, len));
+                // lo <= len, then n <= len - lo, for both ranges.
+                for lo in [&so, &d] {
+                    out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", lo, len1));
+                    let room = ctx.fresh_tmp();
+                    out.push_str(&format!("  {} = sub i64 {}, {}\n", room, len1, lo));
+                    out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", n, room));
+                }
+                let ps = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = getelementptr inbounds {}, {}* {}, i64 {}\n", ps, elt, elt, data, so));
+                let pd = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = getelementptr inbounds {}, {}* {}, i64 {}\n", pd, elt, elt, data, d));
+                let bs = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = bitcast {}* {} to i8*\n", bs, elt, ps));
+                let bd = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = bitcast {}* {} to i8*\n", bd, elt, pd));
+                let nb = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = mul i64 {}, ptrtoint ({}* getelementptr ({}, {}* null, i32 1) to i64)\n", nb, n, elt, elt, elt));
+                let r = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = call i8* @memmove(i8* {}, i8* {}, i64 {})\n", r, bd, bs, nb));
+                return "0".to_string();
+            }
             if name == "memory_barrier" {
                 out.push_str("  fence seq_cst\n");
                 return "0".to_string();

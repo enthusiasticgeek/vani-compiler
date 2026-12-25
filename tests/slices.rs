@@ -240,3 +240,27 @@ fn main() -> i64 { let a: [u8; 6] = [1 as u8, 2, 3, 4, 5, 6]; print h(mut ref a)
     let bad = "fn w(d: mut ref [u8]) -> i64 { d[0] = 1; return 0; }\nfn h(b: mut ref [u8; 6]) -> i64 { return w(slice(ref b, 0, 2)); }\nfn main() -> i64 { return 0; }\n";
     assert!(!errors(bad).is_empty());
 }
+
+#[test]
+fn copy_within_moves_overlapping_ranges_and_checks_bounds() {
+    let src = r#"
+fn show(b: ref [u8]) -> i64 { let v: i64 = 0; for x in b { v = v * 10 + x as i64; } print v; return 0; }
+fn main() -> i64 {
+  let a: [u8; 6] = [1 as u8, 2, 3, 4, 5, 6];
+  let _ = copy_within(mut ref a, 0, 2, 4);
+  let _ = show(ref a);
+  let _ = copy_within(mut ref a, 2, 0, 4);
+  let _ = show(ref a);
+  let v: Vec<i64> = vec(7, 8, 9);
+  let _ = copy_within(mut ref v, 1, 0, 0);
+  let _ = copy_within(slice(mut ref a, 1, 5), 3, 0, 1);
+  let _ = show(ref a);
+  return 0;
+}
+"#;
+    expect_output(src, "121234\n123434\n133434");
+    expect_trap("fn main() -> i64 { let a: [u8; 4] = [0; 4]; let _ = copy_within(mut ref a, 1, 0, 4); return 0; }\n");
+    expect_trap("fn main() -> i64 { let a: [u8; 4] = [0; 4]; let _ = copy_within(mut ref a, 0, 3, 2); return 0; }\n");
+    expect_trap("fn main() -> i64 { let a: [u8; 4] = [0; 4]; let _ = copy_within(mut ref a, 9, 0, 0); return 0; }\n");
+    assert!(!errors("fn f(b: ref [u8]) -> i64 { return copy_within(b, 0, 1, 1); }\nfn main() -> i64 { return 0; }\n").is_empty());
+}

@@ -98,6 +98,34 @@ buf[1], buf[2], buf[5], buf[6]: 0 255 255 0
 
 `--backend=c` prints the same.
 
+## Moving data inside one buffer
+
+`copy_within(buf, src_lo, dst_lo, n)` copies `n` elements starting at
+`src_lo` to `dst_lo` in the same buffer, like C's `memmove`: the ranges may
+overlap. `buf` is a `mut ref` to an array, Vec or slice. It traps unless both
+ranges fit inside `buf`, and returns 0. This is how to shift a buffer in
+place, since passing the buffer twice to a copy routine is rejected.
+
+```vani
+// Drop the first `n` bytes of a receive buffer, keeping the rest at the front.
+fn consume(buf: mut ref [u8], used: u64, n: u64) -> u64 {
+  let _ = copy_within(buf, n, 0, used - n);
+  return used - n;
+}
+```
+
+`examples/language/english/copy_within.vani` runs it on `[10, 11, 12, 13,
+14, 15]` with `n = 2`:
+
+```
+$ vanic run examples/language/english/copy_within.vani
+4
+12
+13
+14
+15
+```
+
 ## Rules
 
 - A slice never owns its elements; it is always behind `ref` or `mut ref`.
@@ -110,6 +138,8 @@ buf[1], buf[2], buf[5], buf[6]: 0 255 255 0
 - Two sub-slices of the same buffer can go to one call, one of them
   mutable, when their bounds are constants that do not overlap:
   `copy(slice(mut ref buf, 0, 16), slice(ref buf, 16, 32))`.
+- Inside a function taking `b: mut ref [T; N]` (or a slice), `slice(ref b, lo, hi)`
+  is a read-only part of `b`.
 - `addr_slice(a, n)` is `n` bytes at a fixed address (a `static`, a device
   window) as a `mut ref [u8]`: the address is trusted, every access is
   checked against `n`.

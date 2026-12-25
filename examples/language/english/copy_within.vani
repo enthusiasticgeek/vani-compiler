@@ -1,0 +1,19 @@
+// copy_within: move part of a buffer inside the same buffer (overlap-safe).
+fn show(b: ref [u8]) -> i64 {
+  for x in b { print x as i64; }
+  return 0;
+}
+
+// Drop the first `n` bytes of a receive buffer, keeping the rest at the front.
+fn consume(buf: mut ref [u8], used: u64, n: u64) -> u64 {
+  let _ = copy_within(buf, n, 0, used - n);
+  return used - n;
+}
+
+fn main() -> i64 {
+  let rx: [u8; 6] = [10 as u8, 11, 12, 13, 14, 15];
+  let left: u64 = consume(mut ref rx, 6, 2);
+  print left as i64;
+  let _ = show(slice(ref rx, 0, left));
+  return 0;
+}

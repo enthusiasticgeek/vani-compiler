@@ -20595,6 +20595,21 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                 hi = emit_expr(&args[2]),
             )
         }
+        "copy_within" if args.len() == 4 => {
+            let (Type::Ref(t) | Type::RefMut(t)) = &args[0].ty else { unreachable!() };
+            let Type::Slice(element) = &**t else { unreachable!() };
+            format!(
+                "({{ {sn} _s = {src}; int64_t _so = (int64_t)({so}); int64_t _d = (int64_t)({d}); int64_t _n = (int64_t)({n}); \
+                 intent_check_bounds(_so, _s.len + 1); intent_check_bounds(_n, _s.len + 1 - _so); \
+                 intent_check_bounds(_d, _s.len + 1); intent_check_bounds(_n, _s.len + 1 - _d); \
+                 memmove(_s.data + _d, _s.data + _so, (size_t)_n * sizeof(*_s.data)); (int64_t)0; }})",
+                sn = slice_c_struct(element),
+                src = emit_expr(&args[0]),
+                so = emit_expr(&args[1]),
+                d = emit_expr(&args[2]),
+                n = emit_expr(&args[3]),
+            )
+        }
         "atomic_cas_u32" => format!(
             "__sync_val_compare_and_swap((volatile uint32_t*)((uintptr_t)({})), (uint32_t)({}), (uint32_t)({}))",
             emit_expr(&args[0]), emit_expr(&args[1]), emit_expr(&args[2])
