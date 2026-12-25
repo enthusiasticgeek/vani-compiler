@@ -4832,6 +4832,10 @@ fn build_program_llvm(
     let checked = compile_path_or_report(path)?;
     vani::backend_llvm::set_target_triple(target.unwrap_or(""));
     let ll = with_target_triple(emit_llvm_via_ssa(&checked.ir), target);
+    let ll = match target {
+        Some(t) if is_hosted_32bit_triple(t) => size_t_abi_32(ll),
+        _ => ll,
+    };
     let stem = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -5368,6 +5372,103 @@ fn with_target_triple(ll: String, target: Option<&str>) -> String {
     }
 }
 
+/// Hosted (libc) 32-bit targets: 32-bit ARM / x86 Linux. Bare-metal ARM
+/// (DhruvaOS) supplies its own runtime with vani's own signatures.
+fn is_hosted_32bit_triple(t: &str) -> bool {
+    let arm32 = (t.starts_with("arm") || t.starts_with("thumb")) && !t.starts_with("arm64");
+    let x86_32 = t.starts_with("i386") || t.starts_with("i486") || t.starts_with("i586") || t.starts_with("i686");
+    (arm32 || x86_32) && t.contains("linux")
+}
+
+/// 2026-12-25 (kosh `targets` CI, armhf): the IR declares libc's `size_t`
+/// parameters and `ssize_t` results as i64. On a 32-bit target they are
+/// 32-bit, so an i64 argument shifted the following arguments into other
+/// registers (`realloc`'s size came from the wrong one: every growing Vec
+/// crashed). Calls go through internal wrappers that narrow (or widen the
+/// result); `snprintf` (varargs) is narrowed at each call site.
+fn size_t_abi_32(ll: String) -> String {
+    // (name, wrapper-signature, real declare, body)
+    let wrappers: &[(&str, &str, &str)] = &[
+        ("malloc", "declare noalias i8* @malloc(i32)",
+         "define internal i8* @__v32_malloc(i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i8* @malloc(i32 %t)\n  ret i8* %r\n}"),
+        ("calloc", "declare noalias i8* @calloc(i32, i32)",
+         "define internal i8* @__v32_calloc(i64 %a, i64 %b) {\n  %x = trunc i64 %a to i32\n  %y = trunc i64 %b to i32\n  %r = call i8* @calloc(i32 %x, i32 %y)\n  ret i8* %r\n}"),
+        ("realloc", "declare noalias i8* @realloc(i8*, i32)",
+         "define internal i8* @__v32_realloc(i8* %p, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i8* @realloc(i8* %p, i32 %t)\n  ret i8* %r\n}"),
+        ("memcpy", "declare i8* @memcpy(i8*, i8*, i32)",
+         "define internal i8* @__v32_memcpy(i8* %d, i8* %s, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i8* @memcpy(i8* %d, i8* %s, i32 %t)\n  ret i8* %r\n}"),
+        ("memmove", "declare i8* @memmove(i8*, i8*, i32)",
+         "define internal i8* @__v32_memmove(i8* %d, i8* %s, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i8* @memmove(i8* %d, i8* %s, i32 %t)\n  ret i8* %r\n}"),
+        ("memset", "declare i8* @memset(i8*, i32, i32)",
+         "define internal i8* @__v32_memset(i8* %d, i32 %c, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i8* @memset(i8* %d, i32 %c, i32 %t)\n  ret i8* %r\n}"),
+        ("memcmp", "declare i32 @memcmp(i8*, i8*, i32)",
+         "define internal i32 @__v32_memcmp(i8* %a, i8* %b, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i32 @memcmp(i8* %a, i8* %b, i32 %t)\n  ret i32 %r\n}"),
+        ("strncmp", "declare i32 @strncmp(i8*, i8*, i32)",
+         "define internal i32 @__v32_strncmp(i8* %a, i8* %b, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i32 @strncmp(i8* %a, i8* %b, i32 %t)\n  ret i32 %r\n}"),
+        ("qsort", "declare void @qsort(i8*, i32, i32, i32 (i8*, i8*)*)",
+         "define internal void @__v32_qsort(i8* %b, i64 %n, i64 %w, i32 (i8*, i8*)* %f) {\n  %x = trunc i64 %n to i32\n  %y = trunc i64 %w to i32\n  call void @qsort(i8* %b, i32 %x, i32 %y, i32 (i8*, i8*)* %f)\n  ret void\n}"),
+        ("setvbuf", "declare i32 @setvbuf(i8*, i8*, i32, i32)",
+         "define internal i32 @__v32_setvbuf(i8* %f, i8* %b, i32 %m, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i32 @setvbuf(i8* %f, i8* %b, i32 %m, i32 %t)\n  ret i32 %r\n}"),
+        ("read", "declare i32 @read(i32, i8*, i32)",
+         "define internal i64 @__v32_read(i32 %fd, i8* %b, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i32 @read(i32 %fd, i8* %b, i32 %t)\n  %w = sext i32 %r to i64\n  ret i64 %w\n}"),
+        ("write", "declare i32 @write(i32, i8*, i32)",
+         "define internal i64 @__v32_write(i32 %fd, i8* %b, i64 %n) {\n  %t = trunc i64 %n to i32\n  %r = call i32 @write(i32 %fd, i8* %b, i32 %t)\n  %w = sext i32 %r to i64\n  ret i64 %w\n}"),
+    ];
+    let mut used: Vec<usize> = Vec::new();
+    let mut out = String::with_capacity(ll.len() + 4096);
+    let mut tmp = 0usize;
+    for line in ll.lines() {
+        let trimmed = line.trim_start();
+        let is_decl = trimmed.starts_with("declare ");
+        let mut l = line.to_string();
+        if is_decl {
+            // drop the old 64-bit declaration of a wrapped function
+            if let Some(i) = wrappers.iter().position(|(n, _, _)| trimmed.contains(&format!("@{}(", n))) {
+                if !used.contains(&i) { used.push(i); }
+                continue;
+            }
+            if trimmed.contains("@snprintf(") {
+                out.push_str("declare i32 @snprintf(i8*, i32, i8*, ...)\n");
+                continue;
+            }
+        } else if !trimmed.starts_with("define ") {
+            for (i, (n, _, _)) in wrappers.iter().enumerate() {
+                let pat = format!("@{}(", n);
+                if l.contains(&pat) {
+                    l = l.replace(&pat, &format!("@__v32_{}(", n));
+                    if !used.contains(&i) { used.push(i); }
+                }
+            }
+            // snprintf(i8* A, i64 B, ...) -> narrow B in place
+            if let Some(p) = l.find("(i8*, i64, i8*, ...) @snprintf(i8* ") {
+                let after = &l[p + "(i8*, i64, i8*, ...) @snprintf(i8* ".len()..];
+                if let Some(c) = after.find(", i64 ") {
+                    let a = after[..c].to_string();
+                    let rest = &after[c + ", i64 ".len()..];
+                    if let Some(c2) = rest.find(',') {
+                        let b = rest[..c2].to_string();
+                        let tail = rest[c2..].to_string();
+                        let t = format!("%__v32_sn{}", tmp);
+                        tmp += 1;
+                        let indent = &line[..line.len() - trimmed.len()];
+                        out.push_str(&format!("{}{} = trunc i64 {} to i32\n", indent, t, b));
+                        l = format!("{}(i8*, i32, i8*, ...) @snprintf(i8* {}, i32 {}{}", &l[..p], a, t, tail);
+                    }
+                }
+            }
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    for i in used {
+        out.push_str(wrappers[i].1);
+        out.push('\n');
+        out.push_str(wrappers[i].2);
+        out.push('\n');
+    }
+    out
+}
+
 /// Arguments for `opt` in `vanic build`: the optimization level, the
 /// target triple for cross builds, and the CPU. The triple matters for
 /// correctness, not only speed: vanic's IR carries no `target datalayout`,
@@ -5703,6 +5804,13 @@ mod tests {
         assert_eq!(linux_abi_llc_args("riscv64-unknown-linux-gnu"), vec!["-mattr=+m,+a,+f,+d,+c", "-target-abi=lp64d"]);
         assert_eq!(linux_abi_llc_args("armv7-unknown-linux-gnueabihf"), vec!["-float-abi=hard"]);
         assert!(linux_abi_llc_args("aarch64-unknown-linux-gnu").is_empty());
+        assert!(is_hosted_32bit_triple("arm-unknown-linux-gnueabihf"));
+        assert!(is_hosted_32bit_triple("i686-unknown-linux-gnu"));
+        assert!(!is_hosted_32bit_triple("armv6-none-eabi"));
+        assert!(!is_hosted_32bit_triple("aarch64-unknown-linux-gnu"));
+        let ll = size_t_abi_32("declare noalias i8* @realloc(i8*, i64)\n  %r = call i8* @realloc(i8* %p, i64 %n)\n  %s = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %b, i64 64, i8* %f, i64 %v)\n".to_string());
+        assert!(ll.contains("call i8* @__v32_realloc(i8* %p, i64 %n)") && ll.contains("declare noalias i8* @realloc(i8*, i32)"), "{}", ll);
+        assert!(ll.contains("trunc i64 64 to i32") && ll.contains("@snprintf(i8* %b, i32 %__v32_sn0, i8* %f, i64 %v)"), "{}", ll);
     }
 
     #[test]
