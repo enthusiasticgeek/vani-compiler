@@ -31,6 +31,8 @@ let c2: u32 = checksum(ref v);                  // Vec<u8> -> [u8]
   `ref [T; N]` / `ref Vec<T>` -> `ref [T]`; same for `mut ref`;
   `mut ref [T]` -> `ref [T]`.
 - `slice(r, lo, hi)`: sub-slice `[lo, hi)`. Traps unless `lo <= hi <= len(r)`.
+  Inside a function taking `b: mut ref [T; N]`, `slice(ref b, ..)` gives a
+  read-only sub-slice (2026-12-25).
   The SMT layer discharges it like an index when it can.
 - `s[i]` read, `s[i] = v` write (`mut` only): bounds-checked against the
   runtime length; elided when proven, like Vec indexing (`<s>_len` symbol).

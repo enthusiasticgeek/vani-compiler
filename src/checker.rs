@@ -26605,7 +26605,16 @@ fn check_call(
         // `ref`/`mut ref` to `[T; N]`, `Vec<T>` or `[T]`, with the source's
         // mutability. Traps at run time unless lo <= hi <= len(r).
         "slice" if args.len() == 3 => {
-            let src = check_expr(&args[0], env, signatures, diagnostics);
+            let mut src = check_expr(&args[0], env, signatures, diagnostics);
+            // `slice(ref b, ..)` where `b` is already a `ref`/`mut ref`
+            // (a parameter): reborrow `b` itself, read-only (2026-12-25).
+            let mut force_shared = false;
+            if let ExprKind::Ref { inner } = &args[0].kind {
+                if matches!(src.ty(), Type::Ref(t) if matches!(&**t, Type::Ref(_) | Type::RefMut(_))) {
+                    src = check_expr(inner, env, signatures, diagnostics);
+                    force_shared = true;
+                }
+            }
             let (elem, is_mut) = match src.ty() {
                 Type::Ref(t) | Type::RefMut(t) => match &**t {
                     Type::Array { element, .. } | Type::Vec(element) | Type::Slice(element)
@@ -26627,7 +26636,7 @@ fn check_call(
                 ).with_elaboration(crate::diagnostic_elaborations::builtin_wrong_arg_type()));
                 return CheckedExpr::fallback(Type::Ref(Box::new(Type::Slice(Box::new(Type::U8)))), span);
             }
-            let slice_ty = if is_mut {
+            let slice_ty = if is_mut && !force_shared {
                 Type::RefMut(Box::new(Type::Slice(Box::new(elem))))
             } else {
                 Type::Ref(Box::new(Type::Slice(Box::new(elem))))

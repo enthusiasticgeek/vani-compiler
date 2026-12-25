@@ -227,3 +227,16 @@ fn main() -> i64 {
 "#;
     expect_output(src, "7\n2\n0\n3");
 }
+
+#[test]
+fn shared_slice_of_a_mut_ref_parameter() {
+    let src = r#"
+fn sum(xs: ref [u8]) -> i64 { let s: i64 = 0; for x in xs { s = s + x as i64; } return s; }
+fn h(b: mut ref [u8; 6]) -> i64 { b[5] = 9; return sum(slice(ref b, 3, 6)); }
+fn main() -> i64 { let a: [u8; 6] = [1 as u8, 2, 3, 4, 5, 6]; print h(mut ref a); return 0; }
+"#;
+    expect_output(src, "18");
+    // The reborrow is read-only.
+    let bad = "fn w(d: mut ref [u8]) -> i64 { d[0] = 1; return 0; }\nfn h(b: mut ref [u8; 6]) -> i64 { return w(slice(ref b, 0, 2)); }\nfn main() -> i64 { return 0; }\n";
+    assert!(!errors(bad).is_empty());
+}
