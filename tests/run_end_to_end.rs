@@ -16654,3 +16654,33 @@ fn bug235_struct_literal_array_field_from_variable_compiles_on_both_backends() {
         );
     }
 }
+
+// 2026-12-25: BUG-140's silent skip also existed on the SSA-C backend
+// (OpenMP computes the trip count `end - start` in the counter type): a
+// `max` reduction from i64::MIN printed the seed and exited 0. It now traps.
+#[test]
+fn ssa_c_parallel_for_trip_count_overflow_traps() {
+    let binary = env!("CARGO_BIN_EXE_intentc");
+    let src = write_tmp_vani(
+        "ssa-c-parallel-trip-overflow",
+        r#"
+fn main() -> i64 {
+  let acc: i64 = -9223372036854775808;
+  parallel for i from -9223372036854775808 to 4
+  reduce acc with max;
+  {
+    acc = max(acc, i);
+  }
+  print acc;
+  return 0;
+}
+"#,
+    );
+    let out = Command::new(binary)
+        .args(["run", src.to_str().unwrap(), "--backend=c"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(3), "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("integer overflow"));
+}

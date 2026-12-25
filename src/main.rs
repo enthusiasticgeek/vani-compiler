@@ -54,7 +54,7 @@ fn ssa_path_supports(
                 return false;
             }
         }
-        if !ssa_type_supported(&f.return_type) {
+        if !ssa_type_supported(&f.return_type) || matches!(f.return_type, Type::Array { .. }) {
             return false;
         }
         // BUG-116 (2026-08-05): `f.requires` is now lowered into a
@@ -645,12 +645,14 @@ fn ssa_type_supported(ty: &Type) -> bool {
     // struct-wrap also lives in tree-side emit. Fix by
     // gating away from SSA when an array return appears
     // anywhere in the program.
-    if matches!(ty, Type::Array { .. }) {
-        return false;
-    }
-    // Slices (`ref [T]`) are lowered by the tree backends only
-    // (docs/slices_design.md, stage 1).
-    if format!("{:?}", ty).contains("Slice(") {
+    // 2026-12-25: only the RETURN position is the problem (#239); that
+    // is checked in `ssa_path_supports`. Array locals/params are lowered.
+    // Slices (`ref [T]`): SSA-lowered since 2026-12-25 for scalar
+    // elements behind a reference; a slice nested in another type
+    // (array of slices, Vec of slices, ...) stays on the tree backends.
+    if format!("{:?}", ty).contains("Slice(")
+        && !matches!(ty, Type::Ref(t) | Type::RefMut(t) if matches!(**t, Type::Slice(_)))
+    {
         return false;
     }
     // BUG-218: see `ty_contains_non_i64_mutex_family`'s own doc
@@ -1203,13 +1205,22 @@ fn expr_ssa_supported(expr: &TypedExpr) -> bool {
 /// feature the program uses (Vec/Channel/FnPtr/Atomic/etc.).
 /// Once SSA-C reaches feature parity, the fallback can go.
 fn emit_c_via_ssa(ir: &TypedProgram) -> String {
+    let trace = std::env::var_os("VANIC_SSA_TRACE").is_some();
     if ssa_path_supports(ir, ssa_c_extra_reject) {
         let (module, lower_errs) = lower_program(ir);
         if lower_errs.is_empty() {
-            if let Ok(c) = ssa_backend_c::emit(&module) {
-                return c;
+            match ssa_backend_c::emit(&module) {
+                Ok(c) => {
+                    if trace { eprintln!("[ssa] c: SSA path"); }
+                    return c;
+                }
+                Err(e) => if trace { eprintln!("[ssa] c: emit fallback: {}", e); },
             }
+        } else if trace {
+            eprintln!("[ssa] c: lower fallback: {:?}", lower_errs.iter().map(|e| &e.message).collect::<Vec<_>>());
         }
+    } else if trace {
+        eprintln!("[ssa] c: gate rejected");
     }
     CBackend.emit(ir)
 }
@@ -1224,13 +1235,23 @@ fn emit_llvm_via_ssa(ir: &TypedProgram) -> String {
         .enums
         .iter()
         .any(|e| e.payload_types.iter().any(|p| p.is_some()));
+    // VANIC_SSA_TRACE=1: say why a program left the SSA path (2026-12-25).
+    let trace = std::env::var_os("VANIC_SSA_TRACE").is_some();
     if !has_payloaded_enum && ssa_path_supports(ir, ssa_llvm_extra_reject) {
         let (module, lower_errs) = lower_program(ir);
         if lower_errs.is_empty() {
-            if let Ok(ll) = ssa_backend_llvm::emit(&module) {
-                return ll;
+            match ssa_backend_llvm::emit(&module) {
+                Ok(ll) => {
+                    if trace { eprintln!("[ssa] llvm: SSA path"); }
+                    return ll;
+                }
+                Err(e) => if trace { eprintln!("[ssa] llvm: emit fallback: {}", e); },
             }
+        } else if trace {
+            eprintln!("[ssa] llvm: lower fallback: {:?}", lower_errs.iter().map(|e| &e.message).collect::<Vec<_>>());
         }
+    } else if trace {
+        eprintln!("[ssa] llvm: gate rejected (payloaded enum: {})", has_payloaded_enum);
     }
     LlvmBackend.emit(ir)
 }

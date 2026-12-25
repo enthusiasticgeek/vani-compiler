@@ -231,6 +231,7 @@ fn preamble(out: &mut String) {
     out.push_str("#include <stdlib.h>\n");
     out.push_str("#include <string.h>\n\n");
     out.push_str(crate::backend_c::PRINT_LOCK_C);
+    out.push_str(&crate::backend_c::slice_typedefs());
     // Match the tree-C preamble's INTENT_UNUSED macro so Vec
     // runtime helpers (emitted via the shared
     // `emit_vec_bundle`) compile cleanly. The helpers tag
@@ -1063,10 +1064,25 @@ fn emit_parallel_for_region(
     // reductions; every other reduction kind (and non-integer
     // Add/Mul, e.g. `f64`) keeps its existing OpenMP `reduction()`
     // clause unchanged.
-    let _ = c_type(&region.shape.counter_ty)?;
+    let counter_c = c_type(&region.shape.counter_ty)?;
     let has_unchecked_arith_combine = region.reductions.iter().any(|(_, op, ty)| {
         matches!(op, ReductionOp::Add | ReductionOp::Mul) && ty.is_integer()
     });
+    // 2026-12-25 (BUG-140 on SSA-C): libgomp computes the trip count
+    // `end - start` in the counter type; when that overflows (e.g. a start
+    // of i64::MIN) the loop was silently skipped. Trap first, as tree-C
+    // does (also for the sequential fallback below, so every reduction
+    // reports the same trap as tree-C).
+    if region.shape.counter_ty.is_signed_integer() {
+        writeln!(
+            out,
+            "  {{ {t} _tc; if (({t})({e}) > ({t})({s}) && __builtin_sub_overflow(({t})({e}), ({t})({s}), &_tc)) {{ fprintf(stderr, \"integer overflow in parallel for trip count\\n\"); fflush(stdout); exit(3); }} }}",
+            t = counter_c,
+            e = c_operand(&region.shape.end),
+            s = c_operand(&region.shape.start),
+        )
+        .unwrap();
+    }
     if region.reductions.is_empty() {
         out.push_str("  _Pragma(\"omp parallel for\")\n");
     } else if has_unchecked_arith_combine {
@@ -1831,6 +1847,29 @@ fn emit_instr(
                 c_operand(r)
             )
             .unwrap();
+        }
+        InstrKind::Call { name, args } if (name == "slice" && args.len() == 3) || (name == "copy_within" && args.len() == 4) => {
+            let Some(Type::Slice(element)) = operand_type(&args[0], value_types).map(|t| t.deref().clone()) else {
+                return Err(EmitError { message: format!("{} on a non-slice operand", name) });
+            };
+            let sn = crate::backend_c::slice_c_struct(&element);
+            let s = c_operand(&args[0]);
+            let a = c_operand(&args[1]);
+            let b = c_operand(&args[2]);
+            let chk = |i: &str, l: &str| format!("if ((uint64_t)({}) >= (uint64_t)({})) {{ fprintf(stderr, \"index out of bounds\\n\"); fflush(stdout); exit(3); }}", i, l);
+            if name == "slice" {
+                writeln!(out, "  {}", chk(&format!("(int64_t)({})", b), &format!("{}.len + 1", s))).unwrap();
+                writeln!(out, "  {}", chk(&format!("(int64_t)({})", a), &format!("(int64_t)({}) + 1", b))).unwrap();
+                writeln!(out, "  v_{} = ({}){{ {}.data + (int64_t)({}), (int64_t)({}) - (int64_t)({}) }};", instr.result.0, sn, s, a, b, a).unwrap();
+            } else {
+                let n = c_operand(&args[3]);
+                for lo in [&a, &b] {
+                    writeln!(out, "  {}", chk(&format!("(int64_t)({})", lo), &format!("{}.len + 1", s))).unwrap();
+                    writeln!(out, "  {}", chk(&format!("(int64_t)({})", n), &format!("{}.len + 1 - (int64_t)({})", s, lo))).unwrap();
+                }
+                writeln!(out, "  memmove({s}.data + (int64_t)({b}), {s}.data + (int64_t)({a}), (size_t)({n}) * sizeof(*{s}.data));", s = s, a = a, b = b, n = n).unwrap();
+                writeln!(out, "  v_{} = 0;", instr.result.0).unwrap();
+            }
         }
         InstrKind::Call { name, args } => {
             // `intent_print` is the printer the typed-IR
@@ -2799,6 +2838,22 @@ fn emit_instr(
             )
             .unwrap();
         }
+        InstrKind::Cast { x, to, .. } if matches!(to, Type::Ref(t) | Type::RefMut(t) if matches!(**t, Type::Slice(_))) => {
+            let (Type::Ref(t) | Type::RefMut(t)) = to else { unreachable!() };
+            let Type::Slice(element) = &**t else { unreachable!() };
+            let sn = crate::backend_c::slice_c_struct(element);
+            let et = c_type(element)?;
+            let src = c_operand(x);
+            let from = operand_type(x, value_types).ok_or_else(|| EmitError { message: "slice cast of a constant".to_string() })?;
+            let (data, len) = match (&from, from.deref()) {
+                (_, Type::Slice(_)) => (format!("{}.data", src), format!("{}.len", src)),
+                (_, Type::Array { length, .. }) => (format!("({}*)({})", et, src), format!("{}", length)),
+                (Type::Ref(_) | Type::RefMut(_), Type::Vec(_)) => (format!("({}*)(({})->data)", et, src), format!("(int64_t)(({})->len)", src)),
+                (_, Type::Vec(_)) => (format!("({}*)(({}).data)", et, src), format!("(int64_t)(({}).len)", src)),
+                (_, other) => return Err(EmitError { message: format!("SSA-C slice cast from {:?}", other) }),
+            };
+            writeln!(out, "  v_{} = ({}){{ {}, {} }};", instr.result.0, sn, data, len).unwrap();
+        }
         InstrKind::Cast { x, to, checked } => {
             // L28 fix: float->int narrowing gets an inline range-check
             // guard before the cast, matching this backend's own
@@ -2929,6 +2984,14 @@ fn emit_instr(
                 .unwrap();
             }
         }
+        InstrKind::Index { array, index, checked } if matches!(operand_type(array, value_types).map(|t| t.deref().clone()), Some(Type::Slice(_))) => {
+            let a = c_operand(array);
+            let i = c_operand(index);
+            if *checked {
+                writeln!(out, "  if ((uint64_t)({}) >= (uint64_t)({}.len)) {{ fprintf(stderr, \"index out of bounds\\n\"); fflush(stdout); exit(3); }}", i, a).unwrap();
+            }
+            writeln!(out, "  v_{} = {}.data[{}];", instr.result.0, a, i).unwrap();
+        }
         InstrKind::Index { array, index, checked } => {
             // BUG-194 (2026-08-15): this bounds-check guard (and its
             // IndexAssign twin below) called `abort()` on
@@ -3012,6 +3075,9 @@ fn emit_instr(
                 }
             }
         }
+        InstrKind::Len { array, .. } if matches!(operand_type(array, value_types).map(|t| t.deref().clone()), Some(Type::Slice(_))) => {
+            writeln!(out, "  v_{} = (uint64_t)({}.len);", instr.result.0, c_operand(array)).unwrap();
+        }
         InstrKind::Len { array, length } => {
             // Dispatch on array operand type. For fixed
             // arrays `length` is the static N; for Vec/Vec-
@@ -3046,6 +3112,14 @@ fn emit_instr(
                     .unwrap();
                 }
             }
+        }
+        InstrKind::IndexAssign { array, index, value, checked, .. } if matches!(operand_type(array, value_types).map(|t| t.deref().clone()), Some(Type::Slice(_))) => {
+            let a = c_operand(array);
+            let i = c_operand(index);
+            if *checked {
+                writeln!(out, "  if ((uint64_t)({}) >= (uint64_t)({}.len)) {{ fprintf(stderr, \"index out of bounds\\n\"); fflush(stdout); exit(3); }}", i, a).unwrap();
+            }
+            writeln!(out, "  {}.data[{}] = {};", a, i, c_operand(value)).unwrap();
         }
         InstrKind::IndexAssign { array, index, value, checked, .. } => {
             // Dispatch on operand type. Vec write goes
@@ -3351,6 +3425,12 @@ fn c_atomic_leaf(ty: &Type) -> Result<&'static str, EmitError> {
 /// `&mut T` it produces `T* name` (with `const` for `&T`).
 fn c_declarator(ty: &Type, name: &str) -> Result<String, EmitError> {
     Ok(match ty {
+        // Slices (2026-12-25): `{ T* data; int64_t len; }` by value.
+        Type::Ref(inner) | Type::RefMut(inner) if matches!(**inner, Type::Slice(_)) => {
+            let Type::Slice(element) = &**inner else { unreachable!() };
+            c_type(element)?;
+            format!("{} {}", crate::backend_c::slice_c_struct(element), name)
+        }
         Type::Array { element, length } => {
             format!("{} {}[{}]", c_type(element)?, name, length)
         }

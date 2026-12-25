@@ -22559,11 +22559,11 @@ fn sort_runtime_embed() -> String {
 }
 
 /// C struct for a `ref [T]` / `mut ref [T]` value: `{ T* data; int64_t len; }`.
-fn slice_c_struct(element: &Type) -> String {
+pub(crate) fn slice_c_struct(element: &Type) -> String {
     format!("intent_slice_{}", c_scalar_type(element))
 }
 
-fn slice_typedefs() -> String {
+pub(crate) fn slice_typedefs() -> String {
     let mut out = String::new();
     for t in ["int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "float", "double", "bool"] {
         out.push_str(&format!("typedef struct {{ {t}* data; int64_t len; }} intent_slice_{t};\n", t = t));

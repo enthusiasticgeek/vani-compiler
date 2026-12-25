@@ -264,3 +264,41 @@ fn main() -> i64 {
     expect_trap("fn main() -> i64 { let a: [u8; 4] = [0; 4]; let _ = copy_within(mut ref a, 9, 0, 0); return 0; }\n");
     assert!(!errors("fn f(b: ref [u8]) -> i64 { return copy_within(b, 0, 1, 1); }\nfn main() -> i64 { return 0; }\n").is_empty());
 }
+
+#[test]
+fn slice_programs_take_the_ssa_path_on_both_backends() {
+    // 2026-12-25: slices are lowered by the SSA backends (array and Vec
+    // sources, index, store, len, slice(), copy_within).
+    let src = r#"
+fn total(xs: ref [i64]) -> i64 { let s: i64 = 0; for x in xs { s = s + x; } return s; }
+fn bump(d: mut ref [i64]) -> i64 { d[0] = d[0] + 100; return 0; }
+fn main() -> i64 {
+  let a: [i64; 6] = [1, 2, 3, 4, 5, 6];
+  let v: Vec<i64> = vec(7, 8, 9);
+  print total(ref a);
+  print total(slice(slice(ref a, 1, 5), 2, 4));
+  let _ = bump(slice(mut ref a, 2, 4));
+  let _ = copy_within(mut ref a, 0, 3, 3);
+  print total(ref a);
+  print total(ref v);
+  print len(slice(ref v, 1, 3)) as i64;
+  return 0;
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("vani-slices-ssa-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.vani");
+    std::fs::write(&path, src).unwrap();
+    for (c, tag) in [(false, "[ssa] llvm: SSA path"), (true, "[ssa] c: SSA path")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vanic"));
+        cmd.arg("run").arg(&path).env("VANIC_SSA_TRACE", "1");
+        if c { cmd.arg("--backend=c"); }
+        let out = cmd.output().expect("run vanic");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "backend_c={} {}", c, err);
+        assert!(err.contains(tag), "backend_c={} did not take the SSA path:\n{}", c, err);
+        // a = [1,2,103,4,5,6] -> copy_within(0->3, 3) -> [1,2,103,1,2,103]
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "21\n9\n212\n24\n2", "backend_c={}", c);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

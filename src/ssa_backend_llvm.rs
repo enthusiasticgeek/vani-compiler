@@ -474,11 +474,26 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
     // "print then exit(3)" sequence so every guard below just passes
     // its own message constant.
     out.push_str(
-        "define internal void @__intent_trap(i8* %msg) alwaysinline noreturn {\n\
+        // 2026-12-25: first trap wins, and ends the process with _exit(3)
+        // after flushing stdio. Several `parallel for` workers can trap at
+        // once; exit() from one of them ran atexit/libgomp teardown while
+        // the others were still running (SIGSEGV 139 / SIGABRT 134).
+        "@__intent_trap_once = internal global i32 0\n\
+         declare i32 @fflush(i8*)\n\
+         declare void @_exit(i32) noreturn\n\
+         define internal void @__intent_trap(i8* %msg) alwaysinline noreturn {\n\
          entry:\n  \
+           %was = atomicrmw xchg i32* @__intent_trap_once, i32 1 seq_cst\n  \
+           %first = icmp eq i32 %was, 0\n  \
+           br i1 %first, label %report, label %wait\n\
+         report:\n  \
            call i32 (i32, i8*, ...) @dprintf(i32 2, i8* %msg)\n  \
-           call void @exit(i32 3)\n  \
-           unreachable\n}\n",
+           %fl = call i32 @fflush(i8* null)\n  \
+           call void @_exit(i32 3)\n  \
+           unreachable\n\
+         wait:\n  \
+           %w = load volatile i32, i32* @__intent_trap_once\n  \
+           br label %wait\n}\n",
     );
     // Bounds-check helper used by Index / IndexAssign emit when
     // the SSA elision pass couldn't prove in-bounds. alwaysinline
@@ -3649,6 +3664,10 @@ fn emit_instr(
             // A `Const` operand's own variant always tells us its
             // true source type regardless of the cast target, so
             // derive `from_ty` from that instead of guessing `to`.
+            if matches!(to, Type::Ref(t) | Type::RefMut(t) if matches!(**t, Type::Slice(_))) {
+                emit_slice_cast(x, to, instr.result, value_types, out)?;
+                return Ok(());
+            }
             let from_ty = operand_type(x, value_types)
                 .unwrap_or_else(|| const_operand_natural_type(x));
             if *checked {
@@ -3680,6 +3699,40 @@ fn emit_instr(
                 ));
             } else {
                 emit_cast(x, &from_ty, to, instr.result, out)?;
+            }
+        }
+        InstrKind::Call { name, args } if (name == "slice" && args.len() == 3) || (name == "copy_within" && args.len() == 4) => {
+            let element = slice_element_of(&args[0], value_types).ok_or_else(|| EmitError {
+                message: format!("{} on a non-slice operand", name),
+            })?;
+            let elt = llvm_type(&element)?;
+            let (d, l) = slice_parts(&args[0], &element, instr.result, "s", out)?;
+            let a = ssa_index_as_i64(&args[1], value_types, instr.result, "a1", out)?;
+            let b = ssa_index_as_i64(&args[2], value_types, instr.result, "a2", out)?;
+            let r = instr.result.0;
+            out.push_str(&format!("  %v_{}.l1 = add i64 {}, 1\n", r, l));
+            if name == "slice" {
+                // lo <= hi <= len
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 %v_{}.l1)\n", b, r));
+                out.push_str(&format!("  %v_{}.h1 = add i64 {}, 1\n", r, b));
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 %v_{}.h1)\n", a, r));
+                out.push_str(&format!("  %v_{}.np = getelementptr inbounds {}, {}* {}, i64 {}\n", r, elt, elt, d, a));
+                out.push_str(&format!("  %v_{}.nl = sub i64 {}, {}\n", r, b, a));
+                slice_build(&element, &format!("%v_{}.np", r), &format!("%v_{}.nl", r), instr.result, out)?;
+            } else {
+                let n = ssa_index_as_i64(&args[3], value_types, instr.result, "a3", out)?;
+                for (k, lo) in [(0, &a), (1, &b)] {
+                    out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 %v_{}.l1)\n", lo, r));
+                    out.push_str(&format!("  %v_{}.room{} = sub i64 %v_{}.l1, {}\n", r, k, r, lo));
+                    out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 %v_{}.room{})\n", n, r, k));
+                }
+                out.push_str(&format!("  %v_{}.ps = getelementptr inbounds {}, {}* {}, i64 {}\n", r, elt, elt, d, a));
+                out.push_str(&format!("  %v_{}.pd = getelementptr inbounds {}, {}* {}, i64 {}\n", r, elt, elt, d, b));
+                out.push_str(&format!("  %v_{}.bs = bitcast {}* %v_{}.ps to i8*\n", r, elt, r));
+                out.push_str(&format!("  %v_{}.bd = bitcast {}* %v_{}.pd to i8*\n", r, elt, r));
+                out.push_str(&format!("  %v_{}.nb = mul i64 {}, ptrtoint ({}* getelementptr ({}, {}* null, i32 1) to i64)\n", r, n, elt, elt, elt));
+                out.push_str(&format!("  %v_{}.mm = call i8* @memmove(i8* %v_{}.bd, i8* %v_{}.bs, i64 %v_{}.nb)\n", r, r, r, r));
+                out.push_str(&format!("  %v_{} = add i64 0, 0\n", r));
             }
         }
         InstrKind::Call { name, args } => {
@@ -5325,6 +5378,17 @@ fn emit_instr(
                 ));
             }
         }
+        InstrKind::Index { array, index, checked } if slice_element_of(array, value_types).is_some() => {
+            let element = slice_element_of(array, value_types).unwrap();
+            let elt = llvm_type(&element)?;
+            let (d, l) = slice_parts(array, &element, instr.result, "ix", out)?;
+            let idx_v = ssa_index_as_i64(index, value_types, instr.result, "bc_idx", out)?;
+            if *checked {
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", idx_v, l));
+            }
+            out.push_str(&format!("  %v_{}.p = getelementptr inbounds {}, {}* {}, i64 {}\n", instr.result.0, elt, elt, d, idx_v));
+            out.push_str(&format!("  %v_{} = load {}, {}* %v_{}.p\n", instr.result.0, elt, elt, instr.result.0));
+        }
         InstrKind::Index { array, index, checked } => {
             // Vec or Array? Dispatch on source operand type.
             //
@@ -5419,6 +5483,17 @@ fn emit_instr(
                 }
             }
         }
+        InstrKind::IndexAssign { array, index, value, checked, .. } if slice_element_of(array, value_types).is_some() => {
+            let element = slice_element_of(array, value_types).unwrap();
+            let elt = llvm_type(&element)?;
+            let (d, l) = slice_parts(array, &element, instr.result, "ia", out)?;
+            let idx_v = ssa_index_as_i64(index, value_types, instr.result, "bc_idx", out)?;
+            if *checked {
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", idx_v, l));
+            }
+            out.push_str(&format!("  %v_{}.p = getelementptr inbounds {}, {}* {}, i64 {}\n", instr.result.0, elt, elt, d, idx_v));
+            out.push_str(&format!("  store {} {}, {}* %v_{}.p\n", elt, operand_str(value), elt, instr.result.0));
+        }
         InstrKind::IndexAssign { array, index, value, checked, .. } => {
             // GEP into the array, store. The instruction
             // produces no useful SSA value at the source
@@ -5488,6 +5563,10 @@ fn emit_instr(
                 elt_ty,
                 p
             ));
+        }
+        InstrKind::Len { array, .. } if slice_element_of(array, value_types).is_some() => {
+            let element = slice_element_of(array, value_types).unwrap();
+            out.push_str(&format!("  %v_{} = extractvalue {} {}, 1\n", instr.result.0, slice_pair(&element)?, operand_str(array)));
         }
         InstrKind::Len { array, length } => {
             // Array: compile-time length constant. Vec:
@@ -6462,6 +6541,67 @@ fn escape_llvm_str(text: &str) -> String {
 /// so the GEP needs the un-pointer type as the first
 /// argument. The lookup goes through `value_types` and
 /// strips the outer pointer.
+/// Slice support (2026-12-25). `{ T*, i64 }` pair type for element `e`.
+fn slice_pair(element: &Type) -> Result<String, EmitError> {
+    Ok(format!("{{ {}*, i64 }}", llvm_type(element)?))
+}
+
+fn slice_element_of(op: &Operand, value_types: &BTreeMap<ValueId, Type>) -> Option<Type> {
+    match operand_type(op, value_types)?.deref() {
+        Type::Slice(e) => Some((**e).clone()),
+        _ => None,
+    }
+}
+
+/// (data pointer, length) of a slice operand.
+fn slice_parts(op: &Operand, element: &Type, result: ValueId, tag: &str, out: &mut String) -> Result<(String, String), EmitError> {
+    let pair = slice_pair(element)?;
+    let d = format!("%v_{}.{}d", result.0, tag);
+    let l = format!("%v_{}.{}l", result.0, tag);
+    out.push_str(&format!("  {} = extractvalue {} {}, 0\n", d, pair, operand_str(op)));
+    out.push_str(&format!("  {} = extractvalue {} {}, 1\n", l, pair, operand_str(op)));
+    Ok((d, l))
+}
+
+/// `%v_<result> = { data, len }`.
+fn slice_build(element: &Type, data: &str, len: &str, result: ValueId, out: &mut String) -> Result<(), EmitError> {
+    let pair = slice_pair(element)?;
+    let elt = llvm_type(element)?;
+    out.push_str(&format!("  %v_{}.sa = insertvalue {} undef, {}* {}, 0\n", result.0, pair, elt, data));
+    out.push_str(&format!("  %v_{} = insertvalue {} %v_{}.sa, i64 {}, 1\n", result.0, pair, result.0, len));
+    Ok(())
+}
+
+/// Coerce `ref [T; N]` / `ref Vec<T>` / a slice to a slice.
+fn emit_slice_cast(x: &Operand, to: &Type, result: ValueId, value_types: &BTreeMap<ValueId, Type>, out: &mut String) -> Result<(), EmitError> {
+    let Type::Slice(element) = to.deref() else { unreachable!() };
+    let element = (**element).clone();
+    let from = operand_type(x, value_types).ok_or_else(|| EmitError { message: "slice cast of a constant".to_string() })?;
+    let elt = llvm_type(&element)?;
+    match from.deref() {
+        Type::Slice(_) => {
+            let (d, l) = slice_parts(x, &element, result, "id", out)?;
+            slice_build(&element, &d, &l, result, out)
+        }
+        Type::Array { length, .. } => {
+            let arr = format!("[{} x {}]", length, elt);
+            let d = format!("%v_{}.ad", result.0);
+            out.push_str(&format!("  {} = getelementptr inbounds {}, {}* {}, i64 0, i64 0\n", d, arr, arr, operand_str(x)));
+            slice_build(&element, &d, &length.to_string(), result, out)
+        }
+        Type::Vec(_) => {
+            let struct_ty = crate::backend_llvm::vec_struct_name(&element);
+            let agg = vec_aggregate_operand(x, value_types, &struct_ty, "vagg", result, out);
+            let d = format!("%v_{}.vd", result.0);
+            let l = format!("%v_{}.vl", result.0);
+            out.push_str(&format!("  {} = extractvalue {} {}, 0\n", d, struct_ty, agg));
+            out.push_str(&format!("  {} = extractvalue {} {}, 1\n", l, struct_ty, agg));
+            slice_build(&element, &d, &l, result, out)
+        }
+        other => Err(EmitError { message: format!("SSA slice cast from {:?} not supported", other) }),
+    }
+}
+
 fn array_operand_pointee(
     op: &Operand,
     value_types: &BTreeMap<ValueId, Type>,
@@ -6683,6 +6823,12 @@ fn llvm_type_string(ty: &Type) -> Result<String, EmitError> {
         // in the module preamble.
         Type::Channel(element, capacity) => {
             format!("{}*", crate::backend_llvm::llvm_channel_struct(element, *capacity))
+        }
+        // Slices (2026-12-25): a {pointer, length} pair by value, as on
+        // the tree backends.
+        Type::Ref(inner) | Type::RefMut(inner) if matches!(**inner, Type::Slice(_)) => {
+            let Type::Slice(element) = &**inner else { unreachable!() };
+            format!("{{ {}*, i64 }}", llvm_type(element)?)
         }
         Type::Ref(inner) | Type::RefMut(inner) => match inner.as_ref() {
             // SSA-LLVM represents Array values as `[N x T]*`

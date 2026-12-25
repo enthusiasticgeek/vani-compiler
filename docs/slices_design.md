@@ -46,8 +46,11 @@ let c2: u32 = checksum(ref v);                  // Vec<u8> -> [u8]
 
 - LLVM: `{ T*, i64 }` passed by value (two registers on ARM/x86-64).
 - C: `typedef struct { T* data; int64_t len; } intent_slice_<T>;` by value.
-- Functions using slices take the tree backends; the SSA gate in
-  `main.rs::stmts_ssa_supported` rejects them until SSA lowering exists.
+- SSA backends (2026-12-25): the same `{ T*, i64 }` value. Coercions,
+  `s[i]`, `s[i] = v`, `len`, `slice()` and `copy_within` are lowered on
+  SSA-LLVM and SSA-C; `addr_slice` / `ref_addr` still route the program to
+  the tree backends (like every `addr_*` builtin), as does a slice nested
+  inside another type. `VANIC_SSA_TRACE=1` prints which path a program took.
 
 ## Safety rules
 
