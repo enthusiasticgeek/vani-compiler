@@ -904,6 +904,17 @@ vanic audit-safety prog.vani             # #[bounded_stack]/#[wcet] coverage whe
 vanic publish                            # audit-safety gate + build tarball + create GitHub Release
 ```
 
+**Diagnostic environment variables** (output on stderr):
+
+| Variable | Shows |
+|---|---|
+| `VANIC_WCET_DUMP=1` | every function's WCET estimate, and which extern made one unbounded |
+| `VANIC_SSA_TRACE=1` | whether `run`/`build`/`emit` took the SSA or the tree backend path, and why |
+| `VANIC_PROFILE_FNS=1` | time spent checking each function (find slow-to-verify code) |
+| `VANIC_INTERVAL_AUDIT=1` | cross-checks the interval pre-pass against z3 on every obligation |
+| `VANIC_KEEP_IR=<path>` | `vanic build` copies the LLVM IR it compiled to `<path>` |
+| `VANIC_DENY_WARNINGS=1` | treats warnings as errors |
+
 **Editor integration:** Build `intent-lsp` (`cargo build --release --bin intent-lsp`)
 and point your editor at the binary. Speaks LSP over stdio; supports hover types,
 go-to-definition, find-references, rename, completion, and semantic highlighting.

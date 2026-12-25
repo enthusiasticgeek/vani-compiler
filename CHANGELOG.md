@@ -2,7 +2,67 @@
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- Passing one buffer as `mut ref` and again in the same call (as another
+  `mut ref`, a `ref`, a by-value argument or an overlapping slice) is now an
+  error, `argument list aliases 'b'`, for every type. It was an error for
+  `Vec` and a warning for arrays and raw byte buffers (2026-12-24 to -25)
+  while DhruvaOS migrated. Disjoint constant sub-slices of one buffer may
+  still go to one call; `copy_within` covers in-place moves.
+
+### Added
+
+- Slices: `ref [T]` / `mut ref [T]` for integer, float and bool elements.
+  `ref [T; N]`, `ref Vec<T>` and `mut ref [T]` coerce to them;
+  `slice(r, lo, hi)`, `len(s)`, `s[i]`, `s[i] = v` (bounds-checked),
+  `for x in s`, `addr_slice(a, n)` (a checked view of a fixed address),
+  `ref_addr(s)`. Lowered by all four backends. Tutorial "Slices: one
+  function for every buffer size"; docs/slices_design.md.
+- `copy_within(buf, src_lo, dst_lo, n)`: overlap-safe move inside one
+  array, Vec or slice; traps unless both ranges fit.
+- `print` is line-atomic across tasks: lines from concurrent tasks no longer
+  interleave (a recursive lock, so a print whose item prints still works).
+  `eprint` is not covered.
+- Inside a function taking `b: mut ref [T; N]`, `slice(ref b, lo, hi)` is a
+  read-only sub-slice.
+- `if c { 0 } else { n }`: a literal branch takes the other branch's integer
+  type.
+- `VANIC_SSA_TRACE=1` (which backend path a program took, and why) and
+  `VANIC_PROFILE_FNS=1` (per-function check time).
+
+### Performance
+
+- `vanic check`: shared per-program scopes, only mentioned consts per SMT
+  query, irrelevant facts dropped before rewriting, an interval pre-pass
+  that settles about a third of obligations without z3, balanced checker
+  threads. DhruvaOS kernel: 73 s -> 15 s, 2.4 GB -> 0.7 GB, IR unchanged.
+- LLVM `noalias` on `ref`/`mut ref` Vec parameters, and on other reference
+  parameters that every direct caller fills from its own storage
+  (whole-program analysis; never for `addr_*`/static-derived pointers,
+  `#[no_mangle]` or address-taken functions). Graph BFS about 30% faster.
+- `sort()` on `Vec<i64>`: LSD radix sort (4.5x on the sort benchmark).
+- The SSA backends take programs with array locals (only array returns
+  still route to the tree backends).
+
 ### Fixed
+
+- SSA-C `parallel for` whose trip count `end - start` overflows (start at
+  `i64::MIN`) skipped the loop and returned the seed; it now traps, as on
+  tree-C.
+- SSA-LLVM: several `parallel for` workers trapping at once crashed
+  (SIGSEGV/SIGABRT) instead of exiting 3; the first trap now ends the
+  process with `_exit(3)` after flushing output.
+- LLVM: two array/Vec `let`s of one name in sibling blocks shared one stack
+  slot name and failed to compile.
+- Four miscompiles: a `step` loop overshooting the end (`u8 0..255 step 100`
+  hung), unchecked `-MIN`, C `f(x)[i]` / array-call arguments, C 32-bit
+  literal shifts.
+- Array literals obey the lossless rule (`[u8; 3] = [1, 2, 300]` was stored
+  as 44); a literal-op-literal expression folds exactly.
+- The call-argument alias check now follows field paths (`f(mut ref s.v,
+  mut ref s.v)` was accepted) and Vec reborrows (`f(x, x)` for a `mut ref
+  Vec` param).
 
 - Stack: a definition supplied for an `extern "C" fn` declared with
   `#[stack_cost(bytes=N)]` was never checked against N, although callers'

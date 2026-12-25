@@ -420,6 +420,14 @@ if/else inside.
 `[T; N]` in match position; `..` matches zero or more middle elements (no binding
 in v1). Both backends emit index + length checks.
 
+### Slices (`ref [T]` / `mut ref [T]`)
+
+✅ **Shipped 2026-12-24/25.** A pointer + length view of an array, Vec or
+part of one: one function serves every buffer size, and every access is
+checked against the real length. `slice(r, lo, hi)`, `len`, indexing,
+`for x in s`, `addr_slice(a, n)`, and `copy_within(buf, src_lo, dst_lo, n)`
+for in-place moves. See docs/slices_design.md and the slices tutorial.
+
 ### `if let` / `while let`
 
 ✅ **Shipped 2026-07-15 (M1).** Both forms desugar to `match expr { Opt.Some(v)
@@ -608,6 +616,7 @@ print "ok", fail = assert aborts with message), compiles+runs via CC.
 | Or-patterns | ✅ SHIPPED M2 2026-07-15 | — |
 | Pattern guards | ✅ SHIPPED M3 2026-07-15 | — |
 | Slice patterns | ✅ SHIPPED L1 2026-07-15 | — |
+| Slices `ref [T]` + `copy_within` | ✅ SHIPPED 2026-12-25 | — |
 | `if let` / `while let` | ✅ SHIPPED M1 2026-07-15 | — |
 | Labeled break/continue | ✅ SHIPPED item-25 2026-06-23 | — |
 | Bigint | absent | C FFI (GMP) |
