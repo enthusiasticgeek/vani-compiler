@@ -79,3 +79,16 @@ fn folded_literal_that_fits_i64_keeps_i64_arithmetic() {
     assert!(ir.lines().any(|l| l.contains("mul i64") && l.contains("1000000")), "expected an i64 multiply by the folded 1000000:\n{}", ir);
     assert!(!ir.contains("mul i32") && !ir.contains("umul.with.overflow.i32"), "multiply narrowed to u32");
 }
+
+#[test]
+fn literal_if_branch_takes_the_other_branch_type() {
+    let ok = "fn room(p: u64, n: u64) -> u64 { return if p > n { 0 } else { n - p }; }\n\
+              fn pick(c: bool, x: u8) -> u8 { return if c { x } else { 255 }; }\n\
+              fn neg(c: bool, x: i16) -> i16 { return if c { -1 } else { x }; }\n\
+              fn main() -> i64 { return 0; }\n";
+    assert!(errors(ok).is_empty(), "{:?}", errors(ok));
+    let bad = "fn f(c: bool, x: u8) -> u8 { return if c { x } else { 256 }; }\nfn main() -> i64 { return 0; }\n";
+    assert!(errors(bad).iter().any(|m| m.contains("cannot be represented as u8")), "{:?}", errors(bad));
+    let neg_unsigned = "fn f(c: bool, x: u32) -> u32 { return if c { -1 } else { x }; }\nfn main() -> i64 { return 0; }\n";
+    assert!(!errors(neg_unsigned).is_empty());
+}

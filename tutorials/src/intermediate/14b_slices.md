@@ -28,6 +28,19 @@ fn checksum(data: ref [u8]) -> i64 {
 against it. When the compiler can prove an index is in range, the check is
 removed.
 
+A `for` loop visits every element of a slice in order, so the same function
+can be written without the index:
+
+```vani
+fn checksum2(data: ref [u8]) -> i64 {
+  let s: i64 = 0;
+  for b in data { s = s + b as i64; }
+  return s;
+}
+```
+
+`break` and `continue` work as in any loop.
+
 ## Passing arrays, Vecs and parts of them
 
 A `ref` to an array or a Vec converts to a slice automatically: the slice

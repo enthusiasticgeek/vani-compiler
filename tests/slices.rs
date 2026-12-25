@@ -200,3 +200,30 @@ fn main() -> i64 {
 "#;
     expect_output(src, "4");
 }
+
+#[test]
+fn for_in_over_a_slice_visits_each_element() {
+    let src = r#"
+fn total(xs: ref [i64]) -> i64 {
+  let s: i64 = 0;
+  for x in xs { if x == 3 { continue; } s = s + x; }
+  for x in ref xs { if x > 100 { break; } }
+  return s;
+}
+fn count_nz(b: mut ref [u8]) -> i64 {
+  let n: i64 = 0;
+  for c in b { if c != 0 { n = n + 1; } }
+  return n;
+}
+fn main() -> i64 {
+  let a: [i64; 4] = [1, 2, 3, 4];
+  print total(ref a);
+  print total(slice(ref a, 1, 3));
+  print total(slice(ref a, 2, 2));
+  let b: [u8; 5] = [0 as u8, 1, 0, 2, 3];
+  print count_nz(mut ref b);
+  return 0;
+}
+"#;
+    expect_output(src, "7\n2\n0\n3");
+}

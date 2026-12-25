@@ -1,0 +1,13 @@
+// 2026-12-24: the same array name declared in sibling blocks emitted two
+// `%e.addr` allocas on the LLVM backend and lli rejected the module.
+// Expected: prints 13.
+fn main() -> i64 {
+  let s: i64 = 0;
+  { let e: [u8; 1] = [7 as u8]; s = s + (e[0] as i64); }
+  { let e: [u8; 2] = [1 as u8, 2]; s = s + (e[1] as i64); }
+  { let e: [u8; 2] = [3 as u8, 4]; s = s + (e[1] as i64); }
+  { let v: Vec<i64> = vec(5); s = s + v[0] - 5; }
+  { let v: Vec<i64> = vec(6); s = s + v[0] - 6; }
+  print s;
+  return 0;
+}

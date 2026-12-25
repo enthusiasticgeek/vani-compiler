@@ -3154,6 +3154,17 @@ fn emit_function(
     }
 }
 
+/// The alloca name for a `let`-bound aggregate: `%<name>.addr` the first
+/// time, a fresh `%tN.<name>.addr` when that name was already declared.
+fn let_slot_name(ctx: &mut FnCtx, name: &str) -> String {
+    let plain = format!("%{}.addr", llvm_mangle_ident(name));
+    if ctx.named_addrs.insert(plain.clone()) {
+        plain
+    } else {
+        format!("{}.{}.addr", ctx.fresh_tmp(), llvm_mangle_ident(name))
+    }
+}
+
 struct FnCtx<'a> {
     /// Monotonic counter for fresh SSA names like `%t0`, `%t1`.
     next_tmp: u32,
@@ -3229,6 +3240,11 @@ struct FnCtx<'a> {
     /// instead of `alloca_preamble`. Set for outlined parallel-for functions
     /// where `emit_function`'s two-pass flush is not used.
     skip_alloca_hoisting: bool,
+    /// `%<name>.addr` slots already declared in this function: a second
+    /// `let` of the same name in a sibling scope gets a uniquified slot
+    /// (2026-12-24: two `{ let e: [u8; N] = ...; }` blocks emitted a duplicate
+    /// `%e.addr` and lli rejected the module).
+    named_addrs: std::collections::HashSet<String>,
     /// The function returns its array through `%__sret` (compute_sret_fns):
     /// the `[N x T]` type.
     sret_ty: Option<String>,
@@ -3278,6 +3294,7 @@ impl<'a> FnCtx<'a> {
             loop_meta_buf: String::new(),
             alloca_preamble: String::new(),
             skip_alloca_hoisting: false,
+            named_addrs: std::collections::HashSet::new(),
             sret_ty: None,
             sret_dest_override: None,
             sret_consumed: false,
@@ -3395,7 +3412,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 // alloca.
                 let value = emit_expr(expr, ctx, out);
                 let s_ty = vec_struct_name(element);
-                let addr = format!("%{}.addr", llvm_mangle_ident(name));
+                let addr = let_slot_name(ctx, name);
                 if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
                     ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
                 } else {
@@ -3446,7 +3463,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                     }
                 }
                 let agg = llvm_type_string(ty);
-                let addr = format!("%{}.addr", llvm_mangle_ident(name));
+                let addr = let_slot_name(ctx, name);
                 if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
                     ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", addr, agg));
                 } else {
@@ -20193,7 +20210,7 @@ fn emit_vec_bool_let_from_literal(
     let s2 = ctx.fresh_tmp();
     out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 2\n", s2, s_ty, s1, cap));
 
-    let addr = format!("%{}.addr", llvm_mangle_ident(name));
+    let addr = let_slot_name(ctx, name);
     out.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
     out.push_str(&format!("  store {} {}, {}* {}\n", s_ty, s2, s_ty, addr));
     ctx.locals.insert(
@@ -20427,7 +20444,7 @@ fn emit_vec_let_from_literal(
     ));
 
     // Alloca + store into the binding.
-    let addr = format!("%{}.addr", llvm_mangle_ident(name));
+    let addr = let_slot_name(ctx, name);
     out.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
     out.push_str(&format!("  store {} {}, {}* {}\n", s_ty, s2, s_ty, addr));
     ctx.locals.insert(

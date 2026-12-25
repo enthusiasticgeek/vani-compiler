@@ -237,6 +237,7 @@ let y: i32 = wrapping_mul(x_i32, -2228); // so is -2228 (an i32)
 let m: u64 = 1 << 63;                    // literal op literal: folded exactly
 let n: i64 = 1 << 63;                    // error: does not fit in i64
 let t: [u8; 3] = [1, 2, 300];            // error: 300 is not a u8
+let r: u64 = if p > n { 0 } else { n - p }; // 0 takes the other branch's type (u64)
 ```
 
 An operator on two literals is folded at full precision, then typed like a
@@ -433,7 +434,7 @@ implement Drawable for Point {
 (integer, float or `bool` elements). A `ref`/`mut ref` to `[T; N]` or
 `Vec<T>` converts to it implicitly; `mut ref [T]` needs a `mut ref` source.
 `len(s)` is its length (`u64`); `s[i]` and `s[i] = v` are checked against it
-(elided when proven). `slice(r, lo, hi)` is elements `lo..hi` of an array,
+(elided when proven); `for x in s { ... }` visits each element in order. `slice(r, lo, hi)` is elements `lo..hi` of an array,
 Vec or slice reference, keeping its mutability, and traps unless
 `lo <= hi <= len(r)`. A slice is a borrow of its source for aliasing and
 escape purposes: two sub-slices of one buffer may be passed to the same call

@@ -17162,6 +17162,62 @@ fn check_one_stmt(
                     ),
                 ).with_elaboration(crate::diagnostic_elaborations::move_after_use(collection)));
             }
+            // 2026-12-24: `for x in s` over a slice (`ref [T]` / `mut ref [T]`)
+            // desugars to an index loop:
+            //   let __slice_i_N: u64 = 0;
+            //   while __slice_i_N < len(s) {
+            //     let x: T = s[__slice_i_N]; __slice_i_N = __slice_i_N + 1; body
+            //   }
+            // The increment precedes the body, so `continue` still advances.
+            // Each read is bounds-checked like any slice index (and elided
+            // when proven, since the condition is the bound).
+            if field_path.is_empty() {
+                if let Type::Slice(elem) = info.ty.deref() {
+                    // a slice is already a borrow: `for x in s` and `for x in &s` mean the same
+                    let sp = *span;
+                    let ex = |k: ExprKind| Expr { kind: k, span: sp };
+                    let idx = format!("__slice_i_{}", sp.start);
+                    let var_e = |n: &str| Expr { kind: ExprKind::Var(n.to_string()), span: sp };
+                    let mut inner = vec![
+                        Stmt::Let {
+                            name: var.clone(),
+                            annotation: Some((**elem).clone()),
+                            expr: ex(ExprKind::Index { array: Box::new(var_e(collection)), index: Box::new(var_e(&idx)) }),
+                            span: sp,
+                        },
+                        Stmt::Assign {
+                            name: idx.clone(),
+                            expr: ex(ExprKind::Binary {
+                                op: BinaryOp::Add,
+                                left: Box::new(var_e(&idx)),
+                                right: Box::new(ex(ExprKind::Int(1))),
+                            }),
+                            span: sp,
+                        },
+                    ];
+                    inner.extend(body_stmts.iter().cloned());
+                    let desugared = vec![
+                        Stmt::Let {
+                            name: idx.clone(),
+                            annotation: Some(Type::U64),
+                            expr: ex(ExprKind::Int(0)),
+                            span: sp,
+                        },
+                        Stmt::While {
+                            label: label.clone(),
+                            cond: ex(ExprKind::Binary {
+                                op: BinaryOp::Lt,
+                                left: Box::new(var_e(&idx)),
+                                right: Box::new(ex(ExprKind::Len { array: Box::new(var_e(collection)) })),
+                            }),
+                            invariants: Vec::new(),
+                            body: inner,
+                            span: sp,
+                        },
+                    ];
+                    return check_stmt_list(&desugared, env, signatures, function, loops, smt_facts, body, diagnostics);
+                }
+            }
             let underlying = info.ty.deref();
             let element_ty = match underlying {
                 Type::Array { element, .. } => (**element).clone(),
@@ -23826,8 +23882,33 @@ fn check_expr(
                     ),
                 ).with_elaboration(crate::diagnostic_elaborations::type_mismatch("bool", &cond_checked.ty().to_string())));
             }
-            let then_checked = check_expr(then_value, env, signatures, diagnostics);
-            let else_checked = check_expr(else_value, env, signatures, diagnostics);
+            let mut then_checked = check_expr(then_value, env, signatures, diagnostics);
+            let mut else_checked = check_expr(else_value, env, signatures, diagnostics);
+            // 2026-12-24: a bare integer literal branch takes the other
+            // branch's integer type when it fits without loss
+            // (`if p > n { 0 } else { n - p }` with n: u64). These used to
+            // be rejected, so no existing program changes.
+            if then_checked.ty() != else_checked.ty() {
+                let literal_valued = |c: &CheckedExpr| {
+                    c.flexible_integer
+                        || (matches!(c.constant(), Some(TypedConst::Int(_)))
+                            && match &c.expr.kind {
+                                TypedExprKind::Int(_) => true,
+                                TypedExprKind::Unary { op: UnaryOp::Neg, expr } => matches!(expr.kind, TypedExprKind::Int(_)),
+                                _ => false,
+                            })
+                };
+                let (tl, el) = (literal_valued(&then_checked), literal_valued(&else_checked));
+                if tl && !el && else_checked.ty().is_integer() {
+                    let target = else_checked.ty().clone();
+                    then_checked.flexible_integer = true;
+                    then_checked = coerce_checked(then_checked, &target, then_value.span, "if-expression branch", diagnostics);
+                } else if el && !tl && then_checked.ty().is_integer() {
+                    let target = then_checked.ty().clone();
+                    else_checked.flexible_integer = true;
+                    else_checked = coerce_checked(else_checked, &target, else_value.span, "if-expression branch", diagnostics);
+                }
+            }
             let unified = if then_checked.ty() == else_checked.ty() {
                 then_checked.ty().clone()
             } else {
