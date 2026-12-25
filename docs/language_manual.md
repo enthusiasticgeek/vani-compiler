@@ -321,6 +321,22 @@ or to a by-value parameter is rejected. With exactly one ref parameter, the
 returned `ref` or `mut ref` is treated as borrowing from it at the call site.
 With two or more ref parameters, a ref return is rejected as ambiguous.
 
+### No aliasing in one call
+
+A buffer passed as `mut ref` cannot appear again in the same call, whether
+as another `mut ref`, a `ref`, a by-value argument or an overlapping
+slice. This is a compile error (`argument list aliases 'b'`). Disjoint
+constant sub-slices of one buffer may still go to one call, and
+`copy_within` moves data inside one buffer.
+
+The compiler uses this. A `ref`/`mut ref` Vec parameter, and any other
+reference parameter that every caller fills from its own storage, is
+marked non-aliasing (LLVM `noalias`), so its contents can stay in
+registers across writes to other buffers. A reference built from an
+address (`addr_ref`, `addr_bytes`, `addr_slice`), a static, or a
+`#[no_mangle]` / address-taken function's parameters never get this, since
+the checker cannot see where those point.
+
 ---
 
 ## Control flow

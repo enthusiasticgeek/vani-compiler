@@ -2553,6 +2553,8 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
 
     let sret_fns = compute_sret_fns(program);
     LLVM_SRET_FNS.with(|r| *r.borrow_mut() = sret_fns);
+    let noalias_params = compute_noalias_params(program);
+    LLVM_NOALIAS_PARAMS.with(|r| *r.borrow_mut() = noalias_params);
     for function in &program.functions {
         emit_function(function, &assert_idx, &print_idx, &mut out);
         out.push('\n');
@@ -2612,6 +2614,9 @@ thread_local! {
     /// `compute_sret_fns`.
     static LLVM_SRET_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// See `compute_noalias_params`.
+    static LLVM_NOALIAS_PARAMS: std::cell::RefCell<std::collections::HashSet<(String, usize)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 fn is_sret_fn(name: &str) -> bool {
@@ -2635,6 +2640,23 @@ fn is_sret_fn(name: &str) -> bool {
 /// interface method (vtable trampolines call it with the old signature),
 /// not a hoisted closure body. Those keep the aggregate return.
 fn compute_sret_fns(program: &TypedProgram) -> std::collections::HashSet<String> {
+    let excluded = address_taken_fns(program);
+    let mut set = std::collections::HashSet::new();
+    for f in &program.functions {
+        if f.is_extern || f.no_mangle || excluded.contains(&f.name) {
+            continue;
+        }
+        if matches!(f.return_type, Type::Array { .. }) {
+            set.insert(f.name.clone());
+        }
+    }
+    set
+}
+
+/// Functions reached other than by a direct `Call` from vani code: taken
+/// as a value (`FnRef`), spawned as a task by name, interface methods,
+/// hoisted closure bodies.
+fn address_taken_fns(program: &TypedProgram) -> std::collections::HashSet<String> {
     let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
     for f in &program.functions {
         for st in &f.body {
@@ -2658,14 +2680,123 @@ fn compute_sret_fns(program: &TypedProgram) -> std::collections::HashSet<String>
             excluded.insert(v.0.clone());
         }
     });
-    let mut set = std::collections::HashSet::new();
+    excluded
+}
+
+/// 2026-12-25 (uniqueness): which non-Vec reference parameters get LLVM
+/// `noalias`. Since passing one buffer as `mut ref` and again in the same
+/// call is a compile error, a reference built from a caller's OWN storage
+/// (a local array/struct, or a by-value parameter) is the only path to
+/// that memory for the call. A reference built from an address
+/// (`addr_ref`, `addr_bytes`, `addr_slice`, ...), a static, or anything
+/// else the checker cannot see is not. So, over the whole program: a
+/// pointer parameter keeps `noalias` only while every direct call passes
+/// `ref`/`mut ref` of the caller's own storage, or a caller pointer
+/// parameter that itself keeps `noalias` (fixpoint), and no call passes
+/// two arguments rooted in the same binding. Functions reachable other
+/// than by direct calls (extern, `#[no_mangle]`, address-taken) get none.
+/// Slices are passed by value and are not covered.
+fn compute_noalias_params<'a>(program: &'a TypedProgram) -> std::collections::HashSet<(String, usize)> {
+    use std::collections::{HashMap, HashSet};
+    fn is_ptr(t: &Type) -> bool {
+        matches!(t, Type::Ref(i) | Type::RefMut(i) if !matches!(**i, Type::Slice(_)))
+    }
+    let excluded = address_taken_fns(program);
+    let fns: HashMap<&str, &crate::ir::TypedFunction> =
+        program.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    let eligible = |f: &crate::ir::TypedFunction| !f.is_extern && !f.no_mangle && !excluded.contains(&f.name);
+    let mut set: HashSet<(String, usize)> = HashSet::new();
     for f in &program.functions {
-        if f.is_extern || f.no_mangle || excluded.contains(&f.name) {
-            continue;
+        if !eligible(f) { continue; }
+        for (i, p) in f.params.iter().enumerate() {
+            if is_ptr(&p.ty) { set.insert((f.name.clone(), i)); }
         }
-        if matches!(f.return_type, Type::Array { .. }) {
-            set.insert(f.name.clone());
+    }
+    // Per caller: names bound to owned storage, names bound to references.
+    struct Caller<'a> { name: &'a str, lets: HashSet<&'a str>, owned: HashSet<&'a str>, refs: HashSet<&'a str>, ptr_params: HashMap<&'a str, usize>, calls: Vec<(&'a str, &'a [TypedExpr])> }
+    let mut callers: Vec<Caller> = Vec::new();
+    for f in &program.functions {
+        let mut c = Caller { name: &f.name, lets: HashSet::new(), owned: HashSet::new(), refs: HashSet::new(), ptr_params: HashMap::new(), calls: Vec::new() };
+        for (i, p) in f.params.iter().enumerate() {
+            if is_ptr(&p.ty) || matches!(p.ty, Type::Ref(_) | Type::RefMut(_) | Type::Ptr(_) | Type::PtrMut(_)) {
+                c.refs.insert(&p.name);
+                if is_ptr(&p.ty) { c.ptr_params.insert(&p.name, i); }
+            } else {
+                c.owned.insert(&p.name);
+            }
         }
+        let mut lets: Vec<(&'a str, &'a Type)> = Vec::new();
+        let mut calls: Vec<(&'a str, &'a [TypedExpr])> = Vec::new();
+        {
+            let mut cb = |v: IrVisit<'a>| match v {
+                IrVisit::Stmt(TypedStmt::Let { name, ty, .. }) => lets.push((name.as_str(), ty)),
+                IrVisit::Expr(e) => {
+                    if let TypedExprKind::Call { name, args, .. } = &e.kind {
+                        calls.push((name.as_str(), args.as_slice()));
+                    }
+                }
+                _ => {}
+            };
+            for st in &f.body { ir_walk_stmt(st, &mut cb); }
+        }
+        for (n, t) in lets {
+            c.lets.insert(n);
+            if matches!(t, Type::Ref(_) | Type::RefMut(_) | Type::Ptr(_) | Type::PtrMut(_)) {
+                c.refs.insert(n);
+            } else {
+                c.owned.insert(n);
+            }
+        }
+        // A name bound both ways (shadowing) counts as a reference.
+        let both: Vec<&str> = c.owned.intersection(&c.refs).copied().collect();
+        for n in both { c.owned.remove(n); }
+        c.calls = calls;
+        callers.push(c);
+    }
+    // Root binding of an argument, if it names one.
+    fn root_of(e: &TypedExpr) -> Option<(&str, bool)> {
+        // (name, is_borrow_of_storage): true for `ref x`-like, false for a bare Var.
+        match &e.kind {
+            TypedExprKind::Ref { name } | TypedExprKind::RefMut { name } => Some((name.as_str(), true)),
+            TypedExprKind::RefField { object, .. } | TypedExprKind::RefMutField { object, .. } => Some((object.as_str(), true)),
+            TypedExprKind::RefMutIndex { vec, .. } => Some((vec.as_str(), true)),
+            TypedExprKind::Var(n) => Some((n.as_str(), false)),
+            TypedExprKind::Call { name, args, .. } if name == "slice" && !args.is_empty() => root_of(&args[0]),
+            TypedExprKind::Cast { expr, .. } => root_of(expr),
+            _ => None,
+        }
+    }
+    loop {
+        let mut changed = false;
+        for c in &callers {
+            for (callee, args) in &c.calls {
+                let Some(cf) = fns.get(callee) else { continue };
+                if !eligible(cf) { continue; }
+                let roots: Vec<Option<(&str, bool)>> = args.iter().map(root_of).collect();
+                let mut count: HashMap<&str, usize> = HashMap::new();
+                for r in roots.iter().flatten() { *count.entry(r.0).or_default() += 1; }
+                for (i, p) in cf.params.iter().enumerate() {
+                    if !is_ptr(&p.ty) || !set.contains(&(cf.name.clone(), i)) { continue; }
+                    let ok = match roots.get(i).copied().flatten() {
+                        Some((r, borrow)) if count.get(r).copied().unwrap_or(0) == 1 => {
+                            if c.owned.contains(r) {
+                                borrow
+                            } else if let Some(&pi) = c.ptr_params.get(r) {
+                                !c.lets.contains(r) && set.contains(&(c.name.to_string(), pi))
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        set.remove(&(cf.name.clone(), i));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed { break; }
     }
     set
 }
@@ -2785,6 +2916,130 @@ fn sret_walk_expr(e: &TypedExpr, ex: &mut std::collections::HashSet<String>) {
             sret_walk_expr(tail, ex);
         }
         TypedExprKind::Forall { body, .. } => sret_walk_expr(body, ex),
+    }
+}
+
+/// One node seen by `ir_walk_stmt` / `ir_walk_expr` (pre-order).
+#[derive(Clone, Copy)]
+enum IrVisit<'a> {
+    Stmt(&'a TypedStmt),
+    Expr(&'a TypedExpr),
+}
+
+/// Generic pre-order walk over every statement and expression (same
+/// exhaustive shape as `sret_walk_*`).
+fn ir_walk_stmt<'a>(st: &'a TypedStmt, ex: &mut dyn FnMut(IrVisit<'a>)) {
+    ex(IrVisit::Stmt(st));
+    match st {
+        TypedStmt::Let { expr, .. }
+        | TypedStmt::Reassign { expr, .. }
+        | TypedStmt::Discard { expr }
+        | TypedStmt::Return { expr }
+        | TypedStmt::Assert { expr, .. }
+        | TypedStmt::Prove { expr } => ir_walk_expr(expr, ex),
+        TypedStmt::Print { items } | TypedStmt::EPrint { items } => {
+            for it in items {
+                if let crate::ir::TypedPrintItem::Expr(e, _) = it {
+                    ir_walk_expr(e, ex);
+                }
+            }
+        }
+        TypedStmt::If { cond, then_body, else_body } => {
+            ir_walk_expr(cond, ex);
+            then_body.iter().for_each(|s| ir_walk_stmt(s, ex));
+            else_body.iter().for_each(|s| ir_walk_stmt(s, ex));
+        }
+        TypedStmt::While { cond, body, .. } => {
+            ir_walk_expr(cond, ex);
+            body.iter().for_each(|s| ir_walk_stmt(s, ex));
+        }
+        TypedStmt::IndexAssign { index, value, .. } => {
+            ir_walk_expr(index, ex);
+            ir_walk_expr(value, ex);
+        }
+        TypedStmt::FieldAssign { object, value, .. } => {
+            ir_walk_expr(object, ex);
+            ir_walk_expr(value, ex);
+        }
+        TypedStmt::For { start, end, step, body, .. } => {
+            ir_walk_expr(start, ex);
+            ir_walk_expr(end, ex);
+            ir_walk_expr(step, ex);
+            body.iter().for_each(|s| ir_walk_stmt(s, ex));
+        }
+        TypedStmt::ForIter { body, .. }
+        | TypedStmt::TaskSpawn { body, .. }
+        | TypedStmt::UnsafeBlock { body, .. } => body.iter().for_each(|s| ir_walk_stmt(s, ex)),
+        TypedStmt::Drop { .. }
+        | TypedStmt::Break { .. }
+        | TypedStmt::Continue { .. }
+        | TypedStmt::TaskJoin { .. }
+        | TypedStmt::Detach { .. }
+        | TypedStmt::Cancel { .. }
+        | TypedStmt::ForIterShallowFree { .. } => {}
+    }
+}
+fn ir_walk_expr<'a>(e: &'a TypedExpr, ex: &mut dyn FnMut(IrVisit<'a>)) {
+    ex(IrVisit::Expr(e));
+    match &e.kind {
+        TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Var(_)
+        | TypedExprKind::Ref { .. }
+        | TypedExprKind::RefMut { .. }
+        | TypedExprKind::RefField { .. }
+        | TypedExprKind::RefMutField { .. }
+        | TypedExprKind::EnumVariant { .. }
+        | TypedExprKind::TaskJoinExpr { .. } => {}
+        TypedExprKind::FnRef { name, .. } => {
+        }
+        TypedExprKind::TaskSpawnCall { callee, args, .. } => {
+            args.iter().for_each(|a| ir_walk_expr(a, ex));
+        }
+        TypedExprKind::Unary { expr, .. }
+        | TypedExprKind::Cast { expr, .. } => ir_walk_expr(expr, ex),
+        TypedExprKind::Binary { left, right, .. } => {
+            ir_walk_expr(left, ex);
+            ir_walk_expr(right, ex);
+        }
+        TypedExprKind::Call { args, .. }
+        | TypedExprKind::ArrayLit { elements: args }
+        | TypedExprKind::Tuple { elements: args } => args.iter().for_each(|a| ir_walk_expr(a, ex)),
+        TypedExprKind::Index { array, index, .. } => {
+            ir_walk_expr(array, ex);
+            ir_walk_expr(index, ex);
+        }
+        TypedExprKind::Len { array, .. } => ir_walk_expr(array, ex),
+        TypedExprKind::RefMutIndex { index, .. } => ir_walk_expr(index, ex),
+        TypedExprKind::CallIndirect { callee, args } => {
+            ir_walk_expr(callee, ex);
+            args.iter().for_each(|a| ir_walk_expr(a, ex));
+        }
+        TypedExprKind::TupleAccess { tuple, .. } => ir_walk_expr(tuple, ex),
+        TypedExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, v)| ir_walk_expr(v, ex)),
+        TypedExprKind::FieldAccess { object, .. } => ir_walk_expr(object, ex),
+        TypedExprKind::EnumVariantWithPayload { payload, .. } => ir_walk_expr(payload, ex),
+        TypedExprKind::Match { scrutinee, arms } => {
+            ir_walk_expr(scrutinee, ex);
+            arms.iter().for_each(|a| ir_walk_expr(&a.body, ex));
+        }
+        TypedExprKind::IfExpr { cond, then_value, else_value } => {
+            ir_walk_expr(cond, ex);
+            ir_walk_expr(then_value, ex);
+            ir_walk_expr(else_value, ex);
+        }
+        TypedExprKind::DynCoerce { value, .. } => ir_walk_expr(value, ex),
+        TypedExprKind::DynDispatch { receiver, args, .. } => {
+            ir_walk_expr(receiver, ex);
+            args.iter().for_each(|a| ir_walk_expr(a, ex));
+        }
+        TypedExprKind::Block { stmts, tail } => {
+            stmts.iter().for_each(|s| ir_walk_stmt(s, ex));
+            ir_walk_expr(tail, ex);
+        }
+        TypedExprKind::Forall { body, .. } => ir_walk_expr(body, ex),
     }
 }
 
@@ -2980,8 +3235,14 @@ fn emit_function(
         // pointer and length in registers across stores to other buffers
         // instead of reloading them (graph BFS: -26%). Not for
         // `#[no_mangle]` functions, whose C/asm callers are unchecked.
-        let noalias = if !function.no_mangle
-            && matches!(&param.ty, Type::RefMut(inner) if matches!(**inner, Type::Vec(_)))
+        // 2026-12-25: shared `ref Vec<T>` too. While a shared borrow is
+        // live nothing may write the Vec (the borrow checker rejects a
+        // `mut ref` to it in the same call or while the `ref` is held), and
+        // LLVM's `noalias` only constrains memory that is written during
+        // the call -- so two `ref` params to one Vec are still fine.
+        let noalias = if (!function.no_mangle
+            && matches!(&param.ty, Type::RefMut(inner) | Type::Ref(inner) if matches!(**inner, Type::Vec(_))))
+            || LLVM_NOALIAS_PARAMS.with(|r| r.borrow().contains(&(function.name.clone(), i)))
         {
             " noalias"
         } else {

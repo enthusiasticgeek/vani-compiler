@@ -282,6 +282,24 @@ design would sleep instead of busy-poll, waking on the controller's
 completion IRQ -- not modeled here, to keep the register-level shape
 visible).
 
+**Read the buffer only after a barrier.** The DMA engine writes memory
+behind the compiler's back. Between `dma_wait_done()` and the first read of
+the destination buffer, call `memory_barrier()` (a full fence). Without
+it the compiler may keep values it read from that buffer earlier in
+registers: a buffer passed as `mut ref` is non-aliasing, so as far as the
+compiler can see nothing else writes it during the call. On cores with a
+data cache, also invalidate the buffer's cache lines (a board-specific
+operation) before reading.
+
+```vani
+fn dma_copy_in(dst: mut ref [u8; 64], src_addr: i64) -> u8 {
+  let _ = dma_start(src_addr, ref_addr(dst), 16);
+  let _ = dma_wait_done();
+  let _ = memory_barrier();   // DMA's writes become visible to the code below
+  return dst[0];
+}
+```
+
 **A sharp edge worth knowing about, not just for this file**:
 `mmio_read_u32`/`mmio_write_u32` are *not* gated to embedded build
 targets the way `volatile_read`/`volatile_write` and `unsafe(reason =

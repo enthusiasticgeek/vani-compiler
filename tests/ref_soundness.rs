@@ -164,7 +164,52 @@ fn mut_ref_vec_parameters_are_noalias_in_llvm_ir() {
     let f_line = ir.lines().find(|l| l.starts_with("define") && l.contains("@fn_f(")).expect("fn_f");
     assert_eq!(f_line.matches("noalias").count(), 2, "{}", f_line);
     let g_line = ir.lines().find(|l| l.starts_with("define") && l.contains("@fn_g(")).expect("fn_g");
-    assert_eq!(g_line.matches("noalias").count(), 1, "{}", g_line);
+    // Shared `ref Vec` params are noalias too (2026-12-25).
+    assert_eq!(g_line.matches("noalias").count(), 2, "{}", g_line);
     let a_line = ir.lines().find(|l| l.starts_with("define") && l.contains("@fn_a(")).expect("fn_a");
-    assert!(!a_line.contains("noalias"), "{}", a_line);
+    // No callers: nothing can pass it an aliasing pointer (2026-12-25).
+    assert_eq!(a_line.matches("noalias").count(), 1, "{}", a_line);
+}
+
+fn define_line(ir: &str, f: &str) -> String {
+    ir.lines().find(|l| l.starts_with("define") && l.contains(&format!("@fn_{}(", f))).expect(f).to_string()
+}
+
+#[test]
+fn non_vec_ref_params_are_noalias_only_when_every_caller_passes_own_storage() {
+    let src = r#"
+static BUF: [u8; 16];
+fn cp(d: mut ref [u8; 8], s: ref [u8; 8]) -> i64 { d[0] = s[1]; return 0; }
+fn mid(d: mut ref [u8; 8], s: ref [u8; 8]) -> i64 { return cp(d, s); }
+fn cp2(d: mut ref [u8; 8], s: ref [u8; 8]) -> i64 { d[0] = s[1]; return 0; }
+fn mid2(d: mut ref [u8; 8], s: ref [u8; 8]) -> i64 { return cp2(d, s); }
+fn raw(d: mut ref i64, s: ref i64) -> i64 { let _ = buf_x(d); let _ = buf_y(s); return 0; }
+fn buf_x(d: mut ref i64) -> i64 { return 0; }
+fn buf_y(d: ref i64) -> i64 { return 0; }
+fn byval(x: [u8; 8], y: mut ref [u8; 8]) -> i64 { y[0] = x[1]; return 0; }
+fn main() -> i64 {
+  let a: [u8; 8] = [0; 8];
+  let b: [u8; 8] = [1; 8];
+  let _ = mid(mut ref a, ref b);
+  let _ = mid2(mut ref a, ref b);
+  let _ = mid2(addr_bytes(BUF, 8), ref b);
+  let _ = raw(addr_ref(BUF), addr_ref(BUF + 4));
+  let _ = byval(a, mut ref a);
+  return 0;
+}
+"#;
+    let ir = compile_to_llvm(src).expect("compiles");
+    // Own locals all the way down: both levels keep noalias.
+    assert_eq!(define_line(&ir, "mid").matches("noalias").count(), 2);
+    assert_eq!(define_line(&ir, "cp").matches("noalias").count(), 2);
+    // One caller passes an address: mid2's `d` loses it, and so does cp2's.
+    let m2 = define_line(&ir, "mid2");
+    assert!(m2.contains("* %arg_d") && !m2.contains("noalias %arg_d"), "{}", m2);
+    let c2 = define_line(&ir, "cp2");
+    assert!(!c2.contains("noalias %arg_d") && c2.contains("noalias %arg_s"), "{}", c2);
+    // Fabricated addresses never get noalias, nor what they flow into.
+    assert!(!define_line(&ir, "raw").contains("noalias"));
+    assert!(!define_line(&ir, "buf_x").contains("noalias"));
+    // One binding passed by value and by reference in one call.
+    assert!(!define_line(&ir, "byval").contains("noalias"));
 }
