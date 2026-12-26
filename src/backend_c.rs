@@ -14942,6 +14942,20 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                     out.push_str("] = { ");
                     out.push_str(&element_strs.join(", "));
                     out.push_str(" };\n    (void)_intent_discard;\n  }\n");
+                } else if matches!(
+                    &expr.kind,
+                    TypedExprKind::Call { .. }
+                        | TypedExprKind::Block { .. }
+                        | TypedExprKind::IfExpr { .. }
+                        | TypedExprKind::Match { .. }
+                ) {
+                    // These return the `intent_arr_ret_<N>_<T>` struct
+                    // wrapper, not a decaying array (same as the named
+                    // `let` path): evaluate into the wrapper and drop it.
+                    out.push_str(&array_return_struct_name(element, *length));
+                    out.push_str(" _intent_discard = ");
+                    out.push_str(&emit_expr(expr));
+                    out.push_str(";\n    (void)_intent_discard;\n  }\n");
                 } else {
                     out.push_str(c_leaf_type(element));
                     out.push_str(" _intent_discard[");
@@ -17519,6 +17533,33 @@ fn emit_expr(expr: &TypedExpr) -> String {
             // expressions so this is unambiguous. T4
             // (if-as-expression).
             let c = emit_expr(cond);
+            // An array-typed `if` is an `intent_arr_ret_<N>_<T>`
+            // wrapper value (that is what the named `let`, discard
+            // and return paths unwrap). A call/block/if/match branch
+            // already is one; a literal or array lvalue is not, and
+            // mixing the two is a C "type mismatch in conditional
+            // expression". Wrap such branches.
+            if let Type::Array { element, length } = &expr.ty {
+                let wrapper = array_return_struct_name(element, *length);
+                let as_wrapper = |b: &TypedExpr| -> String {
+                    if matches!(
+                        &b.kind,
+                        TypedExprKind::Call { .. }
+                            | TypedExprKind::Block { .. }
+                            | TypedExprKind::IfExpr { .. }
+                            | TypedExprKind::Match { .. }
+                    ) {
+                        emit_expr(b)
+                    } else {
+                        format!(
+                            "({{ {w} __w = {{0}}; memcpy(__w.data, ({v}), sizeof(__w.data)); __w; }})",
+                            w = wrapper,
+                            v = emit_expr(b)
+                        )
+                    }
+                };
+                return format!("(({}) ? ({}) : ({}))", c, as_wrapper(then_value), as_wrapper(else_value));
+            }
             let t = emit_expr(then_value);
             let e = emit_expr(else_value);
             format!("(({}) ? ({}) : ({}))", c, t, e)

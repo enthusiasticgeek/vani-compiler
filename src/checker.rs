@@ -2230,11 +2230,15 @@ fn check_impl(
     // annotations always apply, both in test and production
     // builds.
     {
+        // Real struct/enum layouts, so `#[bounded_stack]` checks size
+        // struct locals exactly as `vanic audit-safety` and
+        // `vanic stack-depth` do (with empty lists every struct fell
+        // back to a flat 32 bytes and the two disagreed).
         let typed_program_view = TypedProgram {
             intents: Vec::new(),
             functions: functions.clone(),
-            structs: Vec::new(),
-            enums: Vec::new(),
+            structs: typed_struct_decls(&program),
+            enums: typed_enum_decls(&program),
             statics: Vec::new(),
         };
         #[cfg(not(test))]
@@ -2362,32 +2366,8 @@ fn check_impl(
             .iter()
             .map(|intent| intent.text.clone())
             .collect();
-        let structs: Vec<crate::ir::TypedStructDecl> = program
-            .structs
-            .iter()
-            .map(|s| crate::ir::TypedStructDecl {
-                name: s.name.clone(),
-                fields: s
-                    .fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.ty.clone()))
-                    .collect(),
-                repr: s.repr.clone(),
-            })
-            .collect();
-        let enums: Vec<crate::ir::TypedEnumDecl> = program
-            .enums
-            .iter()
-            .map(|e| crate::ir::TypedEnumDecl {
-                name: e.name.clone(),
-                variants: e.variants.iter().map(|v| v.name.clone()).collect(),
-                payload_types: e
-                    .variants
-                    .iter()
-                    .map(|v| v.payload.first().cloned())
-                    .collect(),
-            })
-            .collect();
+        let structs = typed_struct_decls(&program);
+        let enums = typed_enum_decls(&program);
         let statics: Vec<crate::ir::StaticDecl> = program
             .consts
             .iter()
@@ -2413,6 +2393,30 @@ fn check_impl(
     } else {
         Err(diagnostics)
     }
+}
+
+fn typed_struct_decls(program: &Program) -> Vec<crate::ir::TypedStructDecl> {
+    program
+        .structs
+        .iter()
+        .map(|s| crate::ir::TypedStructDecl {
+            name: s.name.clone(),
+            fields: s.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
+            repr: s.repr.clone(),
+        })
+        .collect()
+}
+
+fn typed_enum_decls(program: &Program) -> Vec<crate::ir::TypedEnumDecl> {
+    program
+        .enums
+        .iter()
+        .map(|e| crate::ir::TypedEnumDecl {
+            name: e.name.clone(),
+            variants: e.variants.iter().map(|v| v.name.clone()).collect(),
+            payload_types: e.variants.iter().map(|v| v.payload.first().cloned()).collect(),
+        })
+        .collect()
 }
 
 fn collect_signatures(
@@ -24643,11 +24647,12 @@ fn check_array_literal(
         diagnostics.push(
             Diagnostic::new(
                 span,
-                "empty array literals are not supported; explicit element type is required",
+                "empty array literals are not supported (vāṇी has no zero-length arrays)",
             )
-            .with_elaboration(
-                crate::diagnostic_elaborations::builtin_wrong_arg_type(),
-            ),
+            .with_elaboration(vec![
+                "For an empty input, pass an empty slice of an existing buffer: `slice(ref buf, 0, 0)`; \
+                 for an empty growable list, use `vec()` with a typed binding (`let v: Vec<u8> = vec();`).".to_string(),
+            ]),
         );
         return CheckedExpr::fallback_integer(span);
     }
@@ -39036,6 +39041,15 @@ fn coerce_checked(
     }
 
     if !can_assign(&checked, target) {
+        // An empty `[]` already reported its own error at this span;
+        // its placeholder i64 type would only add a misleading
+        // "got i64" mismatch on top.
+        if diagnostics
+            .iter()
+            .any(|d| d.span == span && d.message.starts_with("empty array literals are not supported"))
+        {
+            return CheckedExpr::fallback(target.clone(), span);
+        }
         if target.is_numeric() {
             if let Some(constant) = checked.constant() {
                 diagnostics.push(Diagnostic::new(

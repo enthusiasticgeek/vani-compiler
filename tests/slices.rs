@@ -313,3 +313,57 @@ fn array_copies_are_independent_on_every_path() {
         "1\n9\n50\n1",
     );
 }
+
+// `let _ = f(...)` where `f` returns an array and takes a mutable
+// slice: the C backend used to memcpy from the returned struct
+// wrapper (a C type error), so the discarded call never compiled.
+#[test]
+fn discarding_an_array_returning_call_compiles_and_runs_its_effects() {
+    expect_output(
+        r#"
+fn stamp(buf: mut ref [u8]) -> [u8; 4] {
+  buf[0] = 9 as u8;
+  return [1 as u8, 2 as u8, 3 as u8, 4 as u8];
+}
+fn main() -> i64 {
+  let b: [u8; 8] = [0 as u8; 8];
+  let _ = stamp(mut ref b);
+  let _ = if b[0] == 9 as u8 { stamp(slice(mut ref b, 0, 2)) } else { [0 as u8; 4] };
+  print b[0] as i64;
+  return 0;
+}
+"#,
+        "9\n",
+    );
+}
+
+// An array-typed `if` with a call in one branch and a literal or
+// array local in the other was a C "type mismatch in conditional
+// expression" (struct wrapper vs raw array), in let, return and
+// discard position.
+#[test]
+fn array_if_expression_mixing_calls_and_literals_runs_on_both_backends() {
+    expect_output(
+        r#"
+fn mk(v: u8) -> [u8; 4] { return [v, v, v, v]; }
+fn pass(v: u8) -> [u8; 4] { return mk(v); }
+fn pick(c: i64) -> [u8; 4] { return if c == 1 { mk(5 as u8) } else { [7 as u8; 4] }; }
+fn pick2(c: i64) -> [u8; 4] {
+  let a: [u8; 4] = [8 as u8; 4];
+  return if c == 1 { a } else { mk(6 as u8) };
+}
+fn main() -> i64 {
+  let c: i64 = 1;
+  let x: [u8; 4] = if c == 1 { mk(5 as u8) } else { [0 as u8; 4] };
+  let y: [u8; 4] = pick(0);
+  let z: [u8; 4] = pick2(1);
+  let w: [u8; 4] = pick2(0);
+  let p: [u8; 4] = pass(3 as u8);
+  let _ = if c == 2 { mk(1 as u8) } else { x };
+  print x[2] as i64, y[1] as i64, z[0] as i64, w[3] as i64, p[0] as i64;
+  return 0;
+}
+"#,
+        "5 7 8 6 3\n",
+    );
+}

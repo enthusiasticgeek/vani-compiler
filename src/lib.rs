@@ -11097,6 +11097,36 @@ mod tests {
             "expected empty-array diagnostic, got: {:?}",
             errors
         );
+        // One error, not a follow-on "got i64" mismatch from the
+        // placeholder type.
+        assert!(
+            !errors.iter().any(|e| e.message.contains("got i64")),
+            "empty [] must not cascade into a type mismatch: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn bounded_stack_check_sizes_struct_locals_like_audit_safety() {
+        // A 256-byte struct local used to be sized as a flat 32 bytes
+        // by the checker's #[bounded_stack] pass (no struct layouts in
+        // its program view), so a budget that `vanic audit-safety` /
+        // `stack-depth` computed as too small was accepted.
+        let source = r#"
+            struct Big { a: [u8; 256] }
+            #[bounded_stack(bytes=64)]
+            fn f() -> i64 {
+              let b: Big = Big { a: [0 as u8; 256] };
+              return b.a[3] as i64;
+            }
+            fn main() -> i64 { return f(); }
+        "#;
+        let errors = compile(source).expect_err("256-byte struct local must not fit a 64-byte budget");
+        assert!(
+            errors.iter().any(|e| e.message.contains("exceeds its `#[bounded_stack(bytes=64)]` budget")),
+            "expected bounded_stack overflow, got: {:?}",
+            errors
+        );
     }
 
     #[test]

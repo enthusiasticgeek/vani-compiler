@@ -47,6 +47,22 @@
 
 ### Fixed
 
+- `#[bounded_stack]` checking now uses each struct's real layout, the same
+  one `vanic audit-safety` and `vanic stack-depth` use. The checker used to
+  count every struct local as 32 bytes. Structs larger than that could pass
+  a budget that was too small; smaller ones could fail a budget that
+  audit-safety had suggested. Package budgets that were too small were
+  raised in bignum, curve25519, ml, mqtt and sparse. DhruvaOS needed only
+  its vendored mqtt.
+- C backend: `let _ = f(...)` where `f` returns an array emitted invalid C
+  (it passed the returned wrapper struct to memcpy).
+- C backend: an array-typed `if` with a call in one branch and a literal or
+  array local in the other emitted invalid C ("type mismatch in conditional
+  expression"), whether the result was stored, returned or discarded.
+- `let x: [T; 0] = []` now reports one clear error, suggesting
+  `slice(ref buf, 0, 0)` or `vec()`. Before, it gave a wrong help text and a
+  second "got i64" mismatch.
+
 - SSA-C `parallel for` whose trip count `end - start` overflows (start at
   `i64::MIN`) skipped the loop and returned the seed; it now traps, as on
   tree-C.
