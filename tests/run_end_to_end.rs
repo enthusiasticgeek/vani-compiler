@@ -16908,3 +16908,16 @@ fn literal_if_expression_takes_the_declared_integer_type() {
         assert_eq!(code, Some(0));
     }
 }
+
+// 2026-12-26: str_copy_to(dst, off, s) -> len copies a Str into a u8
+// buffer with one strlen and one bounds check (for DhruvaOS byte-copy
+// loops that called str_byte_at per byte).
+#[test]
+fn str_copy_to_copies_once_and_bounds_checks() {
+    let src = "fn main() -> i64 {\n  let buf: [u8; 16] = [0; 16];\n  let n: u64 = str_copy_to(mut ref buf, 2, \"hello\");\n  print n; print buf[2]; print buf[6]; print buf[7];\n  let v: Vec<u8> = vec(0, 0, 0);\n  print str_copy_to(mut ref v, 1, \"ab\"); print v[2];\n  print str_copy_to(mut ref buf, 16, \"\");\n  let m: u64 = str_copy_to(mut ref buf, 12, \"world\");\n  print m;\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("strcopy", src) {
+        assert_eq!(out, "5\n104\n111\n0\n2\n98\n0\n", "{err}");
+        assert_eq!(code, Some(3), "12 + 5 > 16 must trap: {err}");
+        assert!(err.contains("index out of bounds"), "{err}");
+    }
+}

@@ -148,6 +148,35 @@ $ vanic run examples/language/english/copy_within.vani
 - A slice held in a `let` keeps its source borrowed until the end of the
   enclosing block (see below).
 
+## Copying a string into a byte buffer
+
+`str_copy_to(dst, off, s)` writes the bytes of a `Str` into a `u8` array,
+`Vec<u8>` or slice starting at `off`, and returns the byte count. It does
+not write a terminator. It measures `s` once and checks the whole range
+once, so it is the way to fill a buffer from a string. A loop over
+`str_byte_at(s, i)` re-measures `s` on every call.
+
+```vani
+intent "copy a Str into a byte buffer in one call";
+
+fn main() -> i64 {
+  let buf: [u8; 16] = [0; 16];
+  let n: u64 = str_copy_to(mut ref buf, 2, "hello");
+  print n;              // 5
+  print buf[2];         // 104 ('h')
+  print buf[6];         // 111 ('o')
+  print buf[7];         // 0 -- no terminator is written
+  let m: u64 = str_copy_to(mut ref buf, 12, "world");   // 12 + 5 > 16: traps
+  print m;
+  return 0;
+}
+```
+
+Output (both backends): `5`, `104`, `111`, `0`, then
+`index out of bounds: 5, len 5` and exit code 3 (5 bytes do not fit in
+the 4 left after offset 12). For a buffer at a fixed address, pass
+`addr_slice(addr, size)` as `dst`.
+
 ## A slice keeps its source borrowed
 
 A slice points into its source's storage. Growing a `Vec` can move that

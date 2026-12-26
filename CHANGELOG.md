@@ -13,6 +13,9 @@
 
 ### Added
 
+- `str_copy_to(dst: mut ref [u8], off: u64, s: Str) -> u64`: copies a
+  `Str` into a byte buffer with one length scan and one bounds check
+  (traps if it does not fit); returns the byte count.
 - Slices: `ref [T]` / `mut ref [T]` for integer, float and bool elements.
   `ref [T; N]`, `ref Vec<T>` and `mut ref [T]` coerce to them;
   `slice(r, lo, hi)`, `len(s)`, `s[i]`, `s[i] = v` (bounds-checked),

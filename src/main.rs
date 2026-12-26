@@ -928,6 +928,7 @@ fn expr_ssa_supported(expr: &TypedExpr) -> bool {
                 || name == "i64_unpack_rgb_b"
                 || name == "f64_remap"
                 || name == "str_byte_at" || name == "str_len_bytes"
+                || name == "str_copy_to"
                 || name == "str_starts_with_byte"
                 || name == "str_ends_with_byte"
                 || name == "str_byte_count"

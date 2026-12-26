@@ -13117,6 +13117,29 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 1\n", b, pair, a, n));
                 return b;
             }
+            if name == "str_copy_to" && args.len() == 3 {
+                let pair = llvm_type_string(&args[0].ty);
+                let sv = emit_expr(&args[0], ctx, out);
+                let off = emit_expr(&args[1], ctx, out);
+                let src = emit_expr(&args[2], ctx, out);
+                let data = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 0\n", data, pair, sv));
+                let len = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = extractvalue {} {}, 1\n", len, pair, sv));
+                let n = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = call i64 @intent_strlen64(i8* {})\n", n, src));
+                let len1 = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = add i64 {}, 1\n", len1, len));
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", off, len1));
+                let room = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = sub i64 {}, {}\n", room, len1, off));
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", n, room));
+                let pd = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = getelementptr inbounds i8, i8* {}, i64 {}\n", pd, data, off));
+                let r = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = call i8* @memmove(i8* {}, i8* {}, i64 {})\n", r, pd, src, n));
+                return n;
+            }
             if name == "copy_within" && args.len() == 4 {
                 let sty = args[0].ty.clone();
                 let pair = llvm_type_string(&sty);

@@ -713,6 +713,7 @@ fn main() -> i64 {
 | Builtin | Signature | Description |
 |---|---|---|
 | `str_byte_at(s, i)` | `Str, i64 -> i64` | byte value at index `i`; an index outside `0 .. len(s)` traps ("index out of bounds", exit 3) |
+| `str_copy_to(dst, off, s)` | `mut ref [u8], u64, Str -> u64` | copies the bytes of `s` (no terminator) into `dst[off ..]` and returns how many; traps if they do not fit. One pass over `s`, unlike a `str_byte_at` loop, which re-measures the string on every call |
 | `str_len_bytes(s)` | `Str -> i64` | byte length (same as `len(s)` for ASCII; differs for multi-byte UTF-8) |
 | `str_starts_with_byte(s, b)` / `str_ends_with_byte(s, b)` | `Str, i64 -> bool` | does the first/last byte equal `b`? |
 | `str_byte_count(s, b)` | `Str, i64 -> i64` | how many times byte `b` occurs |

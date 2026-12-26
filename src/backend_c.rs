@@ -20697,6 +20697,15 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                 hi = emit_expr(&args[2]),
             )
         }
+        "str_copy_to" if args.len() == 3 => format!(
+            "({{ {sn} _s = {dst}; int64_t _o = (int64_t)({off}); const char* _p = ({src}); int64_t _n = (int64_t)strlen(_p); \
+             intent_check_bounds(_o, _s.len + 1); intent_check_bounds(_n, _s.len + 1 - _o); \
+             memcpy(_s.data + _o, _p, (size_t)_n); (uint64_t)_n; }})",
+            sn = slice_c_struct(&Type::U8),
+            dst = emit_expr(&args[0]),
+            off = emit_expr(&args[1]),
+            src = emit_expr(&args[2]),
+        ),
         "copy_within" if args.len() == 4 => {
             let (Type::Ref(t) | Type::RefMut(t)) = &args[0].ty else { unreachable!() };
             let Type::Slice(element) = &**t else { unreachable!() };
