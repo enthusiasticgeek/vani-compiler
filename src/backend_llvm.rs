@@ -2061,6 +2061,14 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
             for (i, ty_llvm) in args.iter().map(llvm_type_string).enumerate() {
                 call_args_llvm.push(format!("{} %y{}", ty_llvm, i));
             }
+            // 2026-12-26: affine closure (owns a non-Copy capture): called
+            // at most once, the call consumes the captures -- free the heap
+            // env block now that the fields are loaded (it leaked).
+            let env_is_affine = crate::ast::CLOSURE_AFF_ENV_SET.with(|r| r.borrow().contains(env_struct_name.as_str()));
+            if env_is_affine {
+                out.push_str("  %env_i8 = inttoptr i64 %env_addr to i8*\n");
+                out.push_str("  call void @free(i8* %env_i8)\n");
+            }
             out.push_str(&format!(
                 "  %res = call {ret} @fn_{hn}({callargs})\n\
                  \x20 ret {ret} %res\n}}\n",
@@ -2078,37 +2086,40 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
                 let _ = cname;
                 ctor_param_list.push(format!("{} %p_{}", llvm_type_string(cty), i));
             }
-            // Use a global env slot per-closure (single-shot
-            // semantics matches the C backend's `static
-            // __thread` slot). For multi-instance correctness
-            // a heap-alloc would be needed; v1 trades that
-            // for simplicity.
-            let env_global = format!("@__env_slot_{}", magic_name);
-            out.push_str(&format!(
-                "{eg} = internal global {est} zeroinitializer\n",
-                eg = env_global, est = env_struct_llvm,
-            ));
+            // 2026-12-26: a fresh heap env per closure value. This used
+            // to be ONE global slot per creation site, so two live
+            // closures from the same `fn(...)` expression shared their
+            // captures (`let a = mk(10); let b = mk(20); a(1)` gave 21).
+            // An affine closure's trampoline frees the block after its one
+            // call; a Copy-only closure's block lives as long as the
+            // program (closure values are freely copyable, so nothing
+            // owns it) -- a small, bounded-per-creation cost, not a
+            // wrong answer.
             out.push_str(&format!(
                 "define {sname} @{cname}({params}) {{\n",
                 sname = sname, cname = ctor_name,
                 params = ctor_param_list.join(", "),
             ));
-            // Store each capture into the global env slot.
+            out.push_str(&format!(
+                "  %env_sz = ptrtoint {est}* getelementptr ({est}, {est}* null, i32 1) to i64\n\
+                 \x20 %env_raw = call i8* @malloc(i64 %env_sz)\n\
+                 \x20 %env = bitcast i8* %env_raw to {est}*\n",
+                est = env_struct_llvm,
+            ));
             for (i, cty) in capture_types.iter().enumerate() {
                 let cty_llvm = llvm_type_string(cty);
                 out.push_str(&format!(
-                    "  %fp{i} = getelementptr {est}, {est}* {eg}, i32 0, i32 {i}\n",
-                    i = i, est = env_struct_llvm, eg = env_global,
+                    "  %fp{i} = getelementptr {est}, {est}* %env, i32 0, i32 {i}\n",
+                    i = i, est = env_struct_llvm,
                 ));
                 out.push_str(&format!(
                     "  store {cty} %p_{i}, {cty}* %fp{i}\n",
                     i = i, cty = cty_llvm,
                 ));
             }
-            // Build closure value: { i64 env_addr, fn-ptr call }.
             out.push_str(&format!(
-                "  %addr = ptrtoint {est}* {eg} to i64\n",
-                est = env_struct_llvm, eg = env_global,
+                "  %addr = ptrtoint {est}* %env to i64\n",
+                est = env_struct_llvm,
             ));
             // Build trampoline fn-ptr type
             let mut tp_llvm: Vec<String> = vec!["i64".to_string()];
@@ -2124,6 +2135,20 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
                 fnp = fnp_ty,
                 tn = trampoline_name,
             ));
+            // 2026-12-26: `_at` constructor -- the environment is a stack
+            // local the caller built (a non-escaping Copy-only closure).
+            if let Some(id) = magic_name.strip_prefix("__intent_make_closure_") {
+                out.push_str(&format!(
+                    "define {sname} @fn___intent_make_closure_at_{id}(i64 %addr) {{\n\
+                     \x20 %c0 = insertvalue {sname} undef, i64 %addr, 0\n\
+                     \x20 %c1 = insertvalue {sname} %c0, {fnp} @{tn}, 1\n\
+                     \x20 ret {sname} %c1\n}}\n",
+                    sname = sname,
+                    id = id,
+                    fnp = fnp_ty,
+                    tn = trampoline_name,
+                ));
+            }
         }
         if !entries.is_empty() {
             out.push('\n');
@@ -18308,54 +18333,18 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 return dest;
             }
             if name == "parse_int" {
+                // 2026-12-26: checked parser (strtoll saturated out-of-range
+                // input to i64::MAX/MIN instead of None).
                 let s = emit_expr(&args[0], ctx, out);
-                let end_p = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = alloca i8*\n", end_p));
-                let v = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = call i64 @strtoll(i8* {}, i8** {}, i32 10)\n",
-                    v, s, end_p
-                ));
-                let end_v = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = load i8*, i8** {}\n",
-                    end_v, end_p
-                ));
-                let moved = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = icmp ne i8* {}, {}\n",
-                    moved, end_v, s
-                ));
-                let end_ch = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = load i8, i8* {}\n",
-                    end_ch, end_v
-                ));
-                let end_nul = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = icmp eq i8 {}, 0\n",
-                    end_nul, end_ch
-                ));
-                let first_ch = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = load i8, i8* {}\n",
-                    first_ch, s
-                ));
-                let nonempty = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = icmp ne i8 {}, 0\n",
-                    nonempty, first_ch
-                ));
-                let m_and_n = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = and i1 {}, {}\n",
-                    m_and_n, moved, end_nul
-                ));
+                let out_p = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = alloca i64\n", out_p));
                 let ok = ctx.fresh_tmp();
                 out.push_str(&format!(
-                    "  {} = and i1 {}, {}\n",
-                    ok, m_and_n, nonempty
+                    "  {} = call i1 @intent_parse_i64(i8* {}, i64* {})\n",
+                    ok, s, out_p
                 ));
+                let v = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = load i64, i64* {}\n", v, out_p));
                 let some_lbl = ctx.fresh_label("pi_some");
                 let none_lbl = ctx.fresh_label("pi_none");
                 let done = ctx.fresh_label("pi_done");
@@ -27607,6 +27596,36 @@ fn ck_binop(dest: &str, ir_op: &str, a: &str, b: &str) -> String {
 }
 
 pub(crate) fn emit_intent_i64_math_definitions(out: &mut String) {
+    // 2026-12-26: parse_int's checked decimal parser. Accepts what strtoll
+    // base 10 does (leading whitespace, optional sign, digits, nothing
+    // after); returns false on no digits, trailing bytes or overflow.
+    // Accumulates negatively so i64::MIN fits.
+    out.push_str(
+        "define internal i1 @intent_parse_i64(i8* %s, i64* %out) {\n\
+         entry:\n  br label %ws\n\
+         ws:\n  %p = phi i8* [ %s, %entry ], [ %pn, %wsk ]\n  %c = load i8, i8* %p\n  \
+         %sp = icmp eq i8 %c, 32\n  %c9 = sub i8 %c, 9\n  %ctl = icmp ult i8 %c9, 5\n  %w = or i1 %sp, %ctl\n  \
+         br i1 %w, label %wsk, label %sgn\n\
+         wsk:\n  %pn = getelementptr i8, i8* %p, i64 1\n  br label %ws\n\
+         sgn:\n  %neg = icmp eq i8 %c, 45\n  %pos = icmp eq i8 %c, 43\n  %has = or i1 %neg, %pos\n  \
+         %pa = getelementptr i8, i8* %p, i64 1\n  %p1 = select i1 %has, i8* %pa, i8* %p\n  \
+         %c0 = load i8, i8* %p1\n  %d0 = sub i8 %c0, 48\n  %isd0 = icmp ult i8 %d0, 10\n  \
+         br i1 %isd0, label %loop, label %fail\n\
+         loop:\n  %q = phi i8* [ %p1, %sgn ], [ %qn, %cont ]\n  %acc = phi i64 [ 0, %sgn ], [ %acc2, %cont ]\n  \
+         %ch = load i8, i8* %q\n  %d8 = sub i8 %ch, 48\n  %isd = icmp ult i8 %d8, 10\n  \
+         br i1 %isd, label %step, label %end\n\
+         step:\n  %d = zext i8 %d8 to i64\n  \
+         %m = call {i64, i1} @llvm.smul.with.overflow.i64(i64 %acc, i64 10)\n  %mv = extractvalue {i64, i1} %m, 0\n  %mo = extractvalue {i64, i1} %m, 1\n  \
+         %sb = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 %mv, i64 %d)\n  %sv = extractvalue {i64, i1} %sb, 0\n  %so = extractvalue {i64, i1} %sb, 1\n  \
+         %ov = or i1 %mo, %so\n  br i1 %ov, label %fail, label %cont\n\
+         cont:\n  %acc2 = add i64 %sv, 0\n  %qn = getelementptr i8, i8* %q, i64 1\n  br label %loop\n\
+         end:\n  %tail = icmp eq i8 %ch, 0\n  br i1 %tail, label %fin, label %fail\n\
+         fin:\n  br i1 %neg, label %store_neg, label %posv\n\
+         posv:\n  %ismin = icmp eq i64 %acc, -9223372036854775808\n  br i1 %ismin, label %fail, label %store_pos\n\
+         store_pos:\n  %pv = sub i64 0, %acc\n  store i64 %pv, i64* %out\n  ret i1 true\n\
+         store_neg:\n  store i64 %acc, i64* %out\n  ret i1 true\n\
+         fail:\n  store i64 0, i64* %out\n  ret i1 false\n}\n\n",
+    );
     // i64 abs via select.
     // gcd(a, b): Euclidean iteration after absolutizing both.
     out.push_str("define i64 @intent_i64_gcd(i64 %a, i64 %b) {\n");

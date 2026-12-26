@@ -320,6 +320,21 @@ Output (both backends): `10`.
 > `rate` at the call instead, and this program printed `200`. A closure
 > passed to another function already behaved correctly.
 
+Each closure value also gets its own copy: two closures made by the same
+`fn(...)` expression (in a loop, or by calling a factory twice) do not share
+captures. With `fn mk(k: i64) -> Closure(i64) -> i64 { let f = fn(x: i64)
+-> i64 { return x + k; }; return f; }`, `mk(10)(1)` is `11` and `mk(20)(1)`
+is `21` even while both closures are alive. (Before 2026-12-26 the second
+overwrote the first, and both gave `21`.)
+
+Where that copy lives: a closure that only gets called -- directly, or by
+a function you pass it to that just calls it -- keeps its captures on the
+stack of the scope that made it, gone when the scope ends. A closure that
+leaves its scope (returned, stored in a struct or `Vec`, assigned to
+another variable) keeps them on the heap for the rest of the program,
+because a closure value can be copied freely and nothing tracks the last
+copy.
+
 Every example so far captured a value that never changed after the
 closure was created. Capturing **by reference** (`[ref name]`) is
 different: because the closure holds a reference to the ORIGINAL

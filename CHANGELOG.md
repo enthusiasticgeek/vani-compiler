@@ -50,6 +50,34 @@
 
 ### Fixed
 
+- `t.a[i] = v;` (one element of an array or Vec field, also through a
+  `mut ref` parameter) parses and works; it was a parse error.
+- C backend: a tuple holding a Vec (`fn f() -> (Vec<i64>, OwnedStr)`)
+  failed to compile ("unknown type name 'intent_vec_int64_t'"): the tuple
+  typedef was emitted before the Vec typedef it embeds.
+- Indexing a `static` (which is the address of its storage) now says so
+  and points at `addr_view` / `addr_slice`, instead of only "non-array
+  type i64".
+- Closures made at the same `fn(...)` expression shared one environment
+  slot on both backends, so a second closure overwrote the first's
+  captures (`let a = mk(10); let b = mk(20); a(1)` gave 21). Each closure
+  value now gets its own environment. An affine closure (it owns a Vec or
+  other non-Copy capture) frees it after its one call, including when it
+  is called through another function's parameter (that block used to
+  leak). A Copy-only closure that stays in its scope (it is only called,
+  or passed to a function that only calls it) keeps its environment in a
+  stack local that ends with the scope; one that escapes (returned,
+  stored, aliased) keeps a heap environment for the program's lifetime,
+  since closure values are freely copied.
+- Matching on a temporary leaked its heap payload: `let n = match f() {..}`,
+  `return match f()`, `print match f()`, `if let P = f() {..}`, and a
+  temporary method receiver `f().m()`. The temporary is now bound to a
+  hidden local, so its scope-exit drop runs (only for calls to functions
+  returning an owned, non-reference value).
+- `return box(a)` from a `-> Box<dyn I>` function and `xs.push(box(a))`
+  into a `Vec<Box<dyn I>>` coerce like `let b: Box<dyn I> = box(a);` does.
+- `parse_int` returns `None` for out-of-range input. It used `strtoll`,
+  which saturated `"9223372036854775808"` to `Some(i64::MAX)`.
 - Closures: calling a closure directly by name passed the captured
   variables' values at the call, not at creation. `let k = 5; let f =
   ..k..; k = 100; f(1)` saw 100, and a shadowing `let k` in between was

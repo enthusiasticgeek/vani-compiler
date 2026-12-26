@@ -242,6 +242,11 @@ let _ = atomic_compare_exchange(ref counter, 0, 1);
   `Mutex<f64>` for floating-point accumulation.
 - All operations are sequentially consistent (`seq_cst`) -- no
   weaker memory orderings in v1.
+- `atomic_fetch_add` **wraps** on overflow (two's complement, like the
+  hardware instruction and Rust's atomics): `i64::MAX + 1` becomes
+  `i64::MIN`, with no trap. That suits counters and sequence numbers;
+  if wrapping would be a bug in your program, check the returned old
+  value or use a `Mutex<i64>` with ordinary checked arithmetic.
 - Best for hot counters, flags, and single-cell lock-free
   publication.
 

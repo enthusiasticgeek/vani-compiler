@@ -2841,6 +2841,7 @@ fn find_returned_affine_closure_var(stmts: &[Stmt]) -> Option<String> {
 /// (capture-by-value moves; capture-by-ref produces second-
 /// class closures).
 fn lambda_lift_program(program: &mut Program) {
+    set_owned_returning_fns(program);
     // Round 42 fix (2026-08-29): a preliminary, minimal version of
     // the non-Copy struct/enum registration fixed-point loop that
     // runs much later in `check_program` (search "Pre-pass: register
@@ -2980,6 +2981,7 @@ fn lambda_lift_program(program: &mut Program) {
             > = std::collections::HashMap::new();
             let mut new_body =
                 std::mem::take(&mut program.methods_blocks[mb_idx].methods[m_idx].body);
+            hoist_match_temporaries(&mut new_body);
             lift_closures_in_block(
                 &mut new_body,
                 &mut env,
@@ -3015,6 +3017,7 @@ fn lambda_lift_program(program: &mut Program) {
             > = std::collections::HashMap::new();
             let mut new_body =
                 std::mem::take(&mut program.impls[i_idx].methods[m_idx].body);
+            hoist_match_temporaries(&mut new_body);
             lift_closures_in_block(
                 &mut new_body,
                 &mut env,
@@ -3073,6 +3076,7 @@ fn lambda_lift_program(program: &mut Program) {
         let mut closure_handles: std::collections::HashMap<String, (String, Vec<String>, Vec<String>)> =
             std::collections::HashMap::new();
         let mut new_body = std::mem::take(&mut f.body);
+            hoist_match_temporaries(&mut new_body);
         lift_closures_in_block(
             &mut new_body,
             &mut env,
@@ -3109,6 +3113,232 @@ fn lambda_lift_program(program: &mut Program) {
     program.structs.extend(hoisted_structs);
 }
 
+/// 2026-12-26: `let n = match f() { Some(s) then .., .. };` (also as a
+/// `return` / `print` value, and `if let P = f() { .. }`) matched on a
+/// temporary that nothing owned, so its heap payload -- a bound `s`, or
+/// the whole value under `_` -- was never freed. Matching a named binding
+/// was already correct (the binding is dropped at scope exit), so give the
+/// temporary a name first: `let __intent_scr_N = f(); let n = match
+/// __intent_scr_N { .. };`. Only call scrutinees are hoisted (a field
+/// access would become a move), and only where the match is the whole
+/// value, so no evaluation order changes.
+/// 2026-12-26: does closure binding `name` stay inside its scope? True
+/// only when every later use of it in `rest` is either a direct call
+/// `name(..)` (rewritten to the hoisted fn, no value use) or a direct
+/// argument of a call that only invokes it: a closure-taking builtin, or
+/// a user function whose matching parameter is itself only ever called in
+/// that function's body. Any other use -- returned, stored, aliased,
+/// captured by another closure, passed to anything else -- counts as an
+/// escape. Implemented as "allowed uses found by a structural walk ==
+/// all `Var(name)` occurrences in the statements' Debug form", so a use in
+/// any expression shape the walk does not know is an escape by default.
+fn closure_binding_stays_local(
+    name: &str,
+    rest: &[crate::ast::Stmt],
+    fns: &std::collections::HashMap<String, crate::ast::Function>,
+) -> bool {
+    use crate::ast::{Expr, ExprKind, PrintItem, Stmt};
+    const IMMEDIATE_HOFS: &[&str] = &[
+        "vec_map", "vec_filter", "vec_fold", "vec_count_if", "vec_position",
+        "vec_max_by", "vec_min_by", "vec_zip_with", "vec_take_while",
+        "vec_drop_while", "vec_map_fold", "vec_filter_fold", "vec_map_filter",
+        "vec_map_filter_fold", "sort_by", "option_map", "option_filter",
+        "option_and_then",
+    ];
+    let needle = format!("Var({:?})", name);
+    let total: usize = rest.iter().map(|s| format!("{:?}", s).matches(&needle).count()).sum();
+    if total == 0 {
+        return true;
+    }
+    fn param_only_called(f: &crate::ast::Function, idx: usize) -> bool {
+        let Some(p) = f.params.get(idx) else { return false };
+        if !matches!(p.ty, crate::ast::Type::Closure(..)) {
+            return false;
+        }
+        let needle = format!("Var({:?})", p.name);
+        f.body.iter().all(|s| !format!("{:?}", s).contains(&needle))
+    }
+    fn walk(e: &Expr, name: &str, fns: &std::collections::HashMap<String, crate::ast::Function>, n: &mut usize) {
+        match &e.kind {
+            ExprKind::Call { name: callee, args, .. } => {
+                for (i, a) in args.iter().enumerate() {
+                    if matches!(&a.kind, ExprKind::Var(v) if v == name) {
+                        let ok = IMMEDIATE_HOFS.contains(&callee.as_str())
+                            || fns.get(callee).map(|f| param_only_called(f, i)).unwrap_or(false);
+                        if ok {
+                            *n += 1;
+                        }
+                    } else {
+                        walk(a, name, fns, n);
+                    }
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                walk(left, name, fns, n);
+                walk(right, name, fns, n);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => walk(expr, name, fns, n),
+            _ => {}
+        }
+    }
+    fn walk_stmts(ss: &[Stmt], name: &str, fns: &std::collections::HashMap<String, crate::ast::Function>, n: &mut usize) {
+        for s in ss {
+            match s {
+                Stmt::Let { expr, .. } | Stmt::Return { expr, .. } | Stmt::Assign { expr, .. } => walk(expr, name, fns, n),
+                Stmt::Print { items, .. } | Stmt::EPrint { items, .. } => {
+                    for it in items {
+                        if let PrintItem::Expr(e, _) = it {
+                            walk(e, name, fns, n);
+                        }
+                    }
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    walk(cond, name, fns, n);
+                    walk_stmts(then_body, name, fns, n);
+                    walk_stmts(else_body, name, fns, n);
+                }
+                Stmt::While { cond, body, .. } => {
+                    walk(cond, name, fns, n);
+                    walk_stmts(body, name, fns, n);
+                }
+                Stmt::For { body, .. } | Stmt::ForIter { body, .. } => walk_stmts(body, name, fns, n),
+                _ => {}
+            }
+        }
+    }
+    let mut allowed = 0usize;
+    walk_stmts(rest, name, fns, &mut allowed);
+    allowed == total
+}
+
+static MATCH_SCRUTINEE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// User functions whose return type owns heap data and is not a
+    /// reference (set per program before the hoist pass runs). Only calls
+    /// to these are hoisted: a reference-returning call bound to a `let`
+    /// would keep its source borrowed for the rest of the scope.
+    static OWNED_RETURNING_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+thread_local! {
+    /// The program's functions by name, for `closure_binding_stays_local`.
+    static LIFT_FNS: std::cell::RefCell<std::collections::HashMap<String, crate::ast::Function>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn set_owned_returning_fns(program: &crate::ast::Program) {
+    LIFT_FNS.with(|m| {
+        *m.borrow_mut() = program.functions.iter().map(|f| (f.name.clone(), f.clone())).collect();
+    });
+    fn owns_heap(t: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        match t {
+            T::Ref(_) | T::RefMut(_) => false,
+            T::Vec(_) | T::Box(_) | T::OwnedStr => true,
+            T::Struct(_) | T::Enum(_) => true,
+            T::Apply { .. } => true,
+            T::Tuple(ts) => ts.iter().any(owns_heap),
+            _ => false,
+        }
+    }
+    let names: std::collections::HashSet<String> = program
+        .functions
+        .iter()
+        .filter(|f| owns_heap(&f.return_type))
+        .map(|f| f.name.clone())
+        .collect();
+    OWNED_RETURNING_FNS.with(|s| *s.borrow_mut() = names);
+}
+
+fn hoist_match_temporaries(body: &mut Vec<crate::ast::Stmt>) {
+    use crate::ast::{Expr, ExprKind, PrintItem, Stmt};
+    fn is_temp_call(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call { name, .. } => OWNED_RETURNING_FNS.with(|s| s.borrow().contains(name)),
+            _ => false,
+        }
+    }
+    fn take_scrutinee(slot: &mut Expr, out: &mut Vec<Stmt>) {
+        let n = MATCH_SCRUTINEE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("__intent_scr_{}", n);
+        let span = slot.span;
+        let call = std::mem::replace(slot, Expr { kind: ExprKind::Var(name.clone()), span });
+        out.push(Stmt::Let { name, annotation: None, expr: call, span });
+    }
+    // No side effects and no calls: evaluating the hoisted call before
+    // this operand cannot change what either one sees.
+    fn is_pure(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Var(_) => true,
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => is_pure(expr),
+            ExprKind::Binary { left, right, .. } => is_pure(left) && is_pure(right),
+            _ => false,
+        }
+    }
+    fn hoist_value(e: &mut Expr, out: &mut Vec<Stmt>) {
+        match &mut e.kind {
+            ExprKind::Match { scrutinee, .. } => {
+                if is_temp_call(scrutinee) {
+                    take_scrutinee(scrutinee, out);
+                }
+            }
+            // `mk(5).val()`: the receiver temporary had no owner either.
+            ExprKind::MethodCall { receiver, .. } => {
+                if is_temp_call(receiver) {
+                    take_scrutinee(receiver, out);
+                } else {
+                    hoist_value(receiver, out);
+                }
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => hoist_value(expr, out),
+            ExprKind::Binary { left, right, .. } => {
+                if is_pure(left) {
+                    hoist_value(right, out);
+                } else if is_pure(right) {
+                    hoist_value(left, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let old = std::mem::take(body);
+    for mut stmt in old {
+        let mut pre: Vec<Stmt> = Vec::new();
+        match &mut stmt {
+            Stmt::Let { expr, .. } | Stmt::Return { expr, .. } | Stmt::Assign { expr, .. } => hoist_value(expr, &mut pre),
+            Stmt::Print { items, .. } | Stmt::EPrint { items, .. } => {
+                for it in items.iter_mut() {
+                    if let PrintItem::Expr(e, _) = it {
+                        hoist_value(e, &mut pre);
+                    }
+                }
+            }
+            Stmt::IfLet { scrutinee, then_body, else_body, .. } => {
+                if is_temp_call(scrutinee) {
+                    take_scrutinee(scrutinee, &mut pre);
+                }
+                hoist_match_temporaries(then_body);
+                hoist_match_temporaries(else_body);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                hoist_match_temporaries(then_body);
+                hoist_match_temporaries(else_body);
+            }
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForIter { body, .. }
+            | Stmt::UnsafeBlock { body, .. }
+            | Stmt::WhileLet { body, .. } => hoist_match_temporaries(body),
+            _ => {}
+        }
+        body.extend(pre);
+        body.push(stmt);
+    }
+}
+
+
 /// Closure #314 helper: walk an anon fn body, return the
 /// ordered list of free var names that are captured from the
 /// enclosing fn's environment. Captures must be in `env`
@@ -3141,7 +3371,8 @@ fn lift_closures_in_block(
     closure_handles: &mut std::collections::HashMap<String, (String, Vec<String>, Vec<String>)>,
 ) {
     let mut new_body: Vec<crate::ast::Stmt> = Vec::with_capacity(body.len());
-    for mut stmt in body.drain(..) {
+    let block_snapshot: Vec<crate::ast::Stmt> = body.clone();
+    for (stmt_idx, mut stmt) in body.drain(..).enumerate() {
         // First, try to recognize the closure-Let pattern. Match
         // on a clone-free destructure of the Let so we can move
         // the inner AnonFn parts out when we lift.
@@ -3384,6 +3615,65 @@ fn lift_closures_in_block(
                             closure_arg_types,
                             Box::new(closure_ret),
                         );
+                        // 2026-12-26: a Copy-only closure (no `[ref ..]`
+                        // captures) that provably stays in its scope keeps
+                        // its environment in a hidden stack local instead
+                        // of a heap block nothing would ever free:
+                        //   let __intent_envval_N: __anon_env_N = __anon_env_N { caps };
+                        //   let g = __intent_make_closure_at_N(ref_addr(ref __intent_envval_N));
+                        // The local lives exactly as long as `g`'s scope.
+                        let all_copy = capture_names_only.iter().all(|c| env.get(c).map(|t| t.is_copy()).unwrap_or(false));
+                        // `[ref x]` captures are fine too: the env field
+                        // is a `ref`, and a local closure cannot outlive x.
+                        let all_copy = capture_names_only.iter().all(|c| ref_captures_clone.contains(c) || env.get(c).map(|t| t.is_copy()).unwrap_or(false));
+                        let stays_local = all_copy
+                            && LIFT_FNS.with(|m| closure_binding_stays_local(&bind_name, &block_snapshot[stmt_idx + 1..], &m.borrow()));
+                        let magic_call = if stays_local {
+                            let env_local = format!("__intent_envval_{}", closure_id);
+                            let fields: Vec<(String, crate::ast::Expr)> = capture_names_only.iter()
+                                .map(|c| {
+                                    let v = crate::ast::Expr { kind: crate::ast::ExprKind::Var(c.clone()), span: *fn_span };
+                                    let e = if ref_captures_clone.contains(c) {
+                                        crate::ast::Expr { kind: crate::ast::ExprKind::Ref { inner: Box::new(v) }, span: *fn_span }
+                                    } else {
+                                        v
+                                    };
+                                    (c.clone(), e)
+                                })
+                                .collect();
+                            new_body.push(crate::ast::Stmt::Let {
+                                name: env_local.clone(),
+                                annotation: Some(crate::ast::Type::Struct(env_struct_name.clone())),
+                                expr: crate::ast::Expr {
+                                    kind: crate::ast::ExprKind::StructLit { type_name: env_struct_name.clone(), type_name_span: *fn_span, fields },
+                                    span: *fn_span,
+                                },
+                                span: *fn_span,
+                            });
+                            let addr = crate::ast::Expr {
+                                kind: crate::ast::ExprKind::Call {
+                                    name: "ref_addr".to_string(),
+                                    name_span: *fn_span,
+                                    args: vec![crate::ast::Expr {
+                                        kind: crate::ast::ExprKind::Ref {
+                                            inner: Box::new(crate::ast::Expr { kind: crate::ast::ExprKind::Var(env_local), span: *fn_span }),
+                                        },
+                                        span: *fn_span,
+                                    }],
+                                },
+                                span: *fn_span,
+                            };
+                            crate::ast::Expr {
+                                kind: crate::ast::ExprKind::Call {
+                                    name: format!("__intent_make_closure_at_{}", closure_id),
+                                    name_span: *fn_span,
+                                    args: vec![addr],
+                                },
+                                span: *fn_span,
+                            }
+                        } else {
+                            magic_call
+                        };
                         closure_replacement = Some(crate::ast::Stmt::Let {
                             name: bind_name.clone(),
                             annotation: Some(closure_ty),
@@ -15111,6 +15401,16 @@ fn check_one_stmt(
                 diagnostics,
             ) {
                 elaborated
+            } else if let Some(elaborated) = try_elaborate_box_to_dyn(
+                expr,
+                &function.return_type,
+                env,
+                signatures,
+                diagnostics,
+            ) {
+                // 2026-12-26: `return box(a);` from a `-> Box<dyn I>` fn,
+                // like `let b: Box<dyn I> = box(a);` already did.
+                elaborated
             } else {
                 let raw = check_expr(expr, env, signatures, diagnostics);
                 coerce_checked(
@@ -16106,9 +16406,15 @@ fn check_one_stmt(
                     return false;
                 }
                 other => {
+                    // 2026-12-26: say what a `static` is when one is indexed.
+                    let static_hint = if info.is_const && info.constant.is_none() && *other == Type::I64 {
+                        format!(" -- '{}' is a `static`, i.e. the address (i64) of its storage: write through a view, e.g. `let b: mut ref [u8] = addr_slice({}, LEN); b[i] = v;`", name, name)
+                    } else {
+                        String::new()
+                    };
                     diagnostics.push(Diagnostic::new(
                         *span,
-                        format!("'{}' has type {} which is not indexable for assignment", name, other),
+                        format!("'{}' has type {} which is not indexable for assignment{}", name, other, static_hint),
                     ).with_elaboration(crate::diagnostic_elaborations::builtin_wrong_arg_type()));
                     return false;
                 }
@@ -24955,7 +25261,15 @@ fn check_index(
             diagnostics.push(
                 Diagnostic::new(
                     array.span,
-                    format!("cannot index into non-array type {}", other),
+                    format!(
+                        "cannot index into non-array type {}{}",
+                        other,
+                        match &array.kind {
+                            ExprKind::Var(n) if matches!(env.lookup(n), Some(i) if i.is_const && i.constant.is_none()) && *other == Type::I64 =>
+                                format!(" -- '{}' is a `static`, i.e. the address (i64) of its storage: read it through a view, e.g. `addr_view({}, LEN)[i]` or `addr_slice({}, LEN)[i]`", n, n, n),
+                            _ => String::new(),
+                        }
+                    ),
                 )
                 .with_elaboration(
                     crate::diagnostic_elaborations::builtin_wrong_arg_type(),
@@ -27314,6 +27628,22 @@ fn check_call(
     // call synthesized by the lift pass when a captured anon-fn
     // appears in a value-binding position. Looks up the registry
     // entry and produces a TypedExpr of type `Closure(args, ret)`.
+    // `__intent_make_closure_at_<N>(addr)`: the same closure over an
+    // environment the caller already built at `addr` (a stack local).
+    if let Some(id) = name.strip_prefix("__intent_make_closure_at_") {
+        let base = format!("__intent_make_closure_{}", id);
+        let entry = crate::ast::CLOSURE_MAKE_REGISTRY.with(|r| r.borrow().get(&base).cloned());
+        if let Some((_t, _e, _caps, closure_args, closure_ret)) = entry {
+            let a = check_expr(&args[0], env, signatures, diagnostics);
+            let a = coerce_checked(a, &Type::I64, args[0].span, "closure environment address", diagnostics);
+            return CheckedExpr::new(
+                TypedExprKind::Call { name: name.to_string(), name_span, args: vec![a.expr] },
+                Type::Closure(closure_args, Box::new(closure_ret)),
+                None,
+                span,
+            );
+        }
+    }
     if name.starts_with("__intent_make_closure_") {
         let entry = crate::ast::CLOSURE_MAKE_REGISTRY.with(|r| {
             r.borrow().get(name).cloned()
@@ -30586,7 +30916,12 @@ fn check_push_builtin(
         }
     };
 
-    let value = check_expr(&args[1], env, signatures, diagnostics);
+    // 2026-12-26: `xs.push(box(a))` into a `Vec<Box<dyn I>>`, like the
+    // `let b: Box<dyn I> = box(a);` form.
+    let value = match try_elaborate_box_to_dyn(&args[1], &element_type, env, signatures, diagnostics) {
+        Some(v) => v,
+        None => check_expr(&args[1], env, signatures, diagnostics),
+    };
     let value = coerce_checked(
         value,
         &element_type,

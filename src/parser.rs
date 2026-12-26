@@ -3567,6 +3567,8 @@ impl Parser {
             self.parse_sov_verb_stmt(verb)
         } else if self.looks_like_assignment() {
             self.parse_assign_stmt()
+        } else if self.looks_like_field_index_assign() {
+            self.parse_field_index_assign_stmt()
         } else if self.looks_like_index_assign() {
             self.parse_index_assign_stmt()
         } else if self.looks_like_field_assign() {
@@ -4163,6 +4165,78 @@ impl Parser {
                 span: head_span.merge(field_span),
             };
         }
+    }
+
+    /// 2026-12-26: `NAME.FIELD[index] = value;` (an element of an array or
+    /// Vec field). Lookahead: Ident `.` Ident `[` .. matching `]` `=`.
+    fn looks_like_field_index_assign(&self) -> bool {
+        let t = |k: usize| self.tokens.get(self.pos + k).map(|t| &t.kind);
+        if !(matches!(t(0), Some(TokenKind::Ident(_)))
+            && matches!(t(1), Some(TokenKind::Dot))
+            && matches!(t(2), Some(TokenKind::Ident(_)))
+            && matches!(t(3), Some(TokenKind::LBracket)))
+        {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut k = 3;
+        loop {
+            match t(k) {
+                Some(TokenKind::LBracket) | Some(TokenKind::LParen) | Some(TokenKind::LBrace) => depth += 1,
+                Some(TokenKind::RBracket) | Some(TokenKind::RParen) | Some(TokenKind::RBrace) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(t(k + 1), Some(TokenKind::Equal));
+                    }
+                }
+                None | Some(TokenKind::Semicolon) => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    /// Desugars `t.f[i] = v;` to a block that evaluates `v` and `i` first
+    /// (they may read `t`), then writes through a `mut ref` to the field:
+    ///   { let __v = v; let __i = i; let __r = mut ref t.f; __r[__i] = __v; }
+    fn parse_field_index_assign_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let head_tok = self.expect_ident()?;
+        let head_span = head_tok.span;
+        let head = ident_text(head_tok);
+        self.expect_keyword("'.'", |k| matches!(k, TokenKind::Dot))?;
+        let field_tok = self.expect_ident()?;
+        let field_span = field_tok.span;
+        let field = ident_text(field_tok);
+        self.expect_keyword("'['", |k| matches!(k, TokenKind::LBracket))?;
+        let index = self.parse_expr()?;
+        self.expect_keyword("']'", |k| matches!(k, TokenKind::RBracket))?;
+        self.expect_keyword("'='", |k| matches!(k, TokenKind::Equal))?;
+        let value = self.parse_expr()?;
+        let semi = self.expect_keyword("';'", |k| matches!(k, TokenKind::Semicolon))?;
+        let span = head_span.merge(semi.span);
+        let n = head_span.start;
+        let (vn, inm, rn) = (format!("__intent_fv_{}", n), format!("__intent_fi_{}", n), format!("__intent_fr_{}", n));
+        let var = |s: &str| Expr { kind: ExprKind::Var(s.to_string()), span };
+        let stmts = vec![
+            Stmt::Let { name: vn.clone(), annotation: None, expr: value, span },
+            Stmt::Let { name: inm.clone(), annotation: None, expr: index, span },
+            Stmt::Let {
+                name: rn.clone(),
+                annotation: None,
+                expr: Expr {
+                    kind: ExprKind::RefMut {
+                        inner: Box::new(Expr {
+                            kind: ExprKind::FieldAccess { object: Box::new(var(&head)), field },
+                            span: head_span.merge(field_span),
+                        }),
+                    },
+                    span,
+                },
+                span,
+            },
+            Stmt::IndexAssign { name: rn, index: var(&inm), field_path: Vec::new(), value: var(&vn), span },
+        ];
+        Ok(Stmt::If { cond: Expr { kind: ExprKind::Bool(true), span }, then_body: stmts, else_body: Vec::new(), span })
     }
 
     fn looks_like_index_assign(&self) -> bool {

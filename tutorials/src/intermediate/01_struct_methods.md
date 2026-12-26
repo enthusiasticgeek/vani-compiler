@@ -76,6 +76,11 @@ translated.y = -1
 - **Methods on values**: methods that take `self: Point` get a
   *copy* of the struct. Returning a modified copy (like
   `translated`) is the immutable-update pattern.
+- **Writing one element of an array or `Vec` field**: `t.a[i] = v;`
+  (one field level). It is bounds-checked like any index, and works
+  through a `mut ref` parameter too (`fn set0(t: mut ref S, v: i64) {
+  t.a[0] = v; }`). Before 2026-12-26 this did not parse; you had to copy
+  the field out, change it, and assign it back.
 
 ## What the compiler catches
 

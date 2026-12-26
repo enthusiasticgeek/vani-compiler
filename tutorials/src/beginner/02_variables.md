@@ -109,6 +109,9 @@ either = true
   it isn't even identical between the two backends for scientific
   notation. See [Beginner 6 -- Strings](06_strings.md#string-builtins-reference)
   for the full caveats and the `f64_to_str_fixed` workaround.
+  To see every digit, give a precision: with `let x: f64 = 0.1 + 0.2;`,
+  `print x;` shows `0.3` but `print x:.17;` shows `0.30000000000000004`
+  (17 significant digits always round-trip an `f64`).
 
 ### A closer look: integer division truncates
 

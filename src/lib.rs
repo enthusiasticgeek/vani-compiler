@@ -8054,13 +8054,12 @@ mod tests {
         let c = compile_to_c(source).expect("emits C");
         // The desugar lifts the if-chain into a `__match_str_result_<n>`
         // binding and drops the `__match_str_<n>` temp.
+        // 2026-12-26: the temporary is bound to a hidden `__intent_scr_N`
+        // local first (hoist_match_temporaries), whose scope-exit drop
+        // frees it.
         assert!(
-            c.contains("__match_str_result_"),
-            "expected result-wrap let, got:\n{c}"
-        );
-        assert!(
-            c.contains("free((void*)v___match_str_"),
-            "expected free of match-str temp, got:\n{c}"
+            c.contains("v___intent_scr_") && c.contains("free((void*)v___intent_scr_"),
+            "expected the match temp to be bound and freed, got:\n{c}"
         );
     }
 
@@ -13839,9 +13838,10 @@ mod tests {
             }
         "#;
         let c = compile_to_c(source).expect("C backend emits a program");
+        // 2026-12-26: freed in the trampoline now, not after the call.
         assert!(
-            c.contains("__env_sv_discard") && c.contains("free((void*)(uintptr_t)__env_sv_discard)"),
-            "expected the discarded closure call to free its env struct:\n{}",
+            c.contains("__env_sv_discard") && c.contains("free(env);"),
+            "expected the discarded closure call's env struct to be freed:\n{}",
             c
         );
     }
@@ -32123,7 +32123,8 @@ fn main() -> i64 {
         "#;
         let c = compile_to_c(source).expect("string builtins must compile");
         assert!(
-            c.contains("strstr(") && c.contains("strncmp(") && c.contains("strtoll("),
+            // parse_int uses vani's own checked parser since 2026-12-26.
+            c.contains("strstr(") && c.contains("strncmp(") && c.contains("__pi_neg"),
             "C output must call libc primitives; got:\n{}",
             c
         );
@@ -63488,9 +63489,11 @@ fn main() -> i64 { return run(); }
             c.contains("v_f.env = 0;"),
             "affine closure call must null the binding's env field"
         );
+        // 2026-12-26: the env block is freed inside the trampoline (every
+        // call path goes through it, including calls through a parameter).
         assert!(
-            c.contains("free((void*)(uintptr_t)__env_sv_"),
-            "affine closure call must free the heap env struct after the call"
+            c.contains("free(env);"),
+            "affine closure trampoline must free the heap env struct"
         );
     }
 

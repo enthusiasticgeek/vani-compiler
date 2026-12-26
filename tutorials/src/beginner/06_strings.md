@@ -462,13 +462,13 @@ vāṇī ships a rich set of string builtins.
 | `str_split(s, sep)` | `Str, Str -> Vec<OwnedStr>` | split on separator |
 | `str_join(v, sep)` | `ref Vec<OwnedStr>, Str -> OwnedStr` | join with separator |
 | `str_index_of(s, sub)` | `Str, Str -> Option<i64>` | index of first occurrence, `Option.None` if absent |
-| `substring(s, start, len)` | `Str, i64, i64 -> OwnedStr` | extract slice |
+| `substring(s, start, len)` | `Str, i64, i64 -> OwnedStr` | up to `len` bytes starting at `start`. Out-of-range values are clamped, not trapped: a negative `start` counts as 0, a `start` past the end or a `len` of 0 or less gives `""`, and a `len` past the end stops at the end (`substring("hello", 3, 99)` is `"lo"`) |
 | `str_repeat(s, n)` | `Str, i64 -> OwnedStr` | repeat N times |
 | `str_pad_left(s, n, c)` | `Str, i64, Str -> OwnedStr` | left-pad to width N |
 | `str_pad_right(s, n, c)` | `Str, i64, Str -> OwnedStr` | right-pad to width N |
 | `str_reverse(s)` | `Str -> OwnedStr` | reverse the characters |
 | `str_lines(s)` | `Str -> Vec<OwnedStr>` | split on newlines |
-| `parse_int(s)` | `Str -> Option<i64>` | parse decimal integer |
+| `parse_int(s)` | `Str -> Option<i64>` | parse a decimal integer: optional leading whitespace and sign, then digits and nothing else. `None` for anything else, including a value outside `i64` ("9223372036854775808") |
 | `i64_to_str(n)` | `i64 -> OwnedStr` | integer to string |
 | `f64_to_str(n)` | `f64 -> OwnedStr` | float to string, compact (`%g`) -- trailing zeros stripped |
 | `f64_to_str_fixed(n, decimals)` | `f64, i64 -> OwnedStr` | float to string with exactly `decimals` digits after the point, zero-padded -- the Rust `{:.N}` / C `printf("%.*f", ...)` equivalent |

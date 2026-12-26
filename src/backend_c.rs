@@ -487,10 +487,22 @@ pub fn emit_c(program: &TypedProgram) -> String {
             }
         }
     }
-    let (tuple_shapes_early, tuple_shapes_late): (Vec<Vec<Type>>, Vec<Vec<Type>>) = tuple_shapes
+    // 2026-12-26: a tuple holding a Vec or Box (e.g. `(Vec<i64>, OwnedStr)`)
+    // must also wait: its bundle names the Vec typedef, which the early
+    // Vec-bundle pass below emits (the C build failed with "unknown type
+    // name 'intent_vec_int64_t'"). The late tuple pass runs after it.
+    fn holds_vec_or_box(ty: &Type) -> bool {
+        match ty {
+            Type::Vec(_) | Type::Box(_) => true,
+            Type::Tuple(es) => es.iter().any(holds_vec_or_box),
+            Type::Array { element, .. } => holds_vec_or_box(element),
+            _ => false,
+        }
+    }
+    let (tuple_shapes_early, _tuple_shapes_late): (Vec<Vec<Type>>, Vec<Vec<Type>>) = tuple_shapes
         .iter()
         .cloned()
-        .partition(|shape| !tuple_shape_needs_full_struct_def(shape));
+        .partition(|shape| !tuple_shape_needs_full_struct_def(shape) && !shape.iter().any(holds_vec_or_box));
     let mut emitted_tuple_bundles: BTreeSet<String> = BTreeSet::new();
     for shape in &tuple_shapes_early {
         emit_tuple_bundle(shape, &mut body);
@@ -537,6 +549,20 @@ pub fn emit_c(program: &TypedProgram) -> String {
         }
         emit_vec_bundle(element, &mut body);
         emitted_vec_bundles.insert(element_tag(element));
+    }
+    // 2026-12-26: Vecs held inside a tuple (`(Vec<i64>, OwnedStr)`): the
+    // late tuple pass names their typedef, so emit those bundles here too.
+    for shape in &tuple_shapes {
+        for elem in shape {
+            if let Type::Vec(inner) = elem {
+                let tag = element_tag(inner);
+                if emitted_vec_bundles.contains(&tag) || vec_element_has_user_struct(inner) {
+                    continue;
+                }
+                emit_vec_bundle(inner, &mut body);
+                emitted_vec_bundles.insert(tag);
+            }
+        }
     }
     if !struct_field_vec_elements.is_empty() {
         // Newline trigger preserved for the case where ALL Vec
@@ -1173,9 +1199,25 @@ pub fn emit_c(program: &TypedProgram) -> String {
         // restriction: the closure-binding's lifetime is the
         // enclosing fn's stack frame; passing it OUT of the fn
         // (return value / global / heap struct field) is undefined.
+        let mut at_ctors: Vec<String> = Vec::new();
         for (magic_name, (hoist_name, env_struct_name, capture_types, args, ret)) in &entries {
             let sname = closure_c_struct_name(args, ret);
             let trampoline_name = format!("{}__trampoline", hoist_name);
+            // 2026-12-26: `_at` constructor -- the environment is a stack
+            // local the caller built (a non-escaping Copy-only closure).
+            if let Some(id) = magic_name.strip_prefix("__intent_make_closure_") {
+                at_ctors.push(format!(
+                    "static inline {sname} fn___intent_make_closure_at_{id}(uint64_t addr) {{\n\
+                     \x20 {sname} __c;\n\
+                     \x20 __c.env = addr;\n\
+                     \x20 __c.call = &{tn};\n\
+                     \x20 return __c;\n\
+                     }}\n\n",
+                    sname = sname,
+                    id = id,
+                    tn = trampoline_name,
+                ));
+            }
             // Capture-arg-list for the trampoline body call:
             // env->cap_N for each capture, then the trampoline's
             // own args.
@@ -1192,8 +1234,15 @@ pub fn emit_c(program: &TypedProgram) -> String {
             } else {
                 (0..capture_types.len()).map(|i| format!("c{}", i)).collect()
             };
+            // 2026-12-26: an affine closure (it owns a non-Copy capture)
+            // is called at most once and the call consumes the captures,
+            // so the trampoline frees the heap env block after copying
+            // the fields out. Every call path goes through here, including
+            // a closure passed to another function and called through its
+            // parameter, which used to leak the block.
+            let affine = crate::ast::CLOSURE_AFF_ENV_SET.with(|r| r.borrow().contains(env_struct_name.as_str()));
             for cname in &capture_names {
-                call_args.push(format!("env->{}", cname));
+                call_args.push(if affine { format!("__e.{}", cname) } else { format!("env->{}", cname) });
             }
             // Trampoline param names: y0, y1, ...
             let mut tramp_params: Vec<String> = vec!["uint64_t env_addr".to_string()];
@@ -1207,11 +1256,18 @@ pub fn emit_c(program: &TypedProgram) -> String {
             call_args.extend(tramp_call_extra);
             let env_c = struct_c_name(env_struct_name);
             let ret_c = c_type_name(ret);
+            let free_env = if affine {
+                format!("  {env_c} __e = *env;\n  free(env);\n", env_c = env_c)
+            } else {
+                String::new()
+            };
             body.push_str(&format!(
                 "static {ret_c} {tn}({tp}) {{\n\
                  \x20 {env_c}* env = ({env_c}*)(uintptr_t)env_addr;\n\
+                 {free_env}\
                  \x20 return fn_{hn}({args});\n\
                  }}\n",
+                free_env = free_env,
                 ret_c = ret_c,
                 tn = trampoline_name,
                 tp = tramp_params.join(", "),
@@ -1265,12 +1321,18 @@ pub fn emit_c(program: &TypedProgram) -> String {
                     tn = trampoline_name,
                 ));
             } else {
+                // 2026-12-26: a fresh heap env per closure value (was one
+                // `static __thread` slot per creation site, so two live
+                // closures from the same site shared their captures). A
+                // Copy-only closure is freely copyable, so nothing owns the
+                // block: it is kept for the program's lifetime.
                 body.push_str(&format!(
                     "static inline {sname} {ctor}({params}) {{\n\
-                     \x20 static __thread {env_c} __env_slot;\n\
-                     \x20 __env_slot = ({env_c}){{ {inits} }};\n\
+                     \x20 {env_c}* __env_slot = ({env_c}*)malloc(sizeof({env_c}));\n\
+                     \x20 if (!__env_slot) abort();\n\
+                     \x20 *__env_slot = ({env_c}){{ {inits} }};\n\
                      \x20 {sname} __c;\n\
-                     \x20 __c.env = (uint64_t)(uintptr_t)&__env_slot;\n\
+                     \x20 __c.env = (uint64_t)(uintptr_t)__env_slot;\n\
                      \x20 __c.call = &{tn};\n\
                      \x20 return __c;\n\
                      }}\n\n",
@@ -1282,6 +1344,9 @@ pub fn emit_c(program: &TypedProgram) -> String {
                     tn = trampoline_name,
                 ));
             }
+        }
+        for c in &at_ctors {
+            body.push_str(c);
         }
     }
     // Emit a per-name C struct typedef for each payloaded
@@ -14070,8 +14135,7 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                             out.push_str(&format!(
                                 "  uint64_t __env_sv_{uid} = {cv}.env;\n\
                                  \x20 {cv}.env = 0;\n\
-                                 \x20 {tyc} {res} = {cv}.call({args});\n\
-                                 \x20 free((void*)(uintptr_t)__env_sv_{uid});\n",
+                                 \x20 {tyc} {res} = {cv}.call({args});\n",
                                 uid = uid,
                                 cv = cv,
                                 tyc = ty_c,
@@ -14869,8 +14933,7 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                             out.push_str(&format!(
                                 "  {{\n    uint64_t __env_sv_discard = {cv}.env;\n\
                                  \x20   {cv}.env = 0;\n\
-                                 \x20   (void)({cv}.call({args}));\n\
-                                 \x20   free((void*)(uintptr_t)__env_sv_discard);\n  }}\n",
+                                 \x20   (void)({cv}.call({args}));\n  }}\n",
                                 cv = cv,
                                 args = all_args.join(", "),
                             ));
@@ -19936,8 +19999,19 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                 _ => unreachable!("parse_int must return Type::Enum(Option__i64)"),
             };
             let opt_c = enum_c_name(&opt_name);
+            // 2026-12-26: own checked parser instead of strtoll, which
+            // saturates: "9223372036854775808" gave Some(i64::MAX). Same
+            // accepted forms as strtoll base 10 (leading whitespace, an
+            // optional sign, digits, nothing after); out of range is None.
+            // Accumulates negatively so i64::MIN parses.
             format!(
-                "({{ const char* __pi_s = ({s}); char* __pi_end = (char*)0; long long __pi_v = strtoll(__pi_s, &__pi_end, 10); {opt} __pi_r; if (__pi_end != __pi_s && *__pi_end == 0 && *__pi_s != 0) {{ __pi_r.tag = 0; __pi_r.payload = (int64_t)__pi_v; }} else {{ __pi_r.tag = 1; __pi_r.payload = 0; }} __pi_r; }})",
+                "({{ const char* __pi_p = ({s}); {opt} __pi_r; __pi_r.tag = 1; __pi_r.payload = 0; \
+                 while (*__pi_p == ' ' || (*__pi_p >= 9 && *__pi_p <= 13)) __pi_p++; \
+                 int __pi_neg = (*__pi_p == '-'); if (*__pi_p == '-' || *__pi_p == '+') __pi_p++; \
+                 if (*__pi_p >= '0' && *__pi_p <= '9') {{ int64_t __pi_a = 0; int __pi_bad = 0; \
+                 while (*__pi_p >= '0' && *__pi_p <= '9') {{ if (__builtin_mul_overflow(__pi_a, (int64_t)10, &__pi_a) || __builtin_sub_overflow(__pi_a, (int64_t)(*__pi_p - '0'), &__pi_a)) {{ __pi_bad = 1; break; }} __pi_p++; }} \
+                 if (!__pi_bad && *__pi_p == 0 && (__pi_neg || __pi_a != INT64_MIN)) {{ __pi_r.tag = 0; __pi_r.payload = __pi_neg ? __pi_a : -__pi_a; }} }} \
+                 __pi_r; }})",
                 s = emit_expr(&args[0]),
                 opt = opt_c,
             )

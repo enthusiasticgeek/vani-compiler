@@ -187,6 +187,25 @@ owning that heap allocation. Two reasons to want this:
    storing it for later. `Box` provides the heap-storage
    discipline `dyn` lacks on its own.
 
+Where the target type is written down -- a `let` with a `Box<dyn I>`
+annotation, a `return` from a `-> Box<dyn I>` function, or a `push` into a
+`Vec<Box<dyn I>>` -- `box(value)` converts on its own; `box(value as dyn
+I)` also still works:
+
+```vani
+fn make(k: i64) -> Box<dyn Renderer> {
+  let c: Circle = Circle { r: k };
+  return box(c);                 // Box<Circle> -> Box<dyn Renderer>
+}
+// ...
+let all: Vec<Box<dyn Renderer>> = vec();
+let s: Square = Square { side: 2 };
+all.push(box(s));                // same conversion on push
+```
+
+(Before 2026-12-26 only the `let` form converted; `return` and `push`
+needed the explicit `as dyn`.)
+
 ## A summary you can carry
 
 - A `dyn Iface` is a **two-pointer package**: vtable + value.

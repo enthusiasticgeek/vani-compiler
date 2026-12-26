@@ -16921,3 +16921,61 @@ fn str_copy_to_copies_once_and_bounds_checks() {
         assert!(err.contains("index out of bounds"), "{err}");
     }
 }
+
+// 2026-12-26: two closures made at the same `fn(...)` site shared one env
+// slot (per-site global on LLVM, `static __thread` on C), so the second
+// closure's captures overwrote the first's.
+#[test]
+fn closures_from_one_site_keep_separate_captures() {
+    let src = "fn mk(k: i64) -> Closure(i64) -> i64 { let f = fn(x: i64) -> i64 { return x + k; }; return f; }\nfn apply(f: Closure(i64) -> i64, x: i64) -> i64 { return f(x); }\nfn main() -> i64 {\n  let a = mk(10);\n  let b = mk(20);\n  print a(1);\n  print b(1);\n  let t: i64 = 0;\n  for k from 0 to 3 { let v: Vec<i64> = vec(k, k); let g = fn(i: i64) -> i64 { return len(v) as i64 + i; }; t = t + apply(g, k); }\n  print t;\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("closure-sites", src) {
+        assert_eq!(out, "11\n21\n9\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: Box<T> -> Box<dyn I> on `return` and `push`, not only `let`.
+#[test]
+fn box_to_dyn_coerces_on_return_and_push() {
+    let src = "struct A { v: i64 }\nstruct B { w: u8 }\ninterface S { fn val(self: A) -> i64; }\nimplement S for A { fn val(self: A) -> i64 { return self.v; } }\nimplement S for B { fn val(self: B) -> i64 { return self.w as i64 * 2; } }\nfn mk(k: i64) -> Box<dyn S> { let a: A = A { v: k }; return box(a); }\nfn main() -> i64 { let xs: Vec<Box<dyn S>> = vec(); let a: A = A { v: 7 }; xs.push(box(a)); let b: B = B { w: 200 }; xs.push(box(b)); let t: i64 = 0; for x in ref xs { t = t + x.val(); } print t; let k: Box<dyn S> = mk(5); print k.val(); return 0; }\n";
+    for (out, code, err) in run_both_backends("boxdyn", src) {
+        assert_eq!(out, "407\n5\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: parse_int used strtoll, which saturates out-of-range input
+// to i64::MAX / MIN instead of reporting failure.
+#[test]
+fn parse_int_rejects_out_of_range_input() {
+    let src = "fn show(o: Option<i64>) -> i64 { return match o { Option.Some(v) then v, Option.None then -1 }; }\nfn main() -> i64 { print show(parse_int(\"9223372036854775807\")); print show(parse_int(\"-9223372036854775808\")); print show(parse_int(\"9223372036854775808\")); print show(parse_int(\"-9223372036854775809\")); print show(parse_int(\"12x\")); print show(parse_int(\" +7\")); return 0; }\n";
+    for (out, code, err) in run_both_backends("parseint", src) {
+        assert_eq!(out, "9223372036854775807\n-9223372036854775808\n-1\n-1\n-1\n7\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: matching on a temporary (`match f()`, `if let .. = f()`,
+// `f().method()`) leaked its heap payload; the temporary is now named so
+// its scope-exit drop runs. Checks the rewritten forms still compute the
+// same values (the leak itself is covered by the ASan sweep).
+#[test]
+fn matching_on_a_temporary_still_computes_the_same_values() {
+    let src = "fn f(k: i64) -> Option<OwnedStr> { if k > 0 { return Option.Some(\"v\" + i64_to_str(k)); } return Option.None; }\nfn g() -> i64 { return match f(3) { Option.Some(s) then len(s) as i64, Option.None then 0 }; }\nfn main() -> i64 {\n  let t: i64 = 0;\n  for k from 0 to 4 { t = t + match f(k) { Option.Some(s) then len(s) as i64, Option.None then 0 }; }\n  print t;\n  if let Option.Some(s) = f(12) { print len(s); }\n  print g();\n  print match f(0) { Option.Some(_) then 1, Option.None then 0 };\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("match-temp", src) {
+        assert_eq!(out, "6\n3\n2\n0\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26 (third pass): field element assignment, tuple-with-Vec on
+// the C backend, and non-escaping closures on the stack-environment path.
+#[test]
+fn field_index_assign_tuple_vec_and_local_closures() {
+    let src = "struct S { a: [i64; 3], n: i64, xs: Vec<i64> }\nfn set0(t: mut ref S, v: i64) { t.a[0] = v; }\nfn two() -> (Vec<i64>, OwnedStr) { let v: Vec<i64> = vec(1, 2); return (v, \"a\" + \"b\"); }\nfn apply(f: Closure(i64) -> i64, x: i64) -> i64 { return f(x); }\nfn main() -> i64 {\n  let t: S = S { a: [1, 2, 3], n: 1, xs: vec(5, 6) };\n  t.a[t.n] = t.n + 40; t.xs[1] = 7; set0(mut ref t, 99);\n  print t.a[0]; print t.a[1]; print t.xs[1];\n  let (a, b) = two(); print len(a) + len(b);\n  let s: i64 = 0;\n  for i from 0 to 10 { let m = fn(x: i64) -> i64 { return x * i; }; s = s + apply(m, 2); }\n  print s;\n  let k: u64 = 3; t.a[k] = 0;\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("fieldidx", src) {
+        assert_eq!(out, "99\n41\n7\n4\n90\n", "{err}");
+        assert_eq!(code, Some(3), "t.a[3] must trap: {err}");
+        assert!(err.contains("index out of bounds: 3, len 3"), "{err}");
+    }
+}
