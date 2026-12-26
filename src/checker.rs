@@ -13177,6 +13177,37 @@ fn clear_constants_for(
     }
 }
 
+/// Undo `clear_constants_for` on a scratch copy of the env: put back the
+/// facts `pre` (a snapshot taken before the clear) had for `names`. Used
+/// for a `for` loop's invariant ENTRY check, which is about the first
+/// arrival and so may use the pre-loop facts. The loop variable itself
+/// shadows any outer binding of the same name and is left alone.
+fn restore_cleared_facts(
+    env: &mut Env,
+    pre: &Env,
+    names: &std::collections::HashSet<String>,
+    loop_var: &str,
+) {
+    for name in names {
+        if name == loop_var {
+            continue;
+        }
+        let Some(old) = pre.lookup(name) else { continue };
+        let (c, v, f, ver) = (
+            old.constant.clone(),
+            old.vec_literal_elements.clone(),
+            old.struct_literal_fields.clone(),
+            old.array_version,
+        );
+        if let Some(info) = env.lookup_mut(name) {
+            info.constant = c;
+            info.vec_literal_elements = v;
+            info.struct_literal_fields = f;
+            info.array_version = ver;
+        }
+    }
+}
+
 /// Walk a branch / loop body and collect the names of outer
 /// bindings whose constant tracking could be invalidated. Includes:
 /// (1) LHS of `Stmt::Assign` and `Stmt::IndexAssign`; (2) names
@@ -14824,14 +14855,17 @@ fn check_one_stmt(
             // some other binding holds a live `mut ref x`. Mirrors
             // the read-side check in `check_expr`'s `ExprKind::Var`
             // arm; see `find_live_mut_borrow_of`'s doc comment.
+            // 2026-12-26: a live SHARED borrow blocks the write too --
+            // `let r: ref Vec<u8> = ref v; v = vec();` freed the buffer r
+            // still points at (use-after-free on both backends).
             if !existing.ty.is_any_ref() {
-                if let Some(borrower) = find_live_mut_borrow_of(env, name, None) {
+                if let Some((borrower, is_mut)) = find_live_borrow_of(env, name, None) {
                     diagnostics.push(
                         Diagnostic::new(
                             *span,
                             format!(
-                                "cannot assign to '{}' while it is mutably borrowed by '{}'",
-                                name, borrower
+                                "cannot assign to '{}' while it is {} by {}",
+                                name, if is_mut { "mutably borrowed" } else { "borrowed" }, borrower_display(borrower)
                             ),
                         )
                         .with_elaboration(crate::diagnostic_elaborations::alias_mut_with_shared(name)),
@@ -15594,6 +15628,17 @@ fn check_one_stmt(
             body: body_stmts,
             span,
         } => {
+            // 2026-12-26: a binding's constant (and literal-element) facts
+            // describe only the FIRST arrival at the loop. The body runs
+            // again after it mutates the binding, so drop those facts before
+            // checking the condition and body. Before this, `let i = 0; while .. { a[i];
+            // i = i + 1; }` typed `a[i]` as constant index 0, dropped its
+            // bounds check, and the C backend read past the array.
+            // The invariant ENTRY check below is about the first arrival,
+            // so it gets the pre-loop facts back for its duration.
+            let loop_muts = collect_branch_mutations(body_stmts);
+            let pre_clear_env = env.clone();
+            clear_constants_for(env, &loop_muts);
             verify_call_args_in_expr(cond, smt_facts, env, signatures, diagnostics);
             let cond_checked = check_expr(cond, env, signatures, diagnostics);
             require_type(
@@ -15648,6 +15693,7 @@ fn check_one_stmt(
             // once, on the loop body's first pass, using the body's
             // own naturally-scoped variables (see the function's own
             // doc comment for why this avoids re-evaluating `cond`).
+            restore_cleared_facts(env, &pre_clear_env, &loop_muts, "");
             let entry_runtime_checks = verify_loop_invariants(
                 invariants,
                 smt_facts,
@@ -15658,6 +15704,7 @@ fn check_one_stmt(
                 diagnostics,
                 &function.name,
             );
+            clear_constants_for(env, &loop_muts);
 
             // BUG-134: an entry-check that needs a runtime guard fires
             // exactly once, via a `let mut <flag> = true;` declared
@@ -15967,14 +16014,13 @@ fn check_one_stmt(
             // legitimate way to mutate through an outstanding mut
             // ref). See `find_live_mut_borrow_of`'s doc comment.
             if !through_ref {
-                if let Some(borrower) = find_live_mut_borrow_of(env, name, None) {
+                if let Some((borrower, is_mut)) = find_live_borrow_of(env, name, None) {
                     diagnostics.push(
                         Diagnostic::new(
                             *span,
                             format!(
-                                "cannot index-assign to '{}' while it is mutably \
-                                 borrowed by '{}'",
-                                name, borrower
+                                "cannot index-assign to '{}' while it is {} by {}",
+                                name, if is_mut { "mutably borrowed" } else { "borrowed" }, borrower_display(borrower)
                             ),
                         )
                         .with_elaboration(crate::diagnostic_elaborations::alias_mut_with_shared(name)),
@@ -16702,6 +16748,15 @@ fn check_one_stmt(
                 ),
             };
 
+            // 2026-12-26: a binding's constant (and literal-element) facts
+            // describe only the FIRST arrival at the loop. The body runs
+            // again after it mutates the binding, so drop those facts before
+            // checking the body. Before this, `let i = 0; while .. { a[i];
+            // i = i + 1; }` typed `a[i]` as constant index 0, dropped its
+            // bounds check, and the C backend read past the array.
+            let loop_muts = collect_branch_mutations(body_stmts);
+            let pre_clear_env = env.clone();
+            clear_constants_for(env, &loop_muts);
             let pre_env = env.clone();
             let pre_facts = smt_facts.clone();
             env.push_scope();
@@ -16767,6 +16822,7 @@ fn check_one_stmt(
             // variable isn't a real variable outside the loop's own
             // braces in the generated code), so it goes through the
             // same once-flag wrapper as `while`.
+            restore_cleared_facts(env, &pre_clear_env, &loop_muts, var);
             let entry_runtime_checks = verify_loop_invariants(
                 invariants,
                 &entry_facts,
@@ -16777,6 +16833,7 @@ fn check_one_stmt(
                 diagnostics,
                 &function.name,
             );
+            clear_constants_for(env, &loop_muts);
             let entry_flag_name = format!("__intent_inv_entry_{}", span.start);
             if !entry_runtime_checks.is_empty() {
                 body.push(TypedStmt::Let {
@@ -17338,6 +17395,13 @@ fn check_one_stmt(
                 }
             }
 
+            // 2026-12-26: a binding's constant (and literal-element) facts
+            // describe only the FIRST arrival at the loop. The body runs
+            // again after it mutates the binding, so drop those facts before
+            // checking the body. Before this, `let i = 0; while .. { a[i];
+            // i = i + 1; }` typed `a[i]` as constant index 0, dropped its
+            // bounds check, and the C backend read past the array.
+            clear_constants_for(env, &collect_branch_mutations(body_stmts));
             let pre_env = env.clone();
             let pre_facts = smt_facts.clone();
             env.push_scope();
@@ -17368,6 +17432,33 @@ fn check_one_stmt(
                     ref_source: None,
                 },
             );
+            // 2026-12-26: `for x in ref v { v.push(..); }` reallocated v
+            // under the running iteration (C: endless loop until OOM;
+            // LLVM: stale length). The loop borrows v for its whole body,
+            // so record that as a hidden shared borrow (a lexer-reserved
+            // name, env only, never emitted); the BUG-36 exclusivity
+            // checks then reject `mut ref v`, `v = ..` and `v[i] = ..`.
+            if !*consumes {
+                let root = collection.split('.').next().unwrap_or(collection).to_string();
+                env.insert_current(
+                    format!("__intent_iter_borrow_{}", span.start),
+                    VarInfo {
+                        ty: Type::Ref(Box::new(collection_ty.clone())),
+                        constant: None,
+                        moved: None,
+                        decl_span: *span,
+                        vec_literal_elements: None,
+                        array_version: 0,
+                        guarded_mutex: None,
+                        no_drop: true,
+                        is_const: false,
+                        struct_literal_fields: None,
+                        moved_fields: std::collections::BTreeMap::new(),
+                        ref_aliases: vec![root],
+                        ref_source: None,
+                    },
+                );
+            }
 
             loops.push(LoopFrame {
                 pre_env: pre_env.clone(),
@@ -18971,6 +19062,16 @@ fn find_live_borrow_of<'a>(
     None
 }
 
+/// Name of a borrower for diagnostics: the hidden `for x in ref v`
+/// loop borrow reads as the loop, not its reserved env name.
+fn borrower_display(name: &str) -> String {
+    if name.starts_with("__intent_iter_borrow_") {
+        "the enclosing `for .. in ref` loop".to_string()
+    } else {
+        format!("'{}'", name)
+    }
+}
+
 /// has recorded `ref_aliases` (populated by
 /// `compute_ref_aliases_from_let_rhs` at the binding site).
 /// Each alias becomes a `(source_name, span)` entry — the
@@ -19075,6 +19176,13 @@ fn compute_ref_aliases_from_let_rhs(
             env.lookup(name)
                 .map(|info| info.ref_aliases.clone())
                 .unwrap_or_default()
+        }
+        // 2026-12-26: `slice(ref v, lo, hi)` (or `slice(r, ..)` on a ref
+        // binding) borrows v exactly like `ref v` does. Without this the
+        // slice had no aliases, so `v.push(..)` / `v = ..` stayed legal
+        // while the slice was live and left it pointing at freed memory.
+        ExprKind::Call { name, args, .. } if name == "slice" && !args.is_empty() => {
+            compute_ref_aliases_from_let_rhs(&args[0], env, signatures)
         }
         ExprKind::Call { name, args, .. } => {
             // Ref-capturing closures v2 (2026-07-25): a call to a
@@ -24418,8 +24526,8 @@ fn check_ref_mut(
             Diagnostic::new(
                 inner.span,
                 format!(
-                    "cannot mutably borrow '{}' -- it is already borrowed {} by '{}'",
-                    name, kind, borrower
+                    "cannot mutably borrow '{}' -- it is already borrowed {} by {}",
+                    name, kind, borrower_display(borrower)
                 ),
             )
             .with_elaboration(crate::diagnostic_elaborations::alias_mut_with_shared(name)),

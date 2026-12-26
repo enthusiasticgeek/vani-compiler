@@ -23806,14 +23806,14 @@ fn emit_runtime_helpers(out: &mut String, body: &str) {
     // `!(v >= lo && v < hi)` correctly traps on NaN too, with no
     // separate `isnan` check needed.
     let float_int_kinds: &[(&str, &str, &str, &str)] = &[
-        ("i8", "int8_t", "-128.0", "128.0"),
-        ("i16", "int16_t", "-32768.0", "32768.0"),
-        ("i32", "int32_t", "-2147483648.0", "2147483648.0"),
-        ("i64", "int64_t", "-9223372036854775808.0", "9223372036854775808.0"),
-        ("u8", "uint8_t", "0.0", "256.0"),
-        ("u16", "uint16_t", "0.0", "65536.0"),
-        ("u32", "uint32_t", "0.0", "4294967296.0"),
-        ("u64", "uint64_t", "0.0", "18446744073709551616.0"),
+        ("i8", "int8_t", "-129.0", "128.0"),
+        ("i16", "int16_t", "-32769.0", "32768.0"),
+        ("i32", "int32_t", "-2147483649.0", "2147483648.0"),
+        ("i64", "int64_t", "-9223372036854777856.0", "9223372036854775808.0"),
+        ("u8", "uint8_t", "-1.0", "256.0"),
+        ("u16", "uint16_t", "-1.0", "65536.0"),
+        ("u32", "uint32_t", "-1.0", "4294967296.0"),
+        ("u64", "uint64_t", "-1.0", "18446744073709551616.0"),
     ];
     // BUG-119: combined divide-by-zero + `MIN / -1`-overflow helpers
     // for signed integer Div/Rem (see `div_rem_overflow_helper`).
@@ -23959,7 +23959,7 @@ fn emit_runtime_helpers(out: &mut String, body: &str) {
     for (ty, c_ty, lo, hi) in &used_float_casts {
         out.push_str(&format!(
             "static INTENT_UNUSED inline {c} intent_check_float_to_{t}(double v) {{\n\
-    if (__builtin_expect(!(v >= {lo} && v < {hi}), 0)) {{\n\
+    if (__builtin_expect(!(v > {lo} && v < {hi}), 0)) {{\n\
         fprintf(stderr, \"float-to-int cast out of range: value does not fit {t}\\n\");\n\
         fflush(stdout);\n\
         exit(3);\n\

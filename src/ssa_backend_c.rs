@@ -2869,7 +2869,7 @@ fn emit_instr(
                 let operand = c_operand(x);
                 writeln!(
                     out,
-                    "  if (!({op} >= {lo} && {op} < {hi})) {{ fprintf(stderr, \"float-to-int cast out of range\\n\"); fflush(stdout); exit(3); }}",
+                    "  if (!({op} > {lo} && {op} < {hi})) {{ fprintf(stderr, \"float-to-int cast out of range\\n\"); fflush(stdout); exit(3); }}",
                     op = operand,
                     lo = lo,
                     hi = hi,
@@ -3378,14 +3378,14 @@ fn c_type(ty: &Type) -> Result<&'static str, EmitError> {
 /// `float_int_kinds` table exactly.
 fn float_cast_bounds(ty: &Type) -> (&'static str, &'static str) {
     match ty {
-        Type::I8 => ("-128.0", "128.0"),
-        Type::I16 => ("-32768.0", "32768.0"),
-        Type::I32 => ("-2147483648.0", "2147483648.0"),
-        Type::I64 => ("-9223372036854775808.0", "9223372036854775808.0"),
-        Type::U8 => ("0.0", "256.0"),
-        Type::U16 => ("0.0", "65536.0"),
-        Type::U32 => ("0.0", "4294967296.0"),
-        Type::U64 => ("0.0", "18446744073709551616.0"),
+        Type::I8 => ("-129.0", "128.0"),
+        Type::I16 => ("-32769.0", "32768.0"),
+        Type::I32 => ("-2147483649.0", "2147483648.0"),
+        Type::I64 => ("-9223372036854777856.0", "9223372036854775808.0"),
+        Type::U8 => ("-1.0", "256.0"),
+        Type::U16 => ("-1.0", "65536.0"),
+        Type::U32 => ("-1.0", "4294967296.0"),
+        Type::U64 => ("-1.0", "18446744073709551616.0"),
         other => unreachable!("float_cast_bounds called on non-integer target {other:?}"),
     }
 }

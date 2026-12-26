@@ -677,14 +677,14 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
     // See `backend_c.rs::emit_runtime_helpers`'s `float_int_kinds`
     // for the identical boundary-constant table on the C side.
     let float_cast_bounds: &[(&str, &str, &str)] = &[
-        ("i8", "-128.0", "128.0"),
-        ("i16", "-32768.0", "32768.0"),
-        ("i32", "-2147483648.0", "2147483648.0"),
-        ("i64", "-9223372036854775808.0", "9223372036854775808.0"),
-        ("u8", "0.0", "256.0"),
-        ("u16", "0.0", "65536.0"),
-        ("u32", "0.0", "4294967296.0"),
-        ("u64", "0.0", "18446744073709551616.0"),
+        ("i8", "-129.0", "128.0"),
+        ("i16", "-32769.0", "32768.0"),
+        ("i32", "-2147483649.0", "2147483648.0"),
+        ("i64", "-9223372036854777856.0", "9223372036854775808.0"),
+        ("u8", "-1.0", "256.0"),
+        ("u16", "-1.0", "65536.0"),
+        ("u32", "-1.0", "4294967296.0"),
+        ("u64", "-1.0", "18446744073709551616.0"),
     ];
     let float_cast_msg = if !checked_float_cast_tys.is_empty() {
         Some(emit_trap_msg_global(
@@ -705,7 +705,7 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
         out.push_str(&format!(
             "define internal {w} @__intent_check_float_to_{ty}(double %x) alwaysinline {{\n\
              entry:\n  \
-               %lo = fcmp oge double %x, {lo}\n  \
+               %lo = fcmp ogt double %x, {lo}\n  \
                %hi = fcmp olt double %x, {hi}\n  \
                %ok = and i1 %lo, %hi\n  \
                br i1 %ok, label %cont, label %oob, !prof !{{!\"branch_weights\", i32 1048576, i32 1}}\n\

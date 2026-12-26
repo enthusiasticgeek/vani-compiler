@@ -7247,7 +7247,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let lo_ok = ctx.fresh_tmp();
                 let hi_ok = ctx.fresh_tmp();
                 let ok_cond = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = fcmp oge double {}, {}\n", lo_ok, dv, lo));
+                out.push_str(&format!("  {} = fcmp ogt double {}, {}\n", lo_ok, dv, lo));
                 out.push_str(&format!("  {} = fcmp olt double {}, {}\n", hi_ok, dv, hi));
                 out.push_str(&format!("  {} = and i1 {}, {}\n", ok_cond, lo_ok, hi_ok));
                 let ok = ctx.fresh_label("fcast_ok");
@@ -21431,14 +21431,14 @@ fn float_bits(ty: &Type) -> u32 {
 /// exactly.
 fn float_cast_bounds(ty: &Type) -> (&'static str, &'static str) {
     match ty {
-        Type::I8 => ("-128.0", "128.0"),
-        Type::I16 => ("-32768.0", "32768.0"),
-        Type::I32 => ("-2147483648.0", "2147483648.0"),
-        Type::I64 => ("-9223372036854775808.0", "9223372036854775808.0"),
-        Type::U8 => ("0.0", "256.0"),
-        Type::U16 => ("0.0", "65536.0"),
-        Type::U32 => ("0.0", "4294967296.0"),
-        Type::U64 => ("0.0", "18446744073709551616.0"),
+        Type::I8 => ("-129.0", "128.0"),
+        Type::I16 => ("-32769.0", "32768.0"),
+        Type::I32 => ("-2147483649.0", "2147483648.0"),
+        Type::I64 => ("-9223372036854777856.0", "9223372036854775808.0"),
+        Type::U8 => ("-1.0", "256.0"),
+        Type::U16 => ("-1.0", "65536.0"),
+        Type::U32 => ("-1.0", "4294967296.0"),
+        Type::U64 => ("-1.0", "18446744073709551616.0"),
         other => unreachable!("float_cast_bounds called on non-integer target {other:?}"),
     }
 }

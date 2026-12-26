@@ -47,6 +47,24 @@
 
 ### Fixed
 
+- Bounds checks inside loops: a `let` binding's constant value stayed
+  visible while the checker typed a `while`, `for` or `for .. in` body that
+  mutates it. `let i = 0; while i <= n { a[i]; i = i + 1; }` treated `a[i]`
+  as the constant index 0 and dropped its bounds check; the C backend then
+  read past the array without trapping. Loop bodies (and `while`
+  conditions) now see those bindings as unknown. Loop-invariant entry
+  checks still use the pre-loop facts. Code that only compiled because of
+  the stale constant (an `i64` variable passed where `u64` is expected) now
+  needs an explicit cast.
+- Borrow checking: four ways to keep using a Vec's storage after it is
+  freed or reallocated are now rejected. A `slice(ref v, ..)` result now
+  borrows `v` like `ref v` does. Assigning or index-assigning a binding
+  while a shared `ref` to it is live is rejected (before, only a live
+  `mut ref` blocked it). Mutating a Vec inside its own `for x in ref v`
+  loop is rejected.
+- Float-to-int `as` casts truncate toward zero, so `-0.9 as u32` is 0 and
+  `-2147483648.9 as i32` is `i32::MIN`. All four backends trapped on these
+  because the range guard used `x >= MIN` instead of `x > MIN - 1`.
 - `#[bounded_stack]` checking now uses each struct's real layout, the same
   one `vanic audit-safety` and `vanic stack-depth` use. The checker used to
   count every struct local as 32 bytes. Structs larger than that could pass

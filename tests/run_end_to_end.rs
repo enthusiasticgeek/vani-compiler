@@ -16684,3 +16684,82 @@ fn main() -> i64 {
         String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("integer overflow"));
 }
+
+// 2026-12-26: float->int `as` truncates toward zero, so values in
+// (MIN-1, MIN] (and (-1, 0) for unsigned targets) are in range. All four
+// backends' guards used `x >= MIN` and trapped on e.g. `-0.9 as u32`
+// and `-2147483648.9 as i32`. The last cast (-2147483649.0 as i32) is
+// genuinely out of range and must still trap with exit code 3.
+#[test]
+fn float_to_int_cast_accepts_values_that_truncate_into_range() {
+    let binary = env!("CARGO_BIN_EXE_intentc");
+    let dir = std::env::temp_dir().join(format!("f2i-edges-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("f2i.vani");
+    std::fs::write(
+        &src,
+        "fn f(x: f64) -> i32 { return x as i32; }\n\
+         fn g(x: f64) -> u32 { return x as u32; }\n\
+         fn h(x: f64) -> i64 { return x as i64; }\n\
+         fn k(x: f32) -> i8 { return x as i8; }\n\
+         fn u(x: f64) -> u64 { return x as u64; }\n\
+         fn main() -> i64 {\n\
+           print f(-2147483648.9); print g(-0.9); print g(4294967295.9);\n\
+           print h(-9223372036854775808.0); print k(-128.99); print u(-0.5);\n\
+           print f(-2147483649.0);\n\
+           return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let expected = "-2147483648\n0\n4294967295\n-9223372036854775808\n-128\n0\n";
+    for backend in ["--backend=llvm", "--backend=c"] {
+        let out = Command::new(binary)
+            .args(["run", src.to_str().unwrap(), backend])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{backend}");
+        assert_eq!(out.status.code(), Some(3), "{backend}: last cast must trap");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("float-to-int cast out of range"),
+            "{backend}"
+        );
+    }
+}
+
+// 2026-12-26: a `let` binding's constant value was still visible while
+// checking a loop's condition and body, even though the body mutates it.
+// `let i = 0; while .. { a[i]; i = i + 1; }` typed `a[i]` as the constant
+// index 0, marked it unchecked, and the C backend read past the array
+// (garbage values, no trap). Every loop kind must keep the runtime check.
+#[test]
+fn loop_mutated_let_keeps_its_bounds_check_on_both_backends() {
+    let binary = env!("CARGO_BIN_EXE_intentc");
+    let dir = std::env::temp_dir().join(format!("loop-const-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        ("while", "let i: u64 = 0; let s: i64 = 0;\n  while i <= n { s = s + a[i]; i = i + 1; }\n  return s;"),
+        ("for", "let j: u64 = 0; let s: i64 = 0;\n  for k from 0 to n + 1 { s = s + a[j]; j = j + 1; }\n  return s;"),
+        ("foriter", "let j: u64 = 0; let s: i64 = 0; let v: Vec<u64> = vec();\n  for k from 0 to n + 1 { v.push(k); }\n  for x in ref v { s = s + a[j]; j = j + 1; }\n  return s;"),
+    ];
+    for (name, body) in cases {
+        let src = dir.join(format!("{name}.vani"));
+        std::fs::write(
+            &src,
+            format!(
+                "fn g(n: u64) -> i64 {{\n  let a: [i64;4] = [1,2,3,4];\n  {body}\n}}\n\
+                 fn main() -> i64 {{ print g(3); print g(4); return 0; }}\n"
+            ),
+        )
+        .unwrap();
+        for backend in ["--backend=llvm", "--backend=c"] {
+            let out = Command::new(binary)
+                .args(["run", src.to_str().unwrap(), backend])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "10\n", "{name} {backend}: {stderr}");
+            assert_eq!(out.status.code(), Some(3), "{name} {backend}: a[4] must trap");
+            assert!(stderr.contains("index out of bounds: 4, len 4"), "{name} {backend}: {stderr}");
+        }
+    }
+}

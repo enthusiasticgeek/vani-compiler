@@ -250,3 +250,36 @@ fn main() -> i64 { let a: [u8; 8] = [0; 8]; return h(slice(mut ref a, 4, 8), sli
 "#;
     assert!(errors(ok).is_empty(), "{:?}", errors(ok));
 }
+
+// 2026-12-26: four ways to keep using a Vec's buffer after it is freed
+// or reallocated, all accepted before.
+#[test]
+fn slice_of_a_vec_blocks_push_while_live() {
+    let src = "fn main() -> i64 { let v: Vec<u8> = vec(); v.push(1); let s = slice(ref v, 0, 1); v.push(2); print s[0]; return 0; }\n";
+    assert!(errors(src).iter().any(|m| m.contains("cannot mutably borrow 'v'")), "{:?}", errors(src));
+    // A slice of a slice borrows the same root.
+    let src2 = "fn main() -> i64 { let v: Vec<u8> = vec(); v.push(1); let r: ref [u8] = slice(ref v, 0, 1); let q: ref [u8] = slice(r, 0, 1); v.push(2); print q[0]; return 0; }\n";
+    assert!(errors(src2).iter().any(|m| m.contains("cannot mutably borrow 'v'")), "{:?}", errors(src2));
+}
+
+#[test]
+fn assigning_or_index_assigning_a_shared_borrowed_binding_is_rejected() {
+    let src = "fn main() -> i64 { let v: Vec<u8> = vec(); v.push(1); let r: ref Vec<u8> = ref v; v = vec(); print r[0]; return 0; }\n";
+    assert!(errors(src).iter().any(|m| m.contains("cannot assign to 'v' while it is borrowed by 'r'")), "{:?}", errors(src));
+    let src2 = "fn main() -> i64 { let v: Vec<u8> = vec(); v.push(1); let r: ref [u8] = slice(ref v, 0, 1); v[0] = 5; print r[0]; return 0; }\n";
+    assert!(errors(src2).iter().any(|m| m.contains("cannot index-assign to 'v' while it is borrowed by 'r'")), "{:?}", errors(src2));
+}
+
+#[test]
+fn mutating_a_vec_inside_its_own_for_in_ref_loop_is_rejected() {
+    let src = "fn main() -> i64 { let v: Vec<u8> = vec(); v.push(1); for x in ref v { v.push(x); } return 0; }\n";
+    assert!(
+        errors(src).iter().any(|m| m.contains("by the enclosing `for .. in ref` loop")),
+        "{:?}",
+        errors(src)
+    );
+    // Reading it, or mutating a different Vec, stays legal; so does
+    // mutating it after the loop.
+    let ok = "fn main() -> i64 { let v: Vec<u8> = vec(); v.push(1); let w: Vec<u8> = vec(); for x in ref v { w.push(x + v[0]); } v.push(3); return len(w) as i64; }\n";
+    assert!(errors(ok).is_empty(), "{:?}", errors(ok));
+}

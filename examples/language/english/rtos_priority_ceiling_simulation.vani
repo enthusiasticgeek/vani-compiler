@@ -247,9 +247,9 @@ fn main() -> i64 {
   let trial: i64 = 0;
   while trial < trials {
     let trial_seed: i64 = 1000 + trial;
-    seed_rng(trial_seed);
+    seed_rng(trial_seed as u64);
     let t_naive: i64 = run_simulation(false, 1, 30, false);
-    seed_rng(trial_seed);
+    seed_rng(trial_seed as u64);
     let t_ceiling: i64 = run_simulation(true, 1, 30, false);
     assert t_ceiling <= t_naive;
     if t_ceiling < t_naive {
