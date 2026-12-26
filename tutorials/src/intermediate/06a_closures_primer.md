@@ -298,6 +298,28 @@ call argument instead of capturing it.
 
 ### 4. A closure that "sees" later changes
 
+First, the default. A captured `Copy` value (an integer, a bool, ...) is
+copied when the closure is created, so changing the variable afterwards
+does not change what the closure sees:
+
+```vani
+intent "a copied capture does not see later changes";
+
+fn main() -> i64 {
+  let rate: i64 = 5;
+  let price = fn(qty: i64) -> i64 { return qty * rate; };
+  rate = 100;              // changes `rate`, not the closure's copy
+  print price(2);          // 10
+  return 0;
+}
+```
+
+Output (both backends): `10`.
+
+> Before 2026-12-26, a closure called directly by name (`price(2)`) read
+> `rate` at the call instead, and this program printed `200`. A closure
+> passed to another function already behaved correctly.
+
 Every example so far captured a value that never changed after the
 closure was created. Capturing **by reference** (`[ref name]`) is
 different: because the closure holds a reference to the ORIGINAL

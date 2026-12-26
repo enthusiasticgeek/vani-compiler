@@ -1838,6 +1838,24 @@ fn emit_instr(
                     _ => {}
                 }
             }
+            // 2026-12-26: `<<` on a signed operand is UB in C when the
+            // value is negative or bits shift out; shift the unsigned
+            // representation and convert back (two's complement, which
+            // is what LLVM's `shl` gives).
+            if matches!(op, BinaryOp::Shl) && result_ty.is_signed_integer() {
+                let (st, ut) = match result_ty.bits().unwrap_or(64) {
+                    8 => ("int8_t", "uint8_t"),
+                    16 => ("int16_t", "uint16_t"),
+                    32 => ("int32_t", "uint32_t"),
+                    _ => ("int64_t", "uint64_t"),
+                };
+                writeln!(
+                    out,
+                    "  v_{} = ({})(({})({}) << ({}));",
+                    instr.result.0, st, ut, c_operand(l), c_operand(r)
+                )
+                .unwrap();
+            } else {
             writeln!(
                 out,
                 "  v_{} = ({}) {} ({});",
@@ -1847,6 +1865,7 @@ fn emit_instr(
                 c_operand(r)
             )
             .unwrap();
+            }
         }
         InstrKind::Call { name, args } if (name == "slice" && args.len() == 3) || (name == "copy_within" && args.len() == 4) => {
             let Some(Type::Slice(element)) = operand_type(&args[0], value_types).map(|t| t.deref().clone()) else {
@@ -3527,6 +3546,11 @@ fn c_declarator(ty: &Type, name: &str) -> Result<String, EmitError> {
 
 fn c_const(c: &Const) -> String {
     match c {
+        // 2026-12-26: `9223372036854775808LL` (and larger u64 values) is
+        // not a valid `long long` literal, and `-(...)` of it is UB; spell
+        // MIN as INT64_MIN and big unsigned values with a ULL suffix.
+        Const::Int(v) if *v == i64::MIN as i128 => "INT64_MIN".to_string(),
+        Const::Int(v) if *v > i64::MAX as i128 => format!("(int64_t){}ULL", v),
         Const::Int(v) => format!("(int64_t){}LL", v),
         Const::Bool(true) => "true".to_string(),
         Const::Bool(false) => "false".to_string(),

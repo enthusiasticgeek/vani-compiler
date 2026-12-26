@@ -94,6 +94,31 @@ x is a single-digit positive
   right side would otherwise divide by zero or call into a
   function that depends on the left being true.
 
+## Literal branches take the declared type
+
+A bare number like `250` fits any integer type it is assigned to. The
+same goes for an `if` expression whose branches are all plain numbers
+(nested `if`s too), as long as every one of them fits:
+
+```vani
+intent "an if-expression of literals takes the declared type";
+
+fn level(loud: bool) -> u8 {
+  let v: u8 = if loud { 250 } else { 40 };
+  return v;
+}
+
+fn main() -> i64 {
+  print level(true);    // 250
+  print level(false);   // 40
+  return 0;
+}
+```
+
+Output (both backends): `250` then `40`. A branch like `256` or `-1`
+does not fit `u8`, so `let v: u8 = if loud { 256 } else { 40 };` is
+still an error (`let initializer must be assignable to u8, got i64`).
+
 ## A v1 caveat
 
 The single-arm form is two-arm by default:

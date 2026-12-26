@@ -12480,10 +12480,13 @@ fn signal_killed_child_reports_128_plus_signal_not_a_bare_1() {
     let binary = env!("CARGO_BIN_EXE_intentc");
     let src = write_tmp_vani(
         "bug130-signal-exit-code",
+        // 2026-12-26: empty pop() now exits 3 like every other trap, so
+        // raise SIGABRT (6) directly through libc instead.
         r#"
+extern "C" fn raise(sig: i32) -> i32;
 fn main() -> i64 {
-  let xs: Vec<i64> = vec();
-  return pop(mut ref xs);
+  let _r: i32 = raise(6);
+  return 0;
 }
 "#,
     );
@@ -16761,5 +16764,147 @@ fn loop_mutated_let_keeps_its_bounds_check_on_both_backends() {
             assert_eq!(out.status.code(), Some(3), "{name} {backend}: a[4] must trap");
             assert!(stderr.contains("index out of bounds: 4, len 4"), "{name} {backend}: {stderr}");
         }
+    }
+}
+
+// 2026-12-26: integer math builtins used raw arithmetic: abs(MIN),
+// i64_pow(2, 63), i64_gcd(MIN, 0), i64_lcm/abs_diff/next_power_of_2 at the
+// edge wrapped silently, and a zero divisor in i64_div_floor/mod_floor/
+// div_ceil/div_round crashed the process (SIGFPE; on the C backend it is
+// undefined behaviour). They now trap (exit 3) like the checked operators,
+// and the in-range edge values still compute.
+#[test]
+fn integer_math_builtins_trap_on_overflow_and_zero_divisor() {
+    let binary = env!("CARGO_BIN_EXE_intentc");
+    let dir = std::env::temp_dir().join(format!("math-builtins-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let min = "(-9223372036854775807 - 1)";
+    let ok = [
+        ("abs(a)", "-5, 0", "5"),
+        ("i64_pow(a, b)", "2, 62", "4611686018427387904"),
+        ("i64_pow(a, b)", "-2, 63", "-9223372036854775808"),
+        ("i64_mod_floor(a, b)", &format!("{min}, -1"), "0"),
+        ("i64_div_round(a, b)", "9223372036854775807, 2", "4611686018427387904"),
+        ("i64_div_round(a, b)", "-7, 2", "-4"),
+        ("i64_next_power_of_2(a)", "4611686018427387904, 0", "4611686018427387904"),
+    ];
+    let traps = [
+        ("abs(a)", format!("{min}, 0"), "integer overflow"),
+        ("i64_pow(a, b)", "2, 63".to_string(), "integer overflow"),
+        ("i64_gcd(a, b)", format!("{min}, 0"), "integer overflow"),
+        ("i64_lcm(a, b)", "9223372036854775807, 2".to_string(), "integer overflow"),
+        ("i64_abs_diff(a, b)", format!("{min}, 1"), "integer overflow"),
+        ("i64_next_power_of_2(a)", "4611686018427387905, 0".to_string(), "integer overflow"),
+        ("i64_div_floor(a, b)", format!("{min}, -1"), "integer overflow"),
+        ("i64_div_floor(a, b)", "7, 0".to_string(), "division by zero"),
+        ("i64_mod_floor(a, b)", "7, 0".to_string(), "division by zero"),
+        ("i64_div_ceil(a, b)", "7, 0".to_string(), "division by zero"),
+        ("i64_div_round(a, b)", "7, 0".to_string(), "division by zero"),
+    ];
+    let run = |call: &str, vals: &str, backend: &str| {
+        let src = dir.join("m.vani");
+        std::fs::write(
+            &src,
+            format!(
+                "fn f(a: i64, b: i64) -> i64 {{ return {call}; }}\n\
+                 fn main() -> i64 {{ print f({vals}); return 0; }}\n"
+            ),
+        )
+        .unwrap();
+        Command::new(binary).args(["run", src.to_str().unwrap(), backend]).output().unwrap()
+    };
+    for backend in ["--backend=llvm", "--backend=c"] {
+        for (call, vals, want) in ok {
+            let out = run(call, vals, backend);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{call} ({vals}) {backend}");
+        }
+        for (call, vals, msg) in &traps {
+            let out = run(call, vals, backend);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{call} ({vals}) {backend}: {stderr}");
+            assert!(stderr.contains(msg), "{call} ({vals}) {backend}: {stderr}");
+        }
+    }
+}
+
+/// Run `src` on both backends; returns (stdout, exit code, stderr) per backend.
+fn run_both_backends(tag: &str, src: &str) -> Vec<(String, Option<i32>, String)> {
+    let binary = env!("CARGO_BIN_EXE_intentc");
+    let dir = std::env::temp_dir().join(format!("{}-{}", tag, std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.vani");
+    std::fs::write(&path, src).unwrap();
+    ["--backend=llvm", "--backend=c"]
+        .iter()
+        .map(|b| {
+            let o = Command::new(binary).args(["run", path.to_str().unwrap(), b]).output().unwrap();
+            (
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                o.status.code(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )
+        })
+        .collect()
+}
+
+// 2026-12-26: a direct closure call passed the CURRENT values of its
+// captured variables, so a capture changed (or shadowed) after the
+// closure was made leaked into it, against the documented capture-by-copy.
+#[test]
+fn closure_direct_call_uses_values_captured_at_creation() {
+    let src = "fn main() -> i64 {\n  let k: i64 = 5;\n  let f = fn(x: i64) -> i64 { return x + k; };\n  { let k: i64 = 1000; print f(1) + k - k; }\n  k = 7;\n  print f(2);\n  let g = fn() -> i64 { return k * 2; };\n  print g();\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("closure-snap", src) {
+        assert_eq!(out, "6\n7\n14\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: `join t` inside a larger expression was not counted as
+// consuming the task ("task 't' was never consumed").
+#[test]
+fn join_inside_an_expression_consumes_the_task() {
+    let src = "fn w(n: i64) -> i64 { return n * 2; }\nfn main() -> i64 { let a: Task<i64> = task w(4); let b: Task<i64> = task w(5); print join a + join b; let c: Task<i64> = task w(1); let r: i64 = join c + 1; print r; return 0; }\n";
+    for (out, code, err) in run_both_backends("join-expr", src) {
+        assert_eq!(out, "18\n3\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: runtime-helper traps that read memory or wrapped silently.
+#[test]
+fn str_byte_at_vec_reductions_and_vec_value_index_are_checked() {
+    // str_byte_at was a raw s[i]: an index past the end read memory.
+    for (out, code, err) in run_both_backends("strbyte", "fn f(i: i64) -> i64 { return str_byte_at(\"hi\", i); }\nfn main() -> i64 { print f(1); print f(2); return 0; }\n") {
+        assert_eq!(out, "105\n");
+        assert_eq!(code, Some(3));
+        assert!(err.contains("index out of bounds: 2, len 2"), "{err}");
+    }
+    // vec_sum / vec_product / vec_dot / sliding sums wrapped on overflow.
+    for e in ["vec_sum(ref v)", "vec_dot(ref v, ref v)", "len(vec_running_sum(ref v))", "len(vec_sliding_sum(ref v, 2))"] {
+        let src = format!("fn main() -> i64 {{ let v: Vec<i64> = vec(9223372036854775807, 1); print {e}; return 0; }}\n");
+        for (_, code, err) in run_both_backends("vecred", &src) {
+            assert_eq!(code, Some(3), "{e}: {err}");
+            assert!(err.contains("integer overflow"), "{e}: {err}");
+        }
+    }
+    // Indexing a builtin's Vec result crashed the LLVM backend.
+    for (out, code, err) in run_both_backends("vecidx", "fn main() -> i64 { let v: Vec<i64> = vec(1, 2, 3); print vec_running_sum(ref v)[2]; print vec_sliding_sum(ref v, 2)[0]; return 0; }\n") {
+        assert_eq!(out, "6\n3\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+    // Empty pop: same message and exit code on both backends.
+    for (_, code, err) in run_both_backends("pop", "fn main() -> i64 { let v: Vec<i64> = vec(); print v.pop(); return 0; }\n") {
+        assert_eq!(code, Some(3));
+        assert!(err.contains("pop on empty Vec"), "{err}");
+    }
+}
+
+// 2026-12-26: an integer if-expression of literals takes the declared type.
+#[test]
+fn literal_if_expression_takes_the_declared_integer_type() {
+    let src = "fn f(b: bool, c: bool) -> u8 { let v: u8 = if b { 250 } else { if c { 0 } else { 5 } }; return v; }\nfn g(b: bool) -> i8 { return if b { -128 } else { 127 }; }\nfn main() -> i64 { print f(true, false); print f(false, false); print g(true); return 0; }\n";
+    for (out, code, err) in run_both_backends("ifeq", src) {
+        assert_eq!(out, "250\n5\n-128\n", "{err}");
+        assert_eq!(code, Some(0));
     }
 }

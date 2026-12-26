@@ -47,6 +47,53 @@
 
 ### Fixed
 
+- Closures: calling a closure directly by name passed the captured
+  variables' values at the call, not at creation. `let k = 5; let f =
+  ..k..; k = 100; f(1)` saw 100, and a shadowing `let k` in between was
+  picked up too, against the documented capture-by-copy. By-value captures
+  are now snapshotted when the closure is created.
+- `str_byte_at(s, i)` is bounds-checked. It was a raw `s[i]`, so a
+  negative or past-the-end index read arbitrary memory.
+- Vec reductions trap on overflow instead of wrapping: `vec_sum`,
+  `vec_product`, `vec_dot`, `vec_mean`, `vec_running_sum`,
+  `vec_running_product`, `vec_running_mean`, `vec_sliding_sum`,
+  `vec_sliding_product`. The C `vec_sliding_sum` now sums each window
+  like the LLVM backend does (the rolling update could overflow
+  differently).
+- Indexing a builtin's Vec result (`vec_running_sum(ref v)[2]`) crashed the
+  LLVM backend ("Index on unsupported base"); it now bounds-checks, reads
+  and frees the temporary.
+- `join t` inside a larger expression (`print join a + join b;`,
+  `let r = join t + 1;`) counts as consuming the task; it was rejected as
+  "never consumed". A join under `&&`, `||`, `if` or `match` still does
+  not count. The "never consumed" report order is now deterministic.
+- Tree-C backend: unsigned division by zero aborted on an `assert`
+  (exit 134, and no check at all under `NDEBUG`); it now prints "division
+  by zero" and exits 3 like the other backends. Float division by zero
+  follows IEEE (`inf`/NaN) there too, as on the other backends, instead of
+  aborting.
+- C backends: signed `<<` is computed on the unsigned representation, so
+  shifting a negative value or shifting bits out is no longer undefined
+  behaviour in the generated C.
+- `insert` / `swap_remove` out of range and empty `pop` print the same
+  message on the LLVM backend as on C (LLVM exited 3 silently).
+- `let v: u8 = if b { 250 } else { 5 };` and `let v: Vec<u8> = vec(1, 2,
+  3);` are accepted: an if-expression or `vec(...)` built only from integer
+  literals takes the declared type when every literal fits. Both used to be
+  rejected ("got i64").
+- Borrow diagnostics name vani syntax (`mut ref`, `for x in ref v`)
+  instead of Rust's `&T` / `&mut`.
+- Integer math builtins now trap (exit 3) on overflow and on a zero
+  divisor, like the checked operators. Before, `abs(i64::MIN)` (and `abs`
+  of i8/i16/i32 MIN) returned MIN, `i64_pow`, `i64_gcd`, `i64_lcm`,
+  `i64_abs_diff` and `i64_next_power_of_2` wrapped silently, and a zero
+  divisor in `i64_div_floor`, `i64_mod_floor`, `i64_div_ceil` or
+  `i64_div_round` crashed the process (SIGFPE; undefined behaviour on the
+  C backend). `i64_div_round` no longer overflows on large in-range
+  inputs, and `i64_mod_floor(MIN, -1)` is 0. `i64_factorial`,
+  `i64_fibonacci`, `i64_binomial` and `i64_perm` still saturate by design.
+- `pop` on an empty Vec prints "pop on empty Vec" and exits 3 on both
+  backends (LLVM exited silently, C aborted with 134).
 - Bounds checks inside loops: a `let` binding's constant value stayed
   visible while the checker typed a `while`, `for` or `for .. in` body that
   mutates it. `let i = 0; while i <= n { a[i]; i = i + 1; }` treated `a[i]`

@@ -298,6 +298,55 @@ fn main() -> i64 {
 | `f64_wrap(x, lo, hi: f64) -> f64` | same, for floats -- e.g. wrapping an angle into `[0, 360)` |
 | `i64_avg(a, b: i64) -> i64` | average of two values without `a+b` overflowing first |
 
+### The other integer builtins trap, like the operators do
+
+Every other integer builtin follows the same rule as `+`, `*` and `/`:
+a result that does not fit the type, or a zero divisor, stops the
+program with a message and exit code 3. Nothing wraps silently.
+
+```vani
+intent "math builtins trap like the operators";
+
+fn main() -> i64 {
+  print "pow(2, 62):", i64_pow(2, 62);           // 4611686018427387904
+  print "div_floor(-7, 2):", i64_div_floor(-7, 2); // -4
+  print "abs(-5):", abs(0 - 5);                   // 5
+  let v: Vec<i64> = vec(i64_max_value(), 1);
+  print "about to sum MAX + 1";
+  print vec_sum(ref v);                           // traps: integer overflow
+  return 0;
+}
+```
+
+Output (the same on both backends; the program exits with code 3):
+
+```
+pow(2, 62): 4611686018427387904
+div_floor(-7, 2): -4
+abs(-5): 5
+about to sum MAX + 1
+integer overflow in i64 add
+```
+
+This covers:
+
+- `abs` of the most negative value (there is no positive counterpart).
+- `i64_pow`, `i64_gcd`, `i64_lcm`, `i64_abs_diff`, `i64_next_power_of_2`.
+- `i64_div_floor`, `i64_mod_floor`, `i64_div_ceil`, `i64_div_round`
+  (by zero, or `MIN` by `-1`). `i64_mod_floor(MIN, -1)` is `0`, since
+  that result does fit.
+- The Vec reductions: `vec_sum`, `vec_product`, `vec_dot`, `vec_mean`,
+  `vec_running_sum`, `vec_running_product`, `vec_running_mean`,
+  `vec_sliding_sum`, `vec_sliding_product`.
+
+Four builtins are documented to **saturate** at `i64::MAX` instead:
+`i64_factorial`, `i64_fibonacci`, `i64_binomial`, `i64_perm`.
+
+> Before 2026-12-26 these builtins wrapped silently (`i64_pow(2, 63)`
+> gave `i64::MIN`) and a zero divisor crashed the process. If you need
+> wrapping, say so explicitly with `i64_wrap`; if you need clamping, use
+> the `i64_saturating_*` builtins above.
+
 ---
 
 ## Number properties and limits

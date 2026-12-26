@@ -20,7 +20,7 @@ commonly used ones:
 | `ceil(x: f64) -> f64` | round up |
 | `f64_round(x: f64) -> f64` | round to nearest |
 | `f64_trunc_to_i64(x: f64) -> i64` | truncate to integer |
-| `i64_abs_diff(a: i64, b: i64) -> i64` | `|a - b|` without overflow |
+| `i64_abs_diff(a: i64, b: i64) -> i64` | `|a - b|`; traps if the distance does not fit `i64` (e.g. `MIN` and `1`) |
 | `i64_min(a, b) -> i64` / `i64_max(a, b) -> i64` | integer min/max |
 | `f64_min(a, b) -> f64` / `f64_max(a, b) -> f64` | float min/max |
 | `i64_clamp(v, lo, hi) -> i64` | clamp to range |

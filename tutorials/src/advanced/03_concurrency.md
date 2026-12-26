@@ -55,7 +55,11 @@ fn main() -> i64 {
 - **`join t`** (in expression position, e.g. `let r = join t;`)
   blocks the caller until the task finishes, then returns the
   task's value. `join t;` as a bare statement also works and
-  just discards the result.
+  just discards the result. A join can sit inside a larger
+  expression too: `print "sum =", join a + join b;` prints 35 when the
+  tasks return 14 and 21. A join under `&&`, `||`, an `if` or a
+  `match` might not run, so it does not count as consuming the task;
+  join first, into a `let`.
 - **`Task<R>` is affine**: each handle can be joined exactly
   once. The compiler catches double-join, and unjoined handles,
   at compile time.

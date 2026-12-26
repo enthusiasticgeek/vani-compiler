@@ -136,11 +136,35 @@ count_positive = 2
   This compiles cleanly -- `n` is a runtime value, so the compiler
   can't constant-fold the subtraction and catch the underflow the
   way it would for a `let`-bound literal. `u64` has no negative
-  values, so `n - 5` when `n` is `3` wraps around instead of
-  failing, and the printed result (`bad = -2`) is nonsense you can
-  easily miss in a longer program. Cast to `i64` first (`n as i64`)
-  whenever a `len()`-derived value might go below the amount you're
-  subtracting.
+  values, so `n - 5` when `n` is `3` has no answer: the program
+  stops at that line with
+
+  ```
+  integer overflow in uint64_t sub
+  ```
+
+  and exit code 3, before either `print` runs. Cast to `i64` first
+  (`n as i64`) whenever a `len()`-derived value might go below the
+  amount you're subtracting.
+- **`vec(...)` of plain numbers takes the declared element type**, the
+  same way a single literal does:
+
+  ```vani
+  intent "vec() literals take the declared element type";
+
+  fn main() -> i64 {
+    let bytes: Vec<u8> = vec(72, 105, 255);
+    let deltas: Vec<i16> = vec(-5, 300);
+    print len(bytes);     // 3
+    print bytes[2];       // 255
+    print deltas[0];      // -5
+    return 0;
+  }
+  ```
+
+  A number that does not fit (`vec(1, 256)` for `Vec<u8>`) is still an
+  error. Before 2026-12-26 every `vec(...)` of literals was `Vec<i64>`
+  and needed `as u8` on each element.
 - **Iterating with `while`** is the most explicit form. The
   Intermediate track shows `for x in xs { ... }` once you're
   comfortable.

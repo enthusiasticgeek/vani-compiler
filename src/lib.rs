@@ -20936,7 +20936,9 @@ fn main() -> i64 {
         assert!(
             c.contains("sqrt(") && c.contains("pow(")
                 && c.contains("sin(") && c.contains("floor(")
-                && c.contains("llabs("),
+                // abs() on integers is open-coded with an overflow check
+                // (abs(MIN) traps) since 2026-12-26, not llabs().
+                && c.contains("intent_check_i64_sub("),
             "C output must call libm primitives; got:\n{}",
             c
         );

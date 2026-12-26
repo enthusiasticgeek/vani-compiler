@@ -905,7 +905,9 @@ pub fn emit(module: &Module) -> Result<String, EmitError> {
     // 2026-12-03: the same prelude clean-up as the tree backend -- a
     // program's own definition or `extern "C"` declaration of a C-runtime
     // symbol replaces the prelude's `declare` (LLVM rejects duplicates).
-    Ok(crate::backend_llvm::drop_declares_shadowed_by_defines(out))
+    Ok(crate::backend_llvm::drop_declares_shadowed_by_defines(
+        crate::backend_llvm::with_ck_helpers(out),
+    ))
 }
 
 /// Line-atomic `print` (2026-12-25): a recursive spin lock held for one

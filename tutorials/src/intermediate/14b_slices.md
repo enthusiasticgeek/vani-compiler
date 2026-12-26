@@ -145,6 +145,64 @@ $ vanic run examples/language/english/copy_within.vani
   checked against `n`.
 - Each slice is two words (pointer and length): the stack-depth analysis
   counts 16 bytes per slice parameter.
+- A slice held in a `let` keeps its source borrowed until the end of the
+  enclosing block (see below).
+
+## A slice keeps its source borrowed
+
+A slice points into its source's storage. Growing a `Vec` can move that
+storage, so while a slice binding is live the source cannot be pushed to,
+reassigned or written by index:
+
+```vani
+intent "a slice keeps its Vec borrowed";
+
+fn main() -> i64 {
+  let v: Vec<i64> = vec(1, 2, 3);
+  let head: ref [i64] = slice(ref v, 0, 2);
+  push(mut ref v, 4);     // rejected: `head` still points into v
+  print head[0];
+  return 0;
+}
+```
+
+```
+error: cannot mutably borrow 'v' -- it is already borrowed as shared by 'head'
+  push(mut ref v, 4);     // rejected: `head` still points into v
+               ^
+```
+
+The fix is to finish with the slice first. A slice that lives inside a
+helper function ends when the call returns:
+
+```vani
+intent "finish with the slice, then grow the Vec";
+
+fn first_byte(v: ref Vec<i64>) -> i64 {
+  let head: ref [i64] = slice(v, 0, 2);
+  return head[0];
+}
+
+fn main() -> i64 {
+  let v: Vec<i64> = vec(1, 2, 3);
+  print first_byte(ref v);   // 1 -- the slice ends with the call
+  push(mut ref v, 4);        // fine now
+  print len(v);              // 4
+  return 0;
+}
+```
+
+Output (both backends): `1` then `4`.
+
+The same rule applies to a `for x in ref v` loop: the loop borrows `v` for
+its whole body, so `push(mut ref v, ..)`, `v = ..` or `v[i] = ..` inside it
+is rejected with "already borrowed as shared by the enclosing
+`for .. in ref` loop". Collect into a second Vec and append after the
+loop instead.
+
+> Before 2026-12-26 a slice did not count as a borrow, and these programs
+> compiled. The slice was then left pointing at freed memory after the
+> Vec grew.
 
 ## Errors you may see
 

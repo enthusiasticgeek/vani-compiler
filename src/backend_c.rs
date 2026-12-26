@@ -9671,7 +9671,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          static INTENT_UNUSED int64_t intent_vec_int64_t_dot(const intent_vec_int64_t* xs, const intent_vec_int64_t* ys) {\n\
          \x20 uint64_t n = xs->len < ys->len ? xs->len : ys->len;\n\
          \x20 int64_t acc = 0;\n\
-         \x20 for (uint64_t i = 0; i < n; i++) acc = acc + xs->data[i] * ys->data[i];\n\
+         \x20 for (uint64_t i = 0; i < n; i++) { int64_t __p; if (__builtin_mul_overflow(xs->data[i], ys->data[i], &__p)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); } if (__builtin_add_overflow(acc, __p, &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); } }\n\
          \x20 return acc;\n\
          }\n\
          /* Closure #398: vec_running_sum(ref xs) -> Vec<i64>.\n\
@@ -9685,7 +9685,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!v.data) abort();\n\
          \x20 int64_t acc = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
-         \x20   acc = acc + xs->data[i];\n\
+         \x20   if (__builtin_add_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
          \x20   v.data[i] = acc;\n\
          \x20 }\n\
          \x20 v.len = xs->len;\n\
@@ -9706,7 +9706,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!v.data) abort();\n\
          \x20 int64_t acc = 1;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
-         \x20   acc = acc * xs->data[i];\n\
+         \x20   if (__builtin_mul_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
          \x20   v.data[i] = acc;\n\
          \x20 }\n\
          \x20 v.len = xs->len;\n\
@@ -9824,7 +9824,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!r.data) abort();\n\
          \x20 int64_t acc = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
-         \x20   acc += xs->data[i];\n\
+         \x20   if (__builtin_add_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
          \x20   r.data[i] = acc / (int64_t)(i + 1);\n\
          \x20 }\n\
          \x20 r.len = xs->len;\n\
@@ -9916,7 +9916,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          static INTENT_UNUSED int64_t intent_vec_int64_t_mean(const intent_vec_int64_t* xs) {\n\
          \x20 if (!xs || xs->len == 0) return 0;\n\
          \x20 int64_t acc = 0;\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) acc += xs->data[i];\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) if (__builtin_add_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
          \x20 return acc / (int64_t)xs->len;\n\
          }\n\
          static INTENT_UNUSED intent_vec_int64_t intent_vec_int64_t_indices_of_value(const intent_vec_int64_t* xs, int64_t v) INTENT_UNUSED;\n\
@@ -10512,11 +10512,11 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 v.capacity = out_len;\n\
          \x20 v.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
          \x20 if (!v.data) abort();\n\
-         \x20 int64_t acc = 0;\n\
-         \x20 for (int64_t j = 0; j < k; j++) acc += xs->data[(uint64_t)j];\n\
-         \x20 v.data[0] = acc;\n\
-         \x20 for (uint64_t i = 1; i < out_len; i++) {\n\
-         \x20   acc = acc - xs->data[i - 1] + xs->data[i + (uint64_t)k - 1];\n\
+         \x20 /* Checked per-window sum (same order as the LLVM backend): a\n\
+         \x20    rolling acc - out + in could overflow, or wrap, differently. */\n\
+         \x20 for (uint64_t i = 0; i < out_len; i++) {\n\
+         \x20   int64_t acc = 0;\n\
+         \x20   for (int64_t j = 0; j < k; j++) if (__builtin_add_overflow(acc, xs->data[i + (uint64_t)j], &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
          \x20   v.data[i] = acc;\n\
          \x20 }\n\
          \x20 v.len = out_len;\n\
@@ -10532,7 +10532,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!v.data) abort();\n\
          \x20 for (uint64_t i = 0; i < out_len; i++) {\n\
          \x20   int64_t p = 1;\n\
-         \x20   for (int64_t j = 0; j < k; j++) p = p * xs->data[i + (uint64_t)j];\n\
+         \x20   for (int64_t j = 0; j < k; j++) if (__builtin_mul_overflow(p, xs->data[i + (uint64_t)j], &p)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
          \x20   v.data[i] = p;\n\
          \x20 }\n\
          \x20 v.len = out_len;\n\
@@ -11841,7 +11841,7 @@ fn emit_vec_bool_bundle(out: &mut String) {
          \x20 xs->len++; return (int64_t)xs->len;\n\
          }\n\
          static INTENT_UNUSED bool intent_vec_bool__pop_mut(intent_vec_bool* xs) {\n\
-         \x20 if (xs->len == 0) { fprintf(stderr, \"pop on empty Vec<bool>\\n\"); abort(); }\n\
+         \x20 if (xs->len == 0) { fprintf(stderr, \"pop on empty Vec<bool>\\n\"); fflush(stdout); exit(3); }\n\
          \x20 xs->len--;\n\
          \x20 return (bool)((xs->data[xs->len / 64] >> (xs->len % 64)) & 1);\n\
          }\n\
@@ -12097,7 +12097,8 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
             "static INTENT_UNUSED {ct} {sn}__pop_mut({sn}* xs) {{\
 \n    if (xs->len == 0) {{\
 \n        fprintf(stderr, \"pop on empty Vec\\n\");\
-\n        abort();\
+\n        fflush(stdout);\
+\n        exit(3);\
 \n    }}\
 \n    xs->len--;\
 \n    return xs->data[xs->len];\
@@ -12436,7 +12437,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
         out.push_str(&format!(
             "static INTENT_UNUSED int64_t {sn}__sum(const {sn}* xs) {{\
 \n    int64_t acc = 0;\
-\n    for (uint64_t i = 0; i < xs->len; i++) acc += xs->data[i];\
+\n    for (uint64_t i = 0; i < xs->len; i++) if (__builtin_add_overflow(acc, xs->data[i], &acc)) {{ fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }}\
 \n    return acc;\
 \n}}\n",
             sn = struct_name,
@@ -12444,7 +12445,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
         out.push_str(&format!(
             "static INTENT_UNUSED int64_t {sn}__product(const {sn}* xs) {{\
 \n    int64_t acc = 1;\
-\n    for (uint64_t i = 0; i < xs->len; i++) acc *= xs->data[i];\
+\n    for (uint64_t i = 0; i < xs->len; i++) if (__builtin_mul_overflow(acc, xs->data[i], &acc)) {{ fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }}\
 \n    return acc;\
 \n}}\n",
             sn = struct_name,
@@ -16958,6 +16959,9 @@ fn array_init_rhs(e: &TypedExpr) -> String {
 
 fn emit_expr(expr: &TypedExpr) -> String {
     match &expr.kind {
+        // 2026-12-26: a value above i64::MAX (a u64 literal) needs a ULL
+        // suffix to be a valid C constant.
+        TypedExprKind::Int(value) if *value > i64::MAX as i128 => format!("{}ULL", value),
         TypedExprKind::Int(value) => value.to_string(),
         TypedExprKind::Float(value) => emit_float_literal(*value, &expr.ty),
         TypedExprKind::Bool(value) => {
@@ -16973,6 +16977,13 @@ fn emit_expr(expr: &TypedExpr) -> String {
             if crate::ir::checked_neg_as_sub(expr, inner).is_some() =>
         {
             emit_expr(&crate::ir::checked_neg_as_sub(expr, inner).unwrap())
+        }
+        // `-<literal>`: `-9223372036854775808` cannot be written as the
+        // negation of a positive C literal (out of range, then UB).
+        TypedExprKind::Unary { op: UnaryOp::Neg, expr: inner }
+            if matches!(inner.kind, TypedExprKind::Int(v) if v == -(i64::MIN as i128)) =>
+        {
+            "INT64_MIN".to_string()
         }
         TypedExprKind::Unary { op, expr } => {
             let symbol = match op {
@@ -21171,7 +21182,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // "different sign" via the high bit XOR.
         "i64_div_floor" => {
             format!(
-                "({{ int64_t __da = ({}); int64_t __db = ({}); int64_t __dq = __da / __db; int64_t __dr = __da % __db; if (__dr != 0 && ((__da ^ __db) < 0)) __dq--; __dq; }})",
+                "({{ int64_t __da = ({}); int64_t __db = ({}); int64_t __dq = intent_checked_i64_div(__da, __db); int64_t __dr = __da % __db; if (__dr != 0 && ((__da ^ __db) < 0)) __dq--; __dq; }})",
                 emit_expr(&args[0]),
                 emit_expr(&args[1])
             )
@@ -21181,7 +21192,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // `a - i64_div_floor(a, b) * b`.
         "i64_mod_floor" => {
             format!(
-                "({{ int64_t __ma = ({}); int64_t __mb = ({}); int64_t __mr = __ma % __mb; if (__mr != 0 && ((__ma ^ __mb) < 0)) __mr += __mb; __mr; }})",
+                "({{ int64_t __ma = ({}); int64_t __mb = ({}); int64_t __mr = __mb == -1 ? 0 : intent_checked_i64_rem(__ma, __mb); if (__mr != 0 && ((__ma ^ __mb) < 0)) __mr += __mb; __mr; }})",
                 emit_expr(&args[0]),
                 emit_expr(&args[1])
             )
@@ -21219,7 +21230,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
             // of 2 >= n. For n = 2^k exactly, returns n (since
             // log2_ceil(2^k) = k → 1 << k = 2^k).
             format!(
-                "({{ int64_t __np = ({}); __np <= 1 ? (int64_t)1 : (int64_t)((int64_t)1 << (64 - __builtin_clzll((unsigned long long)(__np - 1)))); }})",
+                "({{ int64_t __np = ({}); __np <= 1 ? (int64_t)1 : __np > ((int64_t)1 << 62) ? intent_check_i64_mul((int64_t)1 << 62, 2) : (int64_t)((int64_t)1 << (64 - __builtin_clzll((unsigned long long)(__np - 1)))); }})",
                 emit_expr(&args[0])
             )
         }
@@ -21420,12 +21431,12 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // via absolute values: q = (|a| + |b|/2) / |b|; sign is
         // negative iff signs differ.
         "i64_div_ceil" => format!(
-            "({{ int64_t __a = ({}); int64_t __b = ({}); int64_t __q = __a / __b; int64_t __r = __a % __b; if (__r != 0 && ((__a < 0) == (__b < 0))) __q += 1; __q; }})",
+            "({{ int64_t __a = ({}); int64_t __b = ({}); int64_t __q = intent_checked_i64_div(__a, __b); int64_t __r = __a % __b; if (__r != 0 && ((__a < 0) == (__b < 0))) __q += 1; __q; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
         "i64_div_round" => format!(
-            "({{ int64_t __a = ({}); int64_t __b = ({}); int64_t __aa = __a < 0 ? -__a : __a; int64_t __ab = __b < 0 ? -__b : __b; int64_t __q = (__aa + __ab / 2) / __ab; ((__a < 0) != (__b < 0)) ? -__q : __q; }})",
+            "({{ int64_t __a = ({}); int64_t __b = ({}); int64_t __aa = __a < 0 ? intent_check_i64_sub(0, __a) : __a; int64_t __ab = __b < 0 ? intent_check_i64_sub(0, __b) : __b; int64_t __q = intent_checked_i64_div(__aa, __ab); int64_t __r = __aa % __ab; if (__r >= __ab - __r) __q += 1; ((__a < 0) != (__b < 0)) ? -__q : __q; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
@@ -22004,8 +22015,10 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // Closure #426: byte access. Caller is responsible for
         // bounds — out-of-range reads are undefined behavior
         // (matches the safety contract of pointer arithmetic).
+        // 2026-12-26: bounds-checked (was a raw `s[i]`: a negative or
+        // past-the-end index read arbitrary memory).
         "str_byte_at" => format!(
-            "((int64_t)(unsigned char)(({})[({})]))",
+            "({{ const char* __sb = ({}); int64_t __si = ({}); (int64_t)(unsigned char)__sb[intent_check_bounds(__si, (int64_t)strlen(__sb))]; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
@@ -22173,7 +22186,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // returns 0 by convention.
         "i64_gcd" => {
             format!(
-                "({{ int64_t __ga = ({}); int64_t __gb = ({}); if (__ga < 0) __ga = -__ga; if (__gb < 0) __gb = -__gb; while (__gb != 0) {{ int64_t __t = __ga % __gb; __ga = __gb; __gb = __t; }} __ga; }})",
+                "({{ int64_t __ga = ({}); int64_t __gb = ({}); if (__ga < 0) __ga = intent_check_i64_sub(0, __ga); if (__gb < 0) __gb = intent_check_i64_sub(0, __gb); while (__gb != 0) {{ int64_t __t = __ga % __gb; __ga = __gb; __gb = __t; }} __ga; }})",
                 emit_expr(&args[0]),
                 emit_expr(&args[1])
             )
@@ -22183,14 +22196,14 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
             // tail an expression. The if/else above writes __lr;
             // the trailing `__lr;` is the statement-expr's value.
             format!(
-                "({{ int64_t __la = ({}); int64_t __lb = ({}); int64_t __lr; if (__la == 0 || __lb == 0) {{ __lr = 0; }} else {{ int64_t __aa = __la < 0 ? -__la : __la; int64_t __bb = __lb < 0 ? -__lb : __lb; int64_t __g = __aa; int64_t __h = __bb; while (__h != 0) {{ int64_t __t2 = __g % __h; __g = __h; __h = __t2; }} __lr = (__aa / __g) * __bb; }} __lr; }})",
+                "({{ int64_t __la = ({}); int64_t __lb = ({}); int64_t __lr; if (__la == 0 || __lb == 0) {{ __lr = 0; }} else {{ int64_t __aa = __la < 0 ? intent_check_i64_sub(0, __la) : __la; int64_t __bb = __lb < 0 ? intent_check_i64_sub(0, __lb) : __lb; int64_t __g = __aa; int64_t __h = __bb; while (__h != 0) {{ int64_t __t2 = __g % __h; __g = __h; __h = __t2; }} __lr = intent_check_i64_mul(__aa / __g, __bb); }} __lr; }})",
                 emit_expr(&args[0]),
                 emit_expr(&args[1])
             )
         }
         "i64_pow" => {
             format!(
-                "({{ int64_t __pb = ({}); int64_t __pe = ({}); int64_t __pr = 1; if (__pe < 0) {{ __pr = 0; }} else {{ while (__pe > 0) {{ if (__pe & 1) __pr = __pr * __pb; __pb = __pb * __pb; __pe = __pe >> 1; }} }} __pr; }})",
+                "({{ int64_t __pb = ({}); int64_t __pe = ({}); int64_t __pr = 1; if (__pe < 0) {{ __pr = 0; }} else {{ while (__pe > 0) {{ if (__pe & 1) __pr = intent_check_i64_mul(__pr, __pb); __pe = __pe >> 1; if (__pe > 0) __pb = intent_check_i64_mul(__pb, __pb); }} }} __pr; }})",
                 emit_expr(&args[0]),
                 emit_expr(&args[1])
             )
@@ -22264,7 +22277,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // on borderline values like INT64_MIN / INT64_MAX.
         "i64_abs_diff" => {
             format!(
-                "({{ int64_t __ad_a = ({}); int64_t __ad_b = ({}); (__ad_a < __ad_b) ? (__ad_b - __ad_a) : (__ad_a - __ad_b); }})",
+                "({{ int64_t __ad_a = ({}); int64_t __ad_b = ({}); (__ad_a < __ad_b) ? intent_check_i64_sub(__ad_b, __ad_a) : intent_check_i64_sub(__ad_a, __ad_b); }})",
                 emit_expr(&args[0]),
                 emit_expr(&args[1])
             )
@@ -22318,7 +22331,21 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
             // Other signed ints get cast to i64.
             match &args[0].ty {
                 Type::F64 | Type::F32 => format!("fabs(({}))", emit_expr(&args[0])),
-                _ => format!("llabs(({}))", emit_expr(&args[0])),
+                // 2026-12-26: abs(MIN) has no positive value; trap like
+                // `-x` does instead of returning MIN (llabs is UB there).
+                t @ (Type::I8 | Type::I16 | Type::I32 | Type::I64) => {
+                    let (c, n) = match t {
+                        Type::I8 => ("int8_t", "i8"),
+                        Type::I16 => ("int16_t", "i16"),
+                        Type::I32 => ("int32_t", "i32"),
+                        _ => ("int64_t", "i64"),
+                    };
+                    format!(
+                        "({{ {c} __abv = ({e}); __abv < 0 ? intent_check_{n}_sub(({c})0, __abv) : __abv; }})",
+                        c = c, n = n, e = emit_expr(&args[0])
+                    )
+                }
+                _ => format!("({})", emit_expr(&args[0])),
             }
         }
         "parse_float" => {
@@ -22968,6 +22995,17 @@ fn emit_binary(
         (TypedExprKind::Int(_), Type::U64) => format!("((uint64_t){})", emit_expr(left)),
         _ => emit_expr(left),
     };
+    // 2026-12-26: signed `<<` is UB in C for negative values or when bits
+    // shift out; shift the unsigned representation and convert back.
+    if matches!(op, BinaryOp::Shl) && left.ty.is_signed_integer() {
+        let (st, ut) = match left.ty.bits().unwrap_or(64) {
+            8 => ("int8_t", "uint8_t"),
+            16 => ("int16_t", "uint16_t"),
+            32 => ("int32_t", "uint32_t"),
+            _ => ("int64_t", "uint64_t"),
+        };
+        return format!("(({})(({})({}) << {}))", st, ut, left_str, right_expr);
+    }
     format!("({} {} {})", left_str, op.display_symbol(), right_expr)
 }
 
@@ -23888,16 +23926,25 @@ fn emit_runtime_helpers(out: &mut String, body: &str) {
 }\n");
     }
 
+    // 2026-12-26: was `assert(x != 0)` -- SIGABRT (exit 134) instead of
+    // the clean "division by zero" + exit 3 every other backend gives, and
+    // no check at all under NDEBUG. Floats follow IEEE (x / 0.0 is inf or
+    // NaN) on every other backend, so they are not checked here either.
     for (ty, c_ty, zero) in &used_divisors {
-        out.push_str("static INTENT_UNUSED inline ");
-        out.push_str(c_ty);
-        out.push_str(" intent_check_");
-        out.push_str(ty);
-        out.push_str("_divisor(");
-        out.push_str(c_ty);
-        out.push_str(" x) { assert(x != ");
-        out.push_str(zero);
-        out.push_str("); return x; }\n");
+        let _ = zero;
+        if *ty == "f32" || *ty == "f64" {
+            out.push_str(&format!(
+                "static INTENT_UNUSED inline {c} intent_check_{t}_divisor({c} x) {{ return x; }}\n",
+                c = c_ty,
+                t = ty
+            ));
+        } else {
+            out.push_str(&format!(
+                "static INTENT_UNUSED inline {c} intent_check_{t}_divisor({c} x) {{ if (__builtin_expect(x == 0, 0)) {{ fprintf(stderr, \"division by zero\\n\"); fflush(stdout); exit(3); }} return x; }}\n",
+                c = c_ty,
+                t = ty
+            ));
+        }
     }
 
     for (ty, c_ty, signed) in &used_shifts {

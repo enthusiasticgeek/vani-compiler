@@ -2218,6 +2218,12 @@ fn lower_expr_to_operand(
         TypedExprKind::Unary { op, expr: inner } => {
             // Signed `-x` overflows for MIN: lower as a checked `0 - x`.
             if *op == crate::ast::UnaryOp::Neg {
+                // `-<literal>` is one constant (the checker already range-
+                // checked it): `-9223372036854775808` must not become a
+                // runtime negation of an out-of-range positive literal.
+                if let TypedExprKind::Int(v) = inner.kind {
+                    return Ok(Operand::Const(Const::Int(-v)));
+                }
                 if let Some(sub) = crate::ir::checked_neg_as_sub(expr, inner) {
                     return lower_expr_to_operand(&sub, b, locals);
                 }

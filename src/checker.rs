@@ -3401,13 +3401,43 @@ fn lift_closures_in_block(
                         !ref_captures_clone.contains(cap) &&
                         env.get(cap).map(|t| !t.is_copy()).unwrap_or(false)
                     });
+                    // 2026-12-26: a direct call `f(x)` is rewritten to
+                    // `__anon_fn_N(<captures>, x)`. Passing the capture
+                    // variables themselves read their values AT THE CALL,
+                    // so `let k = 5; let f = ..k..; k = 100; f(1)` saw 100
+                    // (and a shadowing `let k` in between was picked up
+                    // too), unlike the documented capture-by-copy. Snapshot
+                    // each by-value capture here and pass the snapshot.
+                    // `[ref name]` captures stay live by design.
+                    let mut snapshot_lets: Vec<crate::ast::Stmt> = Vec::new();
                     if !is_affine {
+                        let direct_args: Vec<String> = capture_names_only
+                            .iter()
+                            .map(|cap| {
+                                if ref_captures_clone.contains(cap) {
+                                    return cap.clone();
+                                }
+                                let snap = format!("__intent_cap_{}_{}", closure_id, cap);
+                                snapshot_lets.push(crate::ast::Stmt::Let {
+                                    name: snap.clone(),
+                                    annotation: env.get(cap).cloned(),
+                                    expr: crate::ast::Expr {
+                                        kind: crate::ast::ExprKind::Var(cap.clone()),
+                                        span: *fn_span,
+                                    },
+                                    span: *fn_span,
+                                });
+                                env.insert(snap.clone(), env.get(cap).cloned().unwrap());
+                                snap
+                            })
+                            .collect();
                         closure_handles.insert(
                             bind_name.clone(),
-                            (hoist_name, capture_names_only, ref_captures_clone),
+                            (hoist_name, direct_args, ref_captures_clone),
                         );
                     }
                     handled = true;
+                    new_body.extend(snapshot_lets);
                     // If we built a replacement Let, push it.
                     if let Some(repl) = closure_replacement {
                         new_body.push(repl);
@@ -13710,6 +13740,61 @@ fn check_escapes(
     }
 }
 
+
+/// Record every `join t` reachable in `e` without passing through a
+/// short-circuit or conditional (those may skip the join). Same
+/// diagnostics as the statement-level join forms.
+fn note_nested_joins(
+    e: &TypedExpr,
+    spawned: &HashSet<String>,
+    joined: &mut HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match &e.kind {
+        TypedExprKind::TaskJoinExpr { name, .. } => {
+            if !spawned.contains(name) {
+                diagnostics.push(Diagnostic::new(
+                    e.span,
+                    format!(
+                        "join: task '{}' was not spawned in this block (cross-block joins aren't supported in v1)",
+                        name
+                    ),
+                ).with_elaboration(crate::diagnostic_elaborations::task_affine(name)));
+            }
+            if !joined.insert(name.clone()) {
+                diagnostics.push(Diagnostic::new(
+                    e.span,
+                    format!("join: task '{}' was joined twice in the same block", name),
+                ).with_elaboration(crate::diagnostic_elaborations::task_affine(name)));
+            }
+        }
+        TypedExprKind::Binary { op: BinaryOp::And | BinaryOp::Or, .. } => {}
+        TypedExprKind::Binary { left, right, .. } => {
+            note_nested_joins(left, spawned, joined, diagnostics);
+            note_nested_joins(right, spawned, joined, diagnostics);
+        }
+        TypedExprKind::Unary { expr, .. } | TypedExprKind::Cast { expr, .. } => {
+            note_nested_joins(expr, spawned, joined, diagnostics);
+        }
+        TypedExprKind::Call { args, .. } => {
+            for a in args {
+                note_nested_joins(a, spawned, joined, diagnostics);
+            }
+        }
+        TypedExprKind::Tuple { elements } | TypedExprKind::ArrayLit { elements } => {
+            for a in elements {
+                note_nested_joins(a, spawned, joined, diagnostics);
+            }
+        }
+        TypedExprKind::StructLit { fields, .. } => {
+            for (_, a) in fields {
+                note_nested_joins(a, spawned, joined, diagnostics);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn verify_task_affine(body: &[TypedStmt], diagnostics: &mut Vec<Diagnostic>) {
     fn walk(stmts: &[TypedStmt], diagnostics: &mut Vec<Diagnostic>) {
         use std::collections::HashSet;
@@ -13835,8 +13920,27 @@ fn verify_task_affine(body: &[TypedStmt], diagnostics: &mut Vec<Diagnostic>) {
                             ).with_elaboration(crate::diagnostic_elaborations::task_affine(joined_name)));
                         }
                     }
-                    _ => {}
+                    _ => note_nested_joins(expr, &spawned, &mut joined, diagnostics),
                 },
+                // 2026-12-26: `join t` nested in a larger expression
+                // (`print join t;`, `let r = join t + 1;`, `return join t;`)
+                // also consumes t; only the bare `let r = join t;` /
+                // `let _ = join t;` forms used to count, so these were
+                // rejected as "never consumed". A join under `&&`, `||`,
+                // `if` or `match` may not run, so it still does not count.
+                TypedStmt::Print { items } | TypedStmt::EPrint { items } => {
+                    for it in items {
+                        if let crate::ir::TypedPrintItem::Expr(e, _) = it {
+                            note_nested_joins(e, &spawned, &mut joined, diagnostics);
+                        }
+                    }
+                }
+                TypedStmt::Return { expr: e } | TypedStmt::Reassign { expr: e, .. } => {
+                    note_nested_joins(e, &spawned, &mut joined, diagnostics);
+                }
+                TypedStmt::Discard { expr } if !matches!(expr.kind, TypedExprKind::TaskJoinExpr { .. }) => {
+                    note_nested_joins(expr, &spawned, &mut joined, diagnostics);
+                }
                 TypedStmt::Discard { expr } => {
                     if let TypedExprKind::TaskJoinExpr { name: joined_name, .. } = &expr.kind {
                         if !spawned.contains(joined_name) {
@@ -13865,7 +13969,10 @@ fn verify_task_affine(body: &[TypedStmt], diagnostics: &mut Vec<Diagnostic>) {
         // Any name in `spawned` but in neither `joined` nor
         // `detached` is unconsumed.
         let consumed: HashSet<String> = joined.union(&detached).cloned().collect();
-        for name in spawned.difference(&consumed) {
+        // Sorted so the report order is stable (HashSet order is not).
+        let mut unconsumed: Vec<&String> = spawned.difference(&consumed).collect();
+        unconsumed.sort();
+        for name in unconsumed {
             diagnostics.push(Diagnostic::new(
                 crate::span::Span::default(),
                 format!(
@@ -15991,8 +16098,8 @@ fn check_one_stmt(
                     diagnostics.push(Diagnostic::new(
                         *span,
                         format!(
-                            "cannot index-assign to '{}': it is borrowed immutably (&T); \
-                             use '&mut T' in the parameter to allow writes",
+                            "cannot index-assign to '{}': it is borrowed immutably (a read-only `ref`); \
+                             declare the parameter `mut ref` to allow writes",
                             name
                         ),
                     ).with_elaboration(crate::diagnostic_elaborations::assign_to_immutable(name)));
@@ -17364,7 +17471,7 @@ fn check_one_stmt(
                 diagnostics.push(Diagnostic::new(
                     *span,
                     format!(
-                        "cannot move '{}' for iteration: it is a borrow; use '&{}' to iterate",
+                        "cannot move '{}' for iteration: it is a borrow; iterate with `for x in ref {}`",
                         collection, collection
                     ),
                 ).with_elaboration(crate::diagnostic_elaborations::move_out_of_borrowed(collection)));
@@ -24442,8 +24549,8 @@ fn check_ref_mut(
                     Diagnostic::new(
                         inner.span,
                         format!(
-                            "cannot take 'mut ref' on a field of '{}' because the base \
-                             is borrowed immutably (&T)",
+                            "cannot take `mut ref` on a field of '{}' because the base \
+                             is borrowed immutably (a read-only `ref`)",
                             obj_name
                         ),
                     )
@@ -24508,8 +24615,8 @@ fn check_ref_mut(
             Diagnostic::new(
                 inner.span,
                 format!(
-                    "cannot take '&mut' on '{}' because it is borrowed immutably (&T); \
-                     only owned bindings or '&mut T' parameters can be mutably borrowed",
+                    "cannot take `mut ref` on '{}' because it is borrowed immutably (a read-only `ref`); \
+                     only owned bindings or `mut ref` parameters can be mutably borrowed",
                     name
                 ),
             )
@@ -27872,7 +27979,7 @@ fn check_arg_aliasing(
                 Diagnostic::new(
                     span,
                     format!(
-                        "argument list aliases '{}': an '&mut' borrow cannot coexist \
+                        "argument list aliases '{}': a `mut ref` borrow cannot coexist \
                          with another use of the same variable in the same call",
                         target
                     ),
@@ -38904,6 +39011,47 @@ fn coerce_checked(
         return checked;
     }
 
+    // 2026-12-26: `let v: u8 = if b { 250 } else { 5 };` -- an integer
+    // if-expression whose branches are all literals (possibly nested
+    // ifs) takes the target type when every literal fits, like a bare
+    // literal does. It used to be rejected ("got i64").
+    // Same for `let v: Vec<u8> = vec(1, 2, 3);`: a `vec(...)` of integer
+    // literals takes the declared element type when every literal fits.
+    if let (Type::Vec(want), Type::Vec(have)) = (target, checked.ty()) {
+        if want.is_integer() && have.is_integer() {
+            if let TypedExprKind::Call { name, args, .. } = &checked.expr.kind {
+                if name == "vec" && !args.is_empty() {
+                    let mut e = checked.expr.clone();
+                    let mut ok = true;
+                    if let TypedExprKind::Call { args, .. } = &mut e.kind {
+                        for a in args.iter_mut() {
+                            if !retarget_int_literal_tree(a, want) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        e.ty = target.clone();
+                        let mut c = checked;
+                        c.expr = e;
+                        return c;
+                    }
+                }
+            }
+        }
+    }
+    if target.is_integer() && checked.ty().is_integer() {
+        if let TypedExprKind::IfExpr { .. } = &checked.expr.kind {
+            let mut e = checked.expr.clone();
+            if retarget_int_literal_tree(&mut e, target) {
+                let mut c = checked;
+                c.expr = e;
+                return c;
+            }
+        }
+    }
+
     // 2026-12-01: `mut ref T` -> `ref T` (giving up write access is always
     // safe). Type-only: both lower to the same pointer (LLVM `T*`; C `T*`
     // converts implicitly to `const T*`), and the expression tree -- with
@@ -39370,6 +39518,41 @@ fn promoted_integer_type(
             );
             None
         }
+    }
+}
+
+/// Retype an integer literal, a negated literal, or an if-expression
+/// built only from those, to `target`. All-or-nothing: returns false
+/// (leaving `e` partly unchanged is fine, callers use a clone) when any
+/// leaf is not a literal or does not fit.
+fn retarget_int_literal_tree(e: &mut TypedExpr, target: &Type) -> bool {
+    match &mut e.kind {
+        TypedExprKind::Int(v) => {
+            if !value_fits_type(*v, target) {
+                return false;
+            }
+            e.ty = target.clone();
+            true
+        }
+        TypedExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
+            let TypedExprKind::Int(v) = inner.kind else { return false };
+            if !value_fits_type(-v, target) {
+                return false;
+            }
+            inner.ty = target.clone();
+            e.ty = target.clone();
+            true
+        }
+        TypedExprKind::IfExpr { then_value, else_value, .. } => {
+            if !retarget_int_literal_tree(then_value, target)
+                || !retarget_int_literal_tree(else_value, target)
+            {
+                return false;
+            }
+            e.ty = target.clone();
+            true
+        }
+        _ => false,
     }
 }
 

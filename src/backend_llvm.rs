@@ -2608,7 +2608,7 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
         out.push_str("  ret i32 %t\n");
         out.push_str("}\n");
     }
-    drop_declares_shadowed_by_defines(out)
+    drop_declares_shadowed_by_defines(with_ck_helpers(out))
 }
 
 /// A freestanding program may supply its own C-runtime symbols in vani
@@ -10713,7 +10713,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 ));
                 out.push_str(&format!("  {} = load i64, i64* {}\n", v, s));
                 out.push_str(&format!("  {} = load i64, i64* {}\n", acc_old, acc_p));
-                out.push_str(&format!("  {} = add i64 {}, {}\n", acc_new, acc_old, v));
+                out.push_str(&ck_binop(&acc_new, "add", &acc_old, &v));
                 out.push_str(&format!("  store i64 {}, i64* {}\n", acc_new, acc_p));
                 out.push_str(&format!("  {} = add i64 {}, 1\n", i_plus_1, i));
                 out.push_str(&format!("  {} = sdiv i64 {}, {}\n", mean, acc_new, i_plus_1));
@@ -14778,11 +14778,13 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 ));
                 let diff_a = ctx.fresh_tmp();
                 let diff_b = ctx.fresh_tmp();
+                // Checked: if b - a fits, so does a - b (it is its negation
+                // and never MIN), so computing both before the select is fine.
                 out.push_str(&format!(
-                    "  {} = sub i64 {}, {}\n", diff_a, b, a
+                    "  {} = call i64 @intent_ck_sub(i64 {}, i64 {})\n", diff_a, b, a
                 ));
                 out.push_str(&format!(
-                    "  {} = sub i64 {}, {}\n", diff_b, a, b
+                    "  {} = call i64 @intent_ck_sub(i64 {}, i64 {})\n", diff_b, a, b
                 ));
                 let dest = ctx.fresh_tmp();
                 out.push_str(&format!(
@@ -16558,6 +16560,11 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             if name == "str_byte_at" {
                 let s = emit_expr(&args[0], ctx, out);
                 let i = emit_expr(&args[1], ctx, out);
+                // 2026-12-26: bounds-checked. It was a raw `s[i]`, so a
+                // negative or past-the-end index read arbitrary memory.
+                let n = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = call i64 @intent_strlen64(i8* {})\n", n, s));
+                out.push_str(&format!("  call void @__intent_bounds_check(i64 {}, i64 {})\n", i, n));
                 let p = ctx.fresh_tmp();
                 let b = ctx.fresh_tmp();
                 let dest = ctx.fresh_tmp();
@@ -17305,7 +17312,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let should_bump = ctx.fresh_tmp();
                 let q_plus = ctx.fresh_tmp();
                 let dest = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = sdiv i64 {}, {}\n", q, a, b));
+                out.push_str(&format!("  {} = call i64 @intent_ck_sdiv(i64 {}, i64 {})\n", q, a, b));
                 out.push_str(&format!("  {} = srem i64 {}, {}\n", r, a, b));
                 out.push_str(&format!("  {} = icmp ne i64 {}, 0\n", r_nonzero, r));
                 out.push_str(&format!("  {} = icmp slt i64 {}, 0\n", a_neg, a));
@@ -17363,18 +17370,28 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let q_neg = ctx.fresh_tmp();
                 let dest = ctx.fresh_tmp();
                 out.push_str(&format!("  {} = icmp slt i64 {}, 0\n", a_neg, a));
-                out.push_str(&format!("  {} = sub i64 0, {}\n", a_n, a));
+                out.push_str(&format!("  {} = call i64 @intent_ck_sub(i64 0, i64 {})\n", a_n, a));
                 out.push_str(&format!(
                     "  {} = select i1 {}, i64 {}, i64 {}\n", abs_a, a_neg, a_n, a
                 ));
                 out.push_str(&format!("  {} = icmp slt i64 {}, 0\n", b_neg, b));
-                out.push_str(&format!("  {} = sub i64 0, {}\n", b_n, b));
+                out.push_str(&format!("  {} = call i64 @intent_ck_sub(i64 0, i64 {})\n", b_n, b));
                 out.push_str(&format!(
                     "  {} = select i1 {}, i64 {}, i64 {}\n", abs_b, b_neg, b_n, b
                 ));
-                out.push_str(&format!("  {} = sdiv i64 {}, 2\n", half, abs_b));
-                out.push_str(&format!("  {} = add i64 {}, {}\n", sum, abs_a, half));
-                out.push_str(&format!("  {} = sdiv i64 {}, {}\n", q, sum, abs_b));
+                // q = |a| / |b|, rounded up when the remainder is at least
+                // half of |b| (`r >= |b| - r`: no `|a| + |b|/2` overflow).
+                let q0 = ctx.fresh_tmp();
+                let rem = ctx.fresh_tmp();
+                let up = ctx.fresh_tmp();
+                let upi = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = call i64 @intent_ck_sdiv(i64 {}, i64 {})\n", q0, abs_a, abs_b));
+                out.push_str(&format!("  {} = srem i64 {}, {}\n", rem, abs_a, abs_b));
+                out.push_str(&format!("  {} = sub i64 {}, {}\n", half, abs_b, rem));
+                out.push_str(&format!("  {} = icmp sge i64 {}, {}\n", up, rem, half));
+                out.push_str(&format!("  {} = zext i1 {} to i64\n", upi, up));
+                out.push_str(&format!("  {} = add i64 {}, {}\n", sum, q0, upi));
+                out.push_str(&format!("  {} = add i64 {}, 0\n", q, sum));
                 out.push_str(&format!(
                     "  {} = icmp ne i1 {}, {}\n", signs_diff, a_neg, b_neg
                 ));
@@ -17666,6 +17683,11 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let shift = ctx.fresh_tmp();
                 let power = ctx.fresh_tmp();
                 let dest = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  call i64 @intent_ck_le(i64 {}, i64 4611686018427387904, i8* {})\n",
+                    n,
+                    crate::ssa_backend_llvm::trap_msg_ref(".msg.ovf.i64.mul", "integer overflow in i64 mul\n")
+                ));
                 out.push_str(&format!("  {} = icmp sle i64 {}, 1\n", le_one, n));
                 out.push_str(&format!("  {} = sub i64 {}, 1\n", n_minus, n));
                 out.push_str(&format!(
@@ -17734,8 +17756,20 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let b = emit_expr(&args[1], ctx, out);
                 let q = ctx.fresh_tmp();
                 let r = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = sdiv i64 {}, {}\n", q, a, b));
-                out.push_str(&format!("  {} = srem i64 {}, {}\n", r, a, b));
+                // Checked: zero divisor and MIN / -1 trap. mod_floor by -1
+                // is 0 for every a, so divide by 1 there instead (MIN % -1
+                // would otherwise trap).
+                if name == "i64_div_floor" {
+                    out.push_str(&format!("  {} = call i64 @intent_ck_sdiv(i64 {}, i64 {})\n", q, a, b));
+                    out.push_str(&format!("  {} = srem i64 {}, {}\n", r, a, b));
+                } else {
+                    let bm1 = ctx.fresh_tmp();
+                    let bsafe = ctx.fresh_tmp();
+                    out.push_str(&format!("  {} = icmp eq i64 {}, -1\n", bm1, b));
+                    out.push_str(&format!("  {} = select i1 {}, i64 1, i64 {}\n", bsafe, bm1, b));
+                    out.push_str(&format!("  {} = call i64 @intent_ck_srem(i64 {}, i64 {})\n", r, a, bsafe));
+                    out.push_str(&format!("  {} = add i64 0, 0\n", q));
+                }
                 // need_adjust = (r != 0) && ((a ^ b) < 0)
                 let r_nz = ctx.fresh_tmp();
                 let xor = ctx.fresh_tmp();
@@ -17801,11 +17835,20 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                             dest, x
                         ));
                     }
-                    Type::I64 | Type::U64 => {
+                    // 2026-12-26: abs(MIN) has no positive value; trap like
+                    // `-x` does (llabs returned MIN, UB in C).
+                    Type::I64 => {
+                        let neg = ctx.fresh_tmp();
+                        let isneg = ctx.fresh_tmp();
+                        out.push_str(&format!("  {} = icmp slt i64 {}, 0\n", isneg, x));
+                        out.push_str(&format!("  {} = call i64 @intent_ck_sub(i64 0, i64 {})\n", neg, x));
                         out.push_str(&format!(
-                            "  {} = call i64 @llabs(i64 {})\n",
-                            dest, x
+                            "  {} = select i1 {}, i64 {}, i64 {}\n",
+                            dest, isneg, neg, x
                         ));
+                    }
+                    Type::U64 | Type::U32 | Type::U16 | Type::U8 => {
+                        return x;
                     }
                     other => {
                         // abs() preserves the argument's integer
@@ -17819,6 +17862,20 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         out.push_str(&format!(
                             "  {} = call i64 @llabs(i64 {})\n",
                             abs64, x64
+                        ));
+                        let (maxv, tyname) = match other {
+                            Type::I8 => (127i64, "i8"),
+                            Type::I16 => (32767, "i16"),
+                            _ => (2147483647, "i32"),
+                        };
+                        out.push_str(&format!(
+                            "  call i64 @intent_ck_le(i64 {}, i64 {}, i8* {})\n",
+                            abs64,
+                            maxv,
+                            crate::ssa_backend_llvm::trap_msg_ref(
+                                &format!(".msg.ovf.{}.sub", tyname),
+                                &format!("integer overflow in {} sub\n", tyname)
+                            )
                         ));
                         out.push_str(&format!(
                             "  {} = trunc i64 {} to {}\n",
@@ -19180,6 +19237,40 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     let v = ctx.fresh_tmp();
                     out.push_str(&format!("  {} = load {}, {}* {}\n", v, elt_ty, elt_ty, p));
                     return v;
+                }
+            }
+            // 2026-12-26: a Vec VALUE from any other expression -- a
+            // builtin's result such as `vec_running_sum(ref v)[2]` (user
+            // calls take the SSA path) -- bounds-check, load, then free
+            // the temporary, the same shape the SSA LLVM backend emits.
+            // This hit the unreachable! below and crashed the compiler.
+            if let Type::Vec(element) = array.ty.clone() {
+                if element.is_copy() && *element != Type::Bool {
+                    let s_ty = vec_struct_name(&element);
+                    let elt_ty = llvm_type_string(&element);
+                    let v = emit_expr(array, ctx, out);
+                    let idx_v = emit_index_expr(index, ctx, out);
+                    let idx_i64 = widen_index_to_64(&idx_v, &index.ty, ctx, out);
+                    let len_v = ctx.fresh_tmp();
+                    out.push_str(&format!("  {} = extractvalue {} {}, 1\n", len_v, s_ty, v));
+                    out.push_str(&format!(
+                        "  call void @__intent_bounds_check(i64 {}, i64 {})\n",
+                        idx_i64, len_v
+                    ));
+                    let data = ctx.fresh_tmp();
+                    out.push_str(&format!("  {} = extractvalue {} {}, 0\n", data, s_ty, v));
+                    let p = ctx.fresh_tmp();
+                    out.push_str(&format!(
+                        "  {} = getelementptr {}, {}* {}, i64 {}\n",
+                        p, elt_ty, elt_ty, data, idx_i64
+                    ));
+                    let r = ctx.fresh_tmp();
+                    out.push_str(&format!("  {} = load {}, {}* {}\n", r, elt_ty, elt_ty, p));
+                    out.push_str(&format!(
+                        "  call void @intent_vec_{}__free({} {})\n",
+                        vec_struct_tag(&element), s_ty, v
+                    ));
+                    return r;
                 }
             }
             // 2026-12-23: an array VALUE from any other expression --
@@ -22252,9 +22343,9 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
     out.push_str("  %vdt_yslot = getelementptr i64, i64* %vdt_ysrc, i64 %vdt_i\n");
     out.push_str("  %vdt_xv = load i64, i64* %vdt_xslot\n");
     out.push_str("  %vdt_yv = load i64, i64* %vdt_yslot\n");
-    out.push_str("  %vdt_prod = mul i64 %vdt_xv, %vdt_yv\n");
+    out.push_str("  %vdt_prod = call i64 @intent_ck_mul(i64 %vdt_xv, i64 %vdt_yv)\n");
     out.push_str("  %vdt_acc_cur = load i64, i64* %vdt_acc_p\n");
-    out.push_str("  %vdt_acc_new = add i64 %vdt_acc_cur, %vdt_prod\n");
+    out.push_str("  %vdt_acc_new = call i64 @intent_ck_add(i64 %vdt_acc_cur, i64 %vdt_prod)\n");
     out.push_str("  store i64 %vdt_acc_new, i64* %vdt_acc_p\n");
     out.push_str("  %vdt_i_next = add i64 %vdt_i, 1\n");
     out.push_str("  store i64 %vdt_i_next, i64* %vdt_i_p\n");
@@ -22295,7 +22386,7 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
     out.push_str("  %vrs_slot_src = getelementptr i64, i64* %vrs_src, i64 %vrs_i\n");
     out.push_str("  %vrs_val = load i64, i64* %vrs_slot_src\n");
     out.push_str("  %vrs_acc_cur = load i64, i64* %vrs_acc_p\n");
-    out.push_str("  %vrs_acc_new = add i64 %vrs_acc_cur, %vrs_val\n");
+    out.push_str("  %vrs_acc_new = call i64 @intent_ck_add(i64 %vrs_acc_cur, i64 %vrs_val)\n");
     out.push_str("  store i64 %vrs_acc_new, i64* %vrs_acc_p\n");
     out.push_str("  %vrs_slot_dst = getelementptr i64, i64* %vrs_buf, i64 %vrs_i\n");
     out.push_str("  store i64 %vrs_acc_new, i64* %vrs_slot_dst\n");
@@ -22422,9 +22513,9 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
             "  %{p}_acc_cur = load i64, i64* %{p}_acc_p\n",
             p = prefix,
         ));
-        out.push_str(&format!(
-            "  %{p}_acc_new = {op_ir} i64 %{p}_acc_cur, %{p}_val\n",
-            p = prefix, op_ir = ir_op,
+        out.push_str(&ck_binop(
+            &format!("%{}_acc_new", prefix), ir_op,
+            &format!("%{}_acc_cur", prefix), &format!("%{}_val", prefix),
         ));
         out.push_str(&format!(
             "  store i64 %{p}_acc_new, i64* %{p}_acc_p\n",
@@ -23291,7 +23382,7 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
         out.push_str(&format!(
             "  %{p}_acc_old = load i64, i64* %{p}_acc_p\n", p = p));
         out.push_str(&format!(
-            "  %{p}_acc_new = add i64 %{p}_acc_old, %{p}_x\n", p = p));
+            "  %{p}_acc_new = call i64 @intent_ck_add(i64 %{p}_acc_old, i64 %{p}_x)\n", p = p));
         out.push_str(&format!(
             "  store i64 %{p}_acc_new, i64* %{p}_acc_p\n", p = p));
         out.push_str(&format!(
@@ -25977,9 +26068,9 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
                 "  %{p}_acc_old = load i64, i64* %{p}_a0_p\n",
                 p = prefix,
             ));
-            out.push_str(&format!(
-                "  %{p}_acc_new = {op_ir} i64 %{p}_acc_old, %{p}_v0\n",
-                p = prefix, op_ir = ir_op,
+            out.push_str(&ck_binop(
+                &format!("%{}_acc_new", prefix), ir_op,
+                &format!("%{}_acc_old", prefix), &format!("%{}_v0", prefix),
             ));
             out.push_str(&format!(
                 "  store i64 %{p}_acc_new, i64* %{p}_a0_p\n",
@@ -26081,9 +26172,9 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
                 "  %{p}_acc_old1 = load i64, i64* %{p}_a1_p\n",
                 p = prefix,
             ));
-            out.push_str(&format!(
-                "  %{p}_acc_new1 = {op_ir} i64 %{p}_acc_old1, %{p}_v1\n",
-                p = prefix, op_ir = ir_op,
+            out.push_str(&ck_binop(
+                &format!("%{}_acc_new1", prefix), ir_op,
+                &format!("%{}_acc_old1", prefix), &format!("%{}_v1", prefix),
             ));
             out.push_str(&format!(
                 "  store i64 %{p}_acc_new1, i64* %{p}_a1_p\n",
@@ -26191,9 +26282,9 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
                 "  %{p}_acc_old = load i64, i64* %{p}_a_p\n",
                 p = prefix,
             ));
-            out.push_str(&format!(
-                "  %{p}_acc_new = {op_ir} i64 %{p}_acc_old, %{p}_v\n",
-                p = prefix, op_ir = ir_op,
+            out.push_str(&ck_binop(
+                &format!("%{}_acc_new", prefix), ir_op,
+                &format!("%{}_acc_old", prefix), &format!("%{}_v", prefix),
             ));
             out.push_str(&format!(
                 "  store i64 %{p}_acc_new, i64* %{p}_a_p\n",
@@ -27405,15 +27496,102 @@ pub(crate) fn emit_intent_str_pad_definitions(out: &mut String) {
 /// three are pure i64-only with no external dependency, so we
 /// can emit them unconditionally and let LLVM DCE drop unused
 /// ones.
+/// 2026-12-26: checked i64 helpers called by the math builtins (abs,
+/// i64_pow, i64_div_floor, ...) and the Vec reductions (vec_sum, ...).
+/// Those used raw `add`/`mul`/`sdiv`, so overflow wrapped silently and a
+/// zero divisor crashed the process. Appended to a finished module only
+/// when something in it calls them (so a module that does not use them is
+/// byte-for-byte unchanged), with their own message globals and, when the
+/// module lacks it (SSA path), the `__intent_trap` helper.
+pub(crate) fn with_ck_helpers(mut out: String) -> String {
+    if !out.contains("@intent_ck_") {
+        return out;
+    }
+    let mut add = String::new();
+    let msg = |add: &mut String, name: &str, text: &str| -> String {
+        add.push_str(&crate::ssa_backend_llvm::trap_msg_global_def(name, text));
+        crate::ssa_backend_llvm::trap_msg_ref(name, text)
+    };
+    for op in ["add", "sub", "mul"] {
+        if !out.contains(&format!("@intent_ck_{}(", op)) {
+            continue;
+        }
+        let m = msg(&mut add, &format!(".msg.ck.{}", op), &format!("integer overflow in i64 {}\n", op));
+        add.push_str(&format!(
+            "define internal i64 @intent_ck_{op}(i64 %a, i64 %b) alwaysinline {{\n\
+             entry:\n  %r = call {{i64, i1}} @llvm.s{op}.with.overflow.i64(i64 %a, i64 %b)\n  \
+             %o = extractvalue {{i64, i1}} %r, 1\n  br i1 %o, label %bad, label %ok\n\
+             bad:\n  call void @__intent_trap(i8* {m})\n  unreachable\n\
+             ok:\n  %v = extractvalue {{i64, i1}} %r, 0\n  ret i64 %v\n}}\n",
+            op = op,
+            m = m,
+        ));
+    }
+    for (op, inst) in [("div", "sdiv"), ("rem", "srem")] {
+        if !out.contains(&format!("@intent_ck_s{}(", op)) {
+            continue;
+        }
+        let dz = msg(&mut add, &format!(".msg.ck.dz.{}", op), "division by zero\n");
+        let m = msg(&mut add, &format!(".msg.ck.{}", op), &format!("integer overflow in i64 {}\n", op));
+        add.push_str(&format!(
+            "define internal i64 @intent_ck_s{op}(i64 %a, i64 %b) alwaysinline {{\n\
+             entry:\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %zero, label %nz\n\
+             zero:\n  call void @__intent_trap(i8* {dz})\n  unreachable\n\
+             nz:\n  %am = icmp eq i64 %a, -9223372036854775808\n  %bm = icmp eq i64 %b, -1\n  \
+             %o = and i1 %am, %bm\n  br i1 %o, label %bad, label %ok\n\
+             bad:\n  call void @__intent_trap(i8* {m})\n  unreachable\n\
+             ok:\n  %v = {inst} i64 %a, %b\n  ret i64 %v\n}}\n",
+            op = op,
+            inst = inst,
+            dz = dz,
+            m = m,
+        ));
+    }
+    if out.contains("@intent_ck_le(") {
+        add.push_str(
+            "define internal i64 @intent_ck_le(i64 %v, i64 %max, i8* %msg) alwaysinline {\n\
+             entry:\n  %o = icmp sgt i64 %v, %max\n  br i1 %o, label %bad, label %ok\n\
+             bad:\n  call void @__intent_trap(i8* %msg)\n  unreachable\n\
+             ok:\n  ret i64 %v\n}\n",
+        );
+    }
+    if !out.contains("define internal void @__intent_trap(") {
+        if !out.contains("@dprintf(i32, i8*, ...)") {
+            add.push_str("declare i32 @dprintf(i32, i8*, ...)\n");
+        }
+        if !out.contains("declare void @exit(i32)") {
+            add.push_str("declare void @exit(i32) noreturn\n");
+        }
+        add.push_str(
+            "define internal void @__intent_trap(i8* %msg) alwaysinline noreturn {\n\
+             entry:\n  call i32 (i32, i8*, ...) @dprintf(i32 2, i8* %msg)\n  \
+             call void @exit(i32 3)\n  unreachable\n}\n",
+        );
+    }
+    out.push_str(&add);
+    out
+}
+
+/// `dest = a <op> b` for an i64 Vec reduction step: `add`/`mul` go
+/// through the overflow-trapping `@intent_ck_*` helpers (2026-12-26:
+/// vec_sum, vec_product, vec_dot, ... used to wrap silently), the
+/// bitwise monoids stay plain instructions.
+fn ck_binop(dest: &str, ir_op: &str, a: &str, b: &str) -> String {
+    match ir_op {
+        "add" | "mul" | "sub" => format!("  {} = call i64 @intent_ck_{}(i64 {}, i64 {})\n", dest, ir_op, a, b),
+        _ => format!("  {} = {} i64 {}, {}\n", dest, ir_op, a, b),
+    }
+}
+
 pub(crate) fn emit_intent_i64_math_definitions(out: &mut String) {
     // i64 abs via select.
     // gcd(a, b): Euclidean iteration after absolutizing both.
     out.push_str("define i64 @intent_i64_gcd(i64 %a, i64 %b) {\n");
     out.push_str("  %g_a_neg = icmp slt i64 %a, 0\n");
-    out.push_str("  %g_a_n = sub i64 0, %a\n");
+    out.push_str("  %g_a_n = call i64 @intent_ck_sub(i64 0, i64 %a)\n");
     out.push_str("  %g_a = select i1 %g_a_neg, i64 %g_a_n, i64 %a\n");
     out.push_str("  %g_b_neg = icmp slt i64 %b, 0\n");
-    out.push_str("  %g_b_n = sub i64 0, %b\n");
+    out.push_str("  %g_b_n = call i64 @intent_ck_sub(i64 0, i64 %b)\n");
     out.push_str("  %g_b = select i1 %g_b_neg, i64 %g_b_n, i64 %b\n");
     out.push_str("  %g_a_p = alloca i64\n");
     out.push_str("  %g_b_p = alloca i64\n");
@@ -27445,14 +27623,14 @@ pub(crate) fn emit_intent_i64_math_definitions(out: &mut String) {
     out.push_str("  ret i64 0\n");
     out.push_str("l_calc:\n");
     out.push_str("  %l_a_neg = icmp slt i64 %a, 0\n");
-    out.push_str("  %l_a_n = sub i64 0, %a\n");
+    out.push_str("  %l_a_n = call i64 @intent_ck_sub(i64 0, i64 %a)\n");
     out.push_str("  %l_aa = select i1 %l_a_neg, i64 %l_a_n, i64 %a\n");
     out.push_str("  %l_b_neg = icmp slt i64 %b, 0\n");
-    out.push_str("  %l_b_n = sub i64 0, %b\n");
+    out.push_str("  %l_b_n = call i64 @intent_ck_sub(i64 0, i64 %b)\n");
     out.push_str("  %l_bb = select i1 %l_b_neg, i64 %l_b_n, i64 %b\n");
     out.push_str("  %l_g = call i64 @intent_i64_gcd(i64 %l_aa, i64 %l_bb)\n");
     out.push_str("  %l_div = sdiv i64 %l_aa, %l_g\n");
-    out.push_str("  %l_r = mul i64 %l_div, %l_bb\n");
+    out.push_str("  %l_r = call i64 @intent_ck_mul(i64 %l_div, i64 %l_bb)\n");
     out.push_str("  ret i64 %l_r\n");
     out.push_str("}\n\n");
 
@@ -27481,14 +27659,17 @@ pub(crate) fn emit_intent_i64_math_definitions(out: &mut String) {
     out.push_str("  br i1 %p_e_odd, label %p_mul, label %p_square\n");
     out.push_str("p_mul:\n");
     out.push_str("  %p_r_cur = load i64, i64* %p_r_p\n");
-    out.push_str("  %p_r_new = mul i64 %p_r_cur, %p_b_cur\n");
+    out.push_str("  %p_r_new = call i64 @intent_ck_mul(i64 %p_r_cur, i64 %p_b_cur)\n");
     out.push_str("  store i64 %p_r_new, i64* %p_r_p\n");
     out.push_str("  br label %p_square\n");
     out.push_str("p_square:\n");
-    out.push_str("  %p_b_sq = mul i64 %p_b_cur, %p_b_cur\n");
-    out.push_str("  store i64 %p_b_sq, i64* %p_b_p\n");
     out.push_str("  %p_e_next = ashr i64 %p_e_cur, 1\n");
     out.push_str("  store i64 %p_e_next, i64* %p_e_p\n");
+    out.push_str("  %p_more = icmp sgt i64 %p_e_next, 0\n");
+    out.push_str("  br i1 %p_more, label %p_sq, label %p_head\n");
+    out.push_str("p_sq:\n");
+    out.push_str("  %p_b_sq = call i64 @intent_ck_mul(i64 %p_b_cur, i64 %p_b_cur)\n");
+    out.push_str("  store i64 %p_b_sq, i64* %p_b_p\n");
     out.push_str("  br label %p_head\n");
     out.push_str("p_fin:\n");
     out.push_str("  %p_r = load i64, i64* %p_r_p\n");
@@ -43070,6 +43251,7 @@ fn emit_vec_bool_helpers_llvm(out: &mut String) {
         s = s
     ));
     // ---- pop_mut(*xs) -> i1
+    out.push_str(&crate::ssa_backend_llvm::trap_msg_global_def(".msg.pop_empty_bool", "pop on empty Vec<bool>\n"));
     out.push_str(&format!(
         "define i1 @intent_vec_bool__pop_mut({s}* %xs) {{\n\
          \x20 %v    = load {s}, {s}* %xs\n\
@@ -43077,7 +43259,7 @@ fn emit_vec_bool_helpers_llvm(out: &mut String) {
          \x20 %ok   = icmp ugt i64 %len, 0\n\
          \x20 br i1 %ok, label %do_pop, label %empty\n\
          empty:\n\
-         \x20 call void @exit(i32 3)\n\
+         \x20 call void @__intent_trap(i8* {msg})\n\
          \x20 unreachable\n\
          do_pop:\n\
          \x20 %nl   = sub i64 %len, 1\n\
@@ -43093,7 +43275,8 @@ fn emit_vec_bool_helpers_llvm(out: &mut String) {
          \x20 %res  = trunc i64 %bit to i1\n\
          \x20 ret i1 %res\n\
          }}\n",
-        s = s
+        s = s,
+        msg = crate::ssa_backend_llvm::trap_msg_ref(".msg.pop_empty_bool", "pop on empty Vec<bool>\n")
     ));
     // ---- free(xs): free the data buffer
     out.push_str(&format!(
@@ -43358,6 +43541,12 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
     // shape to a follow-up.
     let element_is_array = matches!(element, Type::Array { .. });
     if !element_is_array {
+        // Message for the empty-pop trap below (it used to exit(3)
+        // silently while the C backend printed "pop on empty Vec").
+        let pop_msg_name = format!(".msg.pop_empty.{}", tag);
+        out.push_str(&crate::ssa_backend_llvm::trap_msg_global_def(&pop_msg_name, "pop on empty Vec\n"));
+        out.push_str(&crate::ssa_backend_llvm::trap_msg_global_def(&format!(".msg.sr_abort.{}", tag), "swap_remove: index out of bounds\n"));
+        out.push_str(&crate::ssa_backend_llvm::trap_msg_global_def(&format!(".msg.ins_abort.{}", tag), "insert: index out of bounds\n"));
         out.push_str(&format!(
             "define {} {}({}* %xs_pp) {{\n",
             elt_ty, pop_mut_name, s_ty
@@ -43374,7 +43563,10 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
         // crash-report class BUG-106/113/115/117 fixed elsewhere;
         // this Vec-mutator-builtin guard (and the other pop/
         // swap_remove/insert sites in this file) were missed.
-        out.push_str("  call void @exit(i32 3)\n");
+        out.push_str(&format!(
+            "  call void @__intent_trap(i8* {})\n",
+            crate::ssa_backend_llvm::trap_msg_ref(&pop_msg_name, "pop on empty Vec\n")
+        ));
         out.push_str("  unreachable\n");
         out.push_str("ok_pp:\n");
         out.push_str("  %new_len_pp = sub i64 %len_pv, 1\n");
@@ -43429,9 +43621,12 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
         out.push_str("  %sr_oob = icmp uge i64 %i, %sr_len\n");
         out.push_str("  br i1 %sr_oob, label %sr_abort, label %sr_ok\n");
         out.push_str("sr_abort:\n");
-        // BUG-120: exit(3), not abort() -- see the comment on
-        // `pop_mut`'s `abort_pp` block above.
-        out.push_str("  call void @exit(i32 3)\n");
+        // BUG-120: exit(3) via __intent_trap, with the same message the
+        // C backend prints (this used to exit silently).
+        out.push_str(&format!(
+            "  call void @__intent_trap(i8* {})\n",
+            crate::ssa_backend_llvm::trap_msg_ref(&format!(".msg.sr_abort.{}", tag), "swap_remove: index out of bounds\n")
+        ));
         out.push_str("  unreachable\n");
         out.push_str("sr_ok:\n");
         out.push_str(&format!(
@@ -43495,9 +43690,12 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
         out.push_str("  %ins_oob = icmp ugt i64 %i, %ins_len\n");
         out.push_str("  br i1 %ins_oob, label %ins_abort, label %ins_check_cap\n");
         out.push_str("ins_abort:\n");
-        // BUG-120: exit(3), not abort() -- see the comment on
-        // `pop_mut`'s `abort_pp` block above.
-        out.push_str("  call void @exit(i32 3)\n");
+        // BUG-120: exit(3) via __intent_trap, with the same message the
+        // C backend prints (this used to exit silently).
+        out.push_str(&format!(
+            "  call void @__intent_trap(i8* {})\n",
+            crate::ssa_backend_llvm::trap_msg_ref(&format!(".msg.ins_abort.{}", tag), "insert: index out of bounds\n")
+        ));
         out.push_str("  unreachable\n");
         out.push_str("ins_check_cap:\n");
         out.push_str("  %ins_new_len = add i64 %ins_len, 1\n");
@@ -44844,7 +45042,7 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
         out.push_str("  %slot = getelementptr i64, i64* %data, i64 %i\n");
         out.push_str("  %v = load i64, i64* %slot\n");
         out.push_str("  %acc = load i64, i64* %acc_p\n");
-        out.push_str("  %next = add i64 %acc, %v\n");
+        out.push_str("  %next = call i64 @intent_ck_add(i64 %acc, i64 %v)\n");
         out.push_str("  store i64 %next, i64* %acc_p\n");
         out.push_str("  %i_n = add i64 %i, 1\n");
         out.push_str("  store i64 %i_n, i64* %i_p\n");
@@ -44883,7 +45081,7 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
         out.push_str("  %slot = getelementptr i64, i64* %data, i64 %i\n");
         out.push_str("  %v = load i64, i64* %slot\n");
         out.push_str("  %acc = load i64, i64* %acc_p\n");
-        out.push_str("  %next = mul i64 %acc, %v\n");
+        out.push_str("  %next = call i64 @intent_ck_mul(i64 %acc, i64 %v)\n");
         out.push_str("  store i64 %next, i64* %acc_p\n");
         out.push_str("  %i_n = add i64 %i, 1\n");
         out.push_str("  store i64 %i_n, i64* %i_p\n");
