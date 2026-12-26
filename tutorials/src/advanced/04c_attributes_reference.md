@@ -342,6 +342,17 @@ static IRQ_FROM_KERNEL: [u8; 16];   // asm: ldr r2, =IRQ_FROM_KERNEL
 compiler then drops its own declaration of any symbol the program
 defines, so no C runtime is needed.
 
+Some builtins lower to C-runtime calls, so a freestanding program that
+uses them must define those symbols (otherwise the link fails with an
+undefined reference):
+
+| Builtin | Needs |
+|---|---|
+| `copy_within`, `str_copy_to` | `memmove` (overlap-safe). On 32-bit ARM, LLVM may also emit `__aeabi_memmove`, `__aeabi_memmove4`, `__aeabi_memmove8`. |
+| `str_byte_at`, `str_copy_to`, `str_len_bytes` | nothing extra: they use the compiler's own internal `strlen` |
+
+DhruvaOS defines these in `kernel/core/runtime.vani`.
+
 ---
 
 ### `#[align(N)]`

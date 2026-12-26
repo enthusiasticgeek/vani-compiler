@@ -175,7 +175,9 @@ fn main() -> i64 {
 Output (both backends): `5`, `104`, `111`, `0`, then
 `index out of bounds: 5, len 5` and exit code 3 (5 bytes do not fit in
 the 4 left after offset 12). For a buffer at a fixed address, pass
-`addr_slice(addr, size)` as `dst`.
+`addr_slice(addr, size)` as `dst`. `str_copy_to` (like `copy_within`)
+calls `memmove`, so a freestanding program must define it (see
+[Attributes reference](../advanced/04c_attributes_reference.md)).
 
 ## A slice keeps its source borrowed
 

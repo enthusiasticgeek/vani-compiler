@@ -554,7 +554,10 @@ What to watch for:
   tables filled only from `f as i64` of matching functions.
 - **No C runtime needed.** A freestanding program may define C-runtime
   symbols itself (`#[no_mangle] fn memcpy`, `strlen`, ...). The
-  compiler then drops its own declaration of that symbol.
+  compiler then drops its own declaration of that symbol. Builtins that
+  lower to a C-runtime call need that symbol defined: `copy_within` and
+  `str_copy_to` call `memmove` (see the table in
+  [Attributes reference](04c_attributes_reference.md)).
 - **These are real-system tools.** DhruvaOS uses exactly these for its
   kernel state, scheduler bookkeeping, driver tables and the VideoCore
   mailbox buffer.
