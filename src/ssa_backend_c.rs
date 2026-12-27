@@ -3553,7 +3553,10 @@ fn c_const(c: &Const) -> String {
         // not a valid `long long` literal, and `-(...)` of it is UB; spell
         // MIN as INT64_MIN and big unsigned values with a ULL suffix.
         Const::Int(v) if *v == i64::MIN as i128 => "INT64_MIN".to_string(),
-        Const::Int(v) if *v > i64::MAX as i128 => format!("(int64_t){}ULL", v),
+        // No (int64_t) cast: that made a u64 constant above i64::MAX
+        // negative, so `C >> k` shifted arithmetically (MAX >> 59 gave
+        // MAX, not 31) and `/` / `%` divided signed (2026-12-27).
+        Const::Int(v) if *v > i64::MAX as i128 => format!("{}ULL", v),
         Const::Int(v) => format!("(int64_t){}LL", v),
         Const::Bool(true) => "true".to_string(),
         Const::Bool(false) => "false".to_string(),

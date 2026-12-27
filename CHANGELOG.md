@@ -81,6 +81,7 @@
 - Collections audit (tools/combo_fuzz/coll_audit.py: random operation sequences, C vs LLVM vs a Python model):
   - `bst_remove` left a hole in the node arena but decremented `len`, which is also the next free slot, so the next `bst_insert` overwrote a live node (wrong results, hangs, segfaults on both backends). The arena is now kept dense.
   - The manual called `BinaryHeap` a max-heap; it is a min-heap (as the tutorial says).
+- C backend miscompiles found by gen_arith fuzzing: a u64 constant above `i64::MAX` was emitted as a negative `int64_t` by the SSA C path (`MAX >> 59` gave MAX; `/` and `%` divided signed); u8/u16 `if`-expression arms and tree-C u8/u16 `<<` kept the bits C's int promotion adds, so a cast, comparison or division saw the untruncated value.
 - String literals with a control character followed by a hex digit (`"a\0bc"`, `"\x01f"`) miscompiled on the C backend: control characters were written as greedy `\xHH` C escapes, which swallowed the following digits. They are octal escapes now.
 - The manual's string example used `str_len` / `str_concat` / `str_find`, which do not exist; it now uses `len`, `+` and `str_index_of` (which returns `Option<i64>`), and notes that a `\0` ends a `Str`.
 - New audit tools: tools/combo_fuzz/coll_audit.py (collections vs a Python model), graph_audit.py (graph algorithms vs Python), and vec_audit.py now covers closure-taking, Option-returning and string built-ins. Audit timeouts kill the whole process group (hung programs were left running as orphans).

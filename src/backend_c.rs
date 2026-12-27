@@ -17706,6 +17706,15 @@ fn emit_expr(expr: &TypedExpr) -> String {
             }
             let t = emit_expr(then_value);
             let e = emit_expr(else_value);
+            // C promotes 8/16-bit operands to int, so an arm like
+            // `a << b` or `~a` on u16 carries bits above 16 that only a
+            // store would drop; `(if c { a } else { a << b }) as u64`
+            // printed the untruncated value. Cast each arm back to the
+            // narrow type (2026-12-27).
+            if matches!(expr.ty, Type::I8 | Type::I16 | Type::U8 | Type::U16) {
+                let cty = c_type_name(&expr.ty);
+                return format!("(({}) ? (({cty})({})) : (({cty})({})))", c, t, e, cty = cty);
+            }
             format!("(({}) ? ({}) : ({}))", c, t, e)
         }
         TypedExprKind::Block { stmts, tail } => {
@@ -23204,6 +23213,13 @@ fn emit_binary(
             _ => ("int64_t", "uint64_t"),
         };
         return format!("(({})(({})({}) << {}))", st, ut, left_str, right_expr);
+    }
+    // u8 / u16 `<<` computes in promoted int: truncate, or a comparison
+    // or division on the result sees bits above the type's width
+    // (`(a << b) >= c` on u16 compared the wide value, 2026-12-27).
+    if matches!(op, BinaryOp::Shl) && matches!(left.ty, Type::U8 | Type::U16) {
+        let ut = if left.ty == Type::U8 { "uint8_t" } else { "uint16_t" };
+        return format!("(({})({} << {}))", ut, left_str, right_expr);
     }
     format!("({} {} {})", left_str, op.display_symbol(), right_expr)
 }

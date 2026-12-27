@@ -243,11 +243,10 @@ def program(r, n_exprs):
 
 
 def run(vanic, path, backend):
-    try:
-        p = subprocess.run([vanic, "run", path, f"--backend={backend}"], capture_output=True, text=True, timeout=120)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return -999, "", "timeout"
+    # shared runner: kills the whole process group on a timeout
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from builtin_audit import run as _run
+    return _run(vanic, path, backend)
 
 
 def main():

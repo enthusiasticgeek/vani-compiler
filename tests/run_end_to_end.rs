@@ -17192,3 +17192,18 @@ fn control_char_escape_followed_by_hex_digit_matches_across_backends() {
         assert_eq!(code, Some(0), "stderr: {err}");
     }
 }
+
+// 2026-12-27 (gen_arith fuzz): three C-backend miscompiles of unsigned /
+// narrow integer arithmetic. (1) SSA-C emitted a u64 constant above
+// i64::MAX as `(int64_t)NULL`, so `MAX >> 59` shifted arithmetically (MAX,
+// not 31). (2) A u8/u16 `if` expression's arms were not cast back to the
+// narrow type, so `(if c { a } else { a << b }) as u64` kept bits above 16.
+// (3) tree-C u8/u16 `<<` compared/divided the untruncated promoted value.
+#[test]
+fn unsigned_and_narrow_integer_ops_match_across_backends() {
+    let src = "fn b() -> u64 { return 18446744073709551615 >> (59 as u64); }\nfn d() -> u64 { return 18446744073709551615 / (3 as u64); }\nfn t(c: bool, a: u16, s: u16) -> u64 { return (if c { a } else { a << s }) as u64; }\nfn n(c: bool, a: u16, s: u16) -> u64 { return (if c { a } else { ~(a << s) }) as u64; }\nfn f(a: u16, s: u16, c: u16, z: bool) -> u8 { return if ((a << s) >= c) { 1 as u8 } else { if z { 2 as u8 } else { 3 as u8 } }; }\nfn main() -> i64 {\n  print b(), d();\n  print t(false, 9147 as u16, 13 as u16), n(false, 9147 as u16, 13 as u16);\n  print f(42653 as u16, 9 as u16, 32767 as u16, true);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("narrow-unsigned", src) {
+        assert_eq!(out, "31 6148914691236517205\n24576 40959\n2\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}

@@ -125,7 +125,7 @@ class G:
             body = self.block(d - 1)
             self.loop_depth -= 1
             self.uid += 1
-            return ("for", f"i{self.uid}", lo, hi, step, down, body)
+            return ("for", f"li{self.uid}", lo, hi, step, down, body)
         if k < 0.92 and d > 0:
             self.uid += 1
             self.loop_depth += 1
@@ -408,11 +408,10 @@ def run_stmt(st, s):
 
 
 def run(vanic, path, be):
-    try:
-        p = subprocess.run([vanic, "run", path, f"--backend={be}"], capture_output=True, text=True, timeout=120)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return -999, "", "timeout"
+    # shared runner: kills the whole process group on a timeout
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from builtin_audit import run as _run
+    return _run(vanic, path, be)
 
 
 def main():
