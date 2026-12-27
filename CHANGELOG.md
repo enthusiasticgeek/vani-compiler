@@ -78,6 +78,12 @@
   - `vec_range` over more than `i64::MAX / 8` elements wrapped its byte count on LLVM (small buffer, overrun, crash); it now traps "out of memory" like C.
   - `vec_clamp_scalar` with `lo > hi` returned `hi` on LLVM and `lo` on C; both give `lo` now, like `i64_clamp`.
   - `vec_fill(n, mut ref v)` is a compile error (it made n aliases of one mutable borrow).
+- Collections audit (tools/combo_fuzz/coll_audit.py: random operation sequences, C vs LLVM vs a Python model):
+  - `bst_remove` left a hole in the node arena but decremented `len`, which is also the next free slot, so the next `bst_insert` overwrote a live node (wrong results, hangs, segfaults on both backends). The arena is now kept dense.
+  - The manual called `BinaryHeap` a max-heap; it is a min-heap (as the tutorial says).
+- String literals with a control character followed by a hex digit (`"a\0bc"`, `"\x01f"`) miscompiled on the C backend: control characters were written as greedy `\xHH` C escapes, which swallowed the following digits. They are octal escapes now.
+- The manual's string example used `str_len` / `str_concat` / `str_find`, which do not exist; it now uses `len`, `+` and `str_index_of` (which returns `Option<i64>`), and notes that a `\0` ends a `Str`.
+- New audit tools: tools/combo_fuzz/coll_audit.py (collections vs a Python model), graph_audit.py (graph algorithms vs Python), and vec_audit.py now covers closure-taking, Option-returning and string built-ins. Audit timeouts kill the whole process group (hung programs were left running as orphans).
 
 - Embedded (freestanding) LLVM output no longer emits its fallback `memmove` when the program already defines one with any signature (DhruvaOS defines `i32 @memmove`); the duplicate definition made the IR invalid.
 - NaN printing is now the same on all four backends: print, eprint and `f64_to_str` show `nan` whatever the sign bit (C masks the bit, because clang folded the old fabs-based version away). The sign bit of a NaN is still unspecified for `f64_copysign`/`f64_sign_bit`.

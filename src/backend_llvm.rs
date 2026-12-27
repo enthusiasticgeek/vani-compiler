@@ -38422,6 +38422,8 @@ fn emit_intent_bst_i64_helpers_llvm(out: &mut String, has_option_i64: bool) {
          \x20 store i64 %rs64, i64* %cur_p\n\
          \x20 br label %rm_search_loop\n\
          rm_found_pre:\n\
+         \x20 %freed_p = alloca i64\n\
+         \x20 store i64 %cur, i64* %freed_p\n\
          \x20 %lpp_f = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 1\n\
          \x20 %rpp_f = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 2\n\
          \x20 %lefts_f = load i32*, i32** %lpp_f\n\
@@ -38487,6 +38489,7 @@ fn emit_intent_bst_i64_helpers_llvm(out: &mut String, has_option_i64: bool) {
          \x20 ; Copy successor's key up into the found node, then\n\
          \x20 ; unlink the successor (replacement = successor.right).\n\
          \x20 %s_final = load i64, i64* %succ_p\n\
+         \x20 store i64 %s_final, i64* %freed_p\n\
          \x20 %kpp_sd = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 0\n\
          \x20 %keys_sd = load i64*, i64** %kpp_sd\n\
          \x20 %s_key_slot = getelementptr i64, i64* %keys_sd, i64 %s_final\n\
@@ -38564,9 +38567,6 @@ fn emit_intent_bst_i64_helpers_llvm(out: &mut String, has_option_i64: bool) {
          \x20 store i32 %repl_i32_r, i32* %zop_r_slot\n\
          \x20 br label %rm_decr\n\
          rm_decr:\n\
-         \x20 %lenX = load i64, i64* %lenp\n\
-         \x20 %lenX_n = sub i64 %lenX, 1\n\
-         \x20 store i64 %lenX_n, i64* %lenp\n\
          \x20 br label %rm_rb_init\n\
          rm_rb_init:\n\
          \x20 %ri_p = alloca i32\n\
@@ -38616,6 +38616,69 @@ fn emit_intent_bst_i64_helpers_llvm(out: &mut String, has_option_i64: bool) {
          \x20 store i32 %ri_dec, i32* %ri_p\n\
          \x20 br label %rm_rb_loop\n\
          rm_done:\n\
+         \x20 ; Keep the arena dense (len = node count = next free slot): move\n\
+         \x20 ; the last node into the freed slot and repoint its parent. The\n\
+         \x20 ; hole used to stay while len dropped, so the next insert\n\
+         \x20 ; overwrote a live node (2026-12-27).\n\
+         \x20 %cf = load i64, i64* %freed_p\n\
+         \x20 %cl0 = load i64, i64* %lenp\n\
+         \x20 %cl = sub i64 %cl0, 1\n\
+         \x20 store i64 %cl, i64* %lenp\n\
+         \x20 %c_same = icmp eq i64 %cf, %cl\n\
+         \x20 br i1 %c_same, label %rm_ret_true, label %rm_compact\n\
+         rm_compact:\n\
+         \x20 %ck_pp = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 0\n\
+         \x20 %ck = load i64*, i64** %ck_pp\n\
+         \x20 %cl_pp = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 1\n\
+         \x20 %cls = load i32*, i32** %cl_pp\n\
+         \x20 %cr_pp = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 2\n\
+         \x20 %crs = load i32*, i32** %cr_pp\n\
+         \x20 %ch_pp = getelementptr %intent_bst_i64, %intent_bst_i64* %b, i32 0, i32 6\n\
+         \x20 %chs = load i8*, i8** %ch_pp\n\
+         \x20 %ck_src = getelementptr i64, i64* %ck, i64 %cl\n\
+         \x20 %ck_v = load i64, i64* %ck_src\n\
+         \x20 %ck_dst = getelementptr i64, i64* %ck, i64 %cf\n\
+         \x20 store i64 %ck_v, i64* %ck_dst\n\
+         \x20 %cls_src = getelementptr i32, i32* %cls, i64 %cl\n\
+         \x20 %cls_v = load i32, i32* %cls_src\n\
+         \x20 %cls_dst = getelementptr i32, i32* %cls, i64 %cf\n\
+         \x20 store i32 %cls_v, i32* %cls_dst\n\
+         \x20 %crs_src = getelementptr i32, i32* %crs, i64 %cl\n\
+         \x20 %crs_v = load i32, i32* %crs_src\n\
+         \x20 %crs_dst = getelementptr i32, i32* %crs, i64 %cf\n\
+         \x20 store i32 %crs_v, i32* %crs_dst\n\
+         \x20 %chs_src = getelementptr i8, i8* %chs, i64 %cl\n\
+         \x20 %chs_v = load i8, i8* %chs_src\n\
+         \x20 %chs_dst = getelementptr i8, i8* %chs, i64 %cf\n\
+         \x20 store i8 %chs_v, i8* %chs_dst\n\
+         \x20 %c_root = load i64, i64* %rtp\n\
+         \x20 %c_isroot = icmp eq i64 %c_root, %cl\n\
+         \x20 br i1 %c_isroot, label %rm_c_setroot, label %rm_c_walk\n\
+         rm_c_setroot:\n\
+         \x20 store i64 %cf, i64* %rtp\n\
+         \x20 br label %rm_ret_true\n\
+         rm_c_walk:\n\
+         \x20 %cl32 = trunc i64 %cl to i32\n\
+         \x20 %cf32 = trunc i64 %cf to i32\n\
+         \x20 br label %rm_c_loop\n\
+         rm_c_loop:\n\
+         \x20 %cp = phi i64 [ %c_root, %rm_c_walk ], [ %cnext, %rm_c_cont ]\n\
+         \x20 %cpk_s = getelementptr i64, i64* %ck, i64 %cp\n\
+         \x20 %cpk = load i64, i64* %cpk_s\n\
+         \x20 %c_goleft = icmp slt i64 %ck_v, %cpk\n\
+         \x20 %cpl_s = getelementptr i32, i32* %cls, i64 %cp\n\
+         \x20 %cpr_s = getelementptr i32, i32* %crs, i64 %cp\n\
+         \x20 %cslot = select i1 %c_goleft, i32* %cpl_s, i32* %cpr_s\n\
+         \x20 %cchild = load i32, i32* %cslot\n\
+         \x20 %c_hit = icmp eq i32 %cchild, %cl32\n\
+         \x20 br i1 %c_hit, label %rm_c_fix, label %rm_c_cont\n\
+         rm_c_fix:\n\
+         \x20 store i32 %cf32, i32* %cslot\n\
+         \x20 br label %rm_ret_true\n\
+         rm_c_cont:\n\
+         \x20 %cnext = sext i32 %cchild to i64\n\
+         \x20 br label %rm_c_loop\n\
+         rm_ret_true:\n\
          \x20 ret i1 true\n\
          rm_false:\n\
          \x20 ret i1 false\n\

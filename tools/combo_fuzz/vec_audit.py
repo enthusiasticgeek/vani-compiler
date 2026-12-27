@@ -54,25 +54,36 @@ fn addf(a: f64, b: f64) -> f64 { return a + b; }
 fn mulf(a: f64, b: f64) -> f64 { return a * b; }
 fn popt(o: Option<i64>) { print option_is_some(o); print option_unwrap_or(o, 0); }
 fn pvr(xs: ref Vec<ref Vec<i64>>) { print "[r"; for x in ref xs { pv(x); } print "r]"; }
+fn pos(xs: ref Vec<OwnedStr>) { print "[s"; for x in ref xs { print x; } print "s]"; }
+fn poptb(o: Option<bool>) { let k: i64 = match o { Option.Some(v) then (if v { 1 } else { 0 }), Option.None then -1 }; print k; }
+fn poptf(o: Option<f64>) { let isn: bool = match o { Option.Some(v) then false, Option.None then true }; if isn { print "none"; } else { let v: f64 = match o { Option.Some(x) then x, Option.None then 0.0 }; print v; } }
+fn pbuf(b: ref [u8; 8]) { print "[b"; for x in ref b { print x; } print "b]"; }
 fn pu(xs: ref Vec<u64>) { print "["; for x in ref xs { print x; } print "]"; }
 fn ps(xs: ref Vec<Str>) { print "["; for x in ref xs { print x; } print "]"; }
 fn pvv(xs: ref Vec<Vec<i64>>) { print "[["; for x in ref xs { pv(ref x); } print "]]"; }
 """
 
 # kind -> (argument text, sample-value list or None)
-KINDS = ["rv", "mv", "ov", "rf", "mf", "of", "s", "i", "u", "f", "g1", "gp", "g2", "h1", "hp", "h2"]
+KINDS = ["rs", "mb", "b", "rv", "mv", "ov", "rf", "mf", "of", "s", "i", "u", "f", "g1", "gp", "g2", "h1", "hp", "h2"]
 FNK = {"g1": ["dbl", "ident", "negx"], "gp": ["is_even", "is_pos"], "g2": ["add2", "sub2", "max2"],
        "h1": ["halff", "sqf"], "hp": ["isposf"], "h2": ["addf", "mulf"]}
-ARG = {"rv": "ref v{n}", "mv": "mut ref v{n}", "ov": "v{n}", "rf": "ref w{n}", "mf": "mut ref w{n}",
+ARG = {"rs": "ref s{n}", "mb": "mut ref b{n}", "b": "{x}", "rv": "ref v{n}", "mv": "mut ref v{n}", "ov": "v{n}", "rf": "ref w{n}", "mf": "mut ref w{n}",
        "of": "w{n}", "s": "{x}", "i": "idi({x})", "u": "idu({x})", "f": "idf({x})",
        **{k: "{x}" for k in FNK}}
 PRINT = {"i64": "print r;", "u64": "print r;", "f64": "print r;", "bool": "print r;", "Str": "print r;",
          "OwnedStr": "print r;", "Vec<i64>": "pv(ref r);", "Vec<f64>": "pf(ref r);",
-         "Vec<Vec<i64>>": "pvv(ref r);", "Vec<u64>": "pu(ref r);", "Vec<Str>": "ps(ref r);", "Option__i64": "popt(r);", "Option<i64>": "popt(r);",
+         "Vec<Vec<i64>>": "pvv(ref r);", "Vec<u64>": "pu(ref r);", "Vec<Str>": "ps(ref r);", "Vec<OwnedStr>": "pos(ref r);", "Option__i64": "popt(r);", "Option__bool": "poptb(r);", "Option__f64": "poptf(r);", "Option<i64>": "popt(r);",
          "Vec<ref Vec<i64>>": "pvr(ref r);", "()": ""}
 
 
+VS = [[], ['""'], ['"a"', '"b"'], ['"x,y"', '""', '"zz"']]
+
+
 def decl(kind, n, vals):
+    if kind == "rs":
+        return " ".join([f"let s{n}: Vec<OwnedStr> = vec_with_capacity(0);"] + [f"push(mut ref s{n}, {x} + \"\");" for x in vals])
+    if kind == "mb":
+        return f"let b{n}: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];"
     ty = "i64" if kind in ("rv", "mv", "ov") else "f64"
     lines = [f"let {'v' if ty == 'i64' else 'w'}{n}: Vec<{ty}> = vec_with_capacity(0);"]
     for x in vals:
@@ -81,14 +92,14 @@ def decl(kind, n, vals):
 
 
 def sample(kind):
-    return {"rv": ["3", "1"], "mv": ["3", "1"], "ov": ["3", "1"], "rf": ["1.0"], "mf": ["1.0"], "of": ["1.0"],
+    return {"rs": ['"a"'], "mb": [], "b": "true", "rv": ["3", "1"], "mv": ["3", "1"], "ov": ["3", "1"], "rf": ["1.0"], "mf": ["1.0"], "of": ["1.0"],
             "s": '"ab"', "i": "1", "u": "(1 as u64)", "f": "1.0", **{k: v[0] for k, v in FNK.items()}}[kind]
 
 
 def call_text(name, combo, vals):
     decls, args = [], []
     for n, (k, x) in enumerate(zip(combo, vals)):
-        if k in ("rv", "mv", "ov", "rf", "mf", "of"):
+        if k in ("rs", "mb", "rv", "mv", "ov", "rf", "mf", "of"):
             decls.append(decl(k, n, x))
             args.append(ARG[k].format(n=n))
         else:
@@ -139,7 +150,7 @@ def discover(vanic, name, d):
 def rows_for(combo):
     pools = []
     for k in combo:
-        pools.append({"rv": VI, "mv": VI, "ov": VI, "rf": VF, "mf": VF, "of": VF,
+        pools.append({"rs": VS, "mb": [[]], "b": ["true", "false"], "rv": VI, "mv": VI, "ov": VI, "rf": VF, "mf": VF, "of": VF,
                       "s": SS, "i": SI, "u": SU, "f": SF, **FNK}[k])
     rows = list(itertools.product(*pools))
     if len(rows) > 500:
@@ -147,7 +158,13 @@ def rows_for(combo):
     return rows
 
 
+# Results that legitimately differ between runs/backends (addresses).
+NONDET = {"str_addr"}
+
+
 def audit_sig(vanic, name, combo, rt, keep):
+    if name in NONDET:
+        return [f"SKIP {name}{combo} -> {rt} (nondeterministic: an address)"]
     if rt not in PRINT:
         return [f"SKIP {name}{combo} -> {rt} (no printer)"]
     rows = rows_for(combo)
@@ -155,14 +172,17 @@ def audit_sig(vanic, name, combo, rt, keep):
     findings, start = [], 0
     while start < len(rows):
         body = []
-        for vals in rows[start:]:
+        # at most 60 rows per program: a trap re-runs the rest, so an
+        # unbounded chunk made trap-heavy signatures quadratic
+        for vals in rows[start:start + 60]:
             decls, call = call_text(name, combo, vals)
             after = " ".join(("pv" if k == "mv" else "pf") + f"(ref {'v' if k == 'mv' else 'w'}{n});"
                              for n, k in enumerate(combo) if k in ("mv", "mf"))
+            after += " ".join(f" pbuf(ref b{n});" for n, k in enumerate(combo) if k == "mb")
             if rt == "()":
                 body.append(f'  {{ print "#"; {decls} {call}; {after} }}')
             else:
-                ann = rt.replace("Option__i64", "Option<i64>")
+                ann = rt.replace("Option__i64", "Option<i64>").replace("Option__bool", "Option<bool>").replace("Option__f64", "Option<f64>")
                 body.append(f'  {{ print "#"; {decls} let r: {ann} = {call}; {PRINT[rt]} {after} }}')
         src = PRE + "fn main() -> i64 {\n" + "\n".join(body) + "\n  return 0;\n}\n"
         path = os.path.join(d, f"b{start}.vani")
@@ -186,7 +206,8 @@ def audit_sig(vanic, name, combo, rt, keep):
             start = row + 1
             continue
         if rl == 0:
-            break
+            start += 60
+            continue
         if rl == 3:
             start = start + max(1, L.count("#"))
             continue

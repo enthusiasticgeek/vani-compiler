@@ -17165,3 +17165,30 @@ fn vec_range_clamp_and_fill_mut_ref_edges() {
         assert!(err.contains("cannot copy a `mut ref`"), "stderr: {err}");
     }
 }
+
+// 2026-12-27 (collections audit): bst_remove decremented `len`, which is
+// also the next free arena slot, without compacting the arena, so the next
+// bst_insert overwrote a live node: wrong contains/min results, cycles (hang)
+// and segfaults on both backends.
+#[test]
+fn bst_remove_then_insert_keeps_tree_intact() {
+    let src = "fn idi(x: i64) -> i64 { return x; }\nfn main() -> i64 {\n  let c: Bst<i64> = bst_new();\n  print bst_insert(mut ref c, idi(-722472021233)), bst_insert(mut ref c, idi(-5)), bst_insert(mut ref c, idi(-4)), bst_insert(mut ref c, idi(4294967296));\n  print bst_remove(mut ref c, idi(-4));\n  print bst_insert(mut ref c, idi(-3)), bst_insert(mut ref c, idi(-7));\n  print bst_remove(mut ref c, idi(-17179869184)), bst_len(ref c);\n  let i: i64 = 0;\n  while i < 2000 { let _a = bst_insert(mut ref c, idi((i * 7919) % 1000)); if i % 3 == 0 { let _b = bst_remove(mut ref c, idi((i * 104729) % 1000)); } i = i + 1; }\n  let n: i64 = 0;\n  let k: i64 = 0;\n  while k < 1000 { if bst_contains(ref c, idi(k)) { n = n + 1; } k = k + 1; }\n  print n == bst_len(ref c) - 5, option_unwrap_or(bst_min(ref c), 0);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("bst-arena", src) {
+        assert_eq!(code, Some(0), "stderr: {err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(&lines[..4], &["true true true true", "true", "true true", "false 5"], "stderr: {err}");
+        assert_eq!(lines[4], "true -722472021233", "stderr: {err}");
+    }
+}
+
+// 2026-12-27: the C backend wrote control characters in string literals as
+// \xHH, and C hex escapes are greedy, so "a\0bc" became "a\x00bc" (one escape,
+// 0x00bc): len 2 and a garbage byte on C, len 1 on LLVM. Now octal escapes.
+#[test]
+fn control_char_escape_followed_by_hex_digit_matches_across_backends() {
+    let src = "fn main() -> i64 {\n  let s: Str = \"a\\0bc\";\n  print len(s);\n  let t: Str = \"\\x01f\\tA\";\n  print len(t), str_byte_at(t, 0), str_byte_at(t, 1), str_byte_at(t, 2);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("c-escape-hex", src) {
+        assert_eq!(out, "1\n4 1 102 9\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}

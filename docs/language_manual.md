@@ -436,7 +436,7 @@ implement Drawable for Point {
 | `HashSet<T>` | | `hashset_new/insert/contains/remove` |
 | `BTreeMap<K, V>` | | sorted map; `btreemap_range_keys/values` |
 | `BTreeSet<T>` | | sorted set; range queries |
-| `BinaryHeap<T>` | | `binary_heap_new/push/pop/peek`; max-heap. (`heap_push`/`heap_pop`/`heap_peek` are a separate, older API operating on a raw `Vec<i64>`, not this wrapper type — don't mix the two families.) |
+| `BinaryHeap<T>` | | `binary_heap_new/push/pop/peek`; min-heap (pop/peek give the smallest). (`heap_push`/`heap_pop`/`heap_peek` are a separate, older API operating on a raw `Vec<i64>`, not this wrapper type — don't mix the two families.) |
 | `Deque<T>` | | ring buffer; `deque_push_front/push_back/pop_front/pop_back` |
 | `Graph` | | weighted directed; BFS/DFS/Dijkstra/A*/topo/Kruskal/Prim |
 | `Bst<T>` | | AVL self-balancing BST; `bst_insert/remove/contains` |
@@ -469,10 +469,13 @@ size" and docs/slices_design.md.
 
 ```vani
 let s: Str = "hello";
-let n: i64  = str_len(s);
-let t: OwnedStr = str_concat(s, " world");
-let i: i64  = str_find(s, "ell");   // -1 if absent
+let n: u64  = len(s);
+let t: OwnedStr = s + " world";
+let i: Option<i64> = str_index_of(s, "ell");   // None if absent
 ```
+
+A `Str` is NUL-terminated, so a `\0` inside a literal ends the string there
+(`len("a\0bc")` is 1).
 
 String literals support these backslash escapes:
 

@@ -6403,6 +6403,7 @@ fn emit_intent_bst_i64_helpers_c_body(out: &mut String, has_option_i64: bool) {
          \x20 int32_t found_l = b->left[cur];\n\
          \x20 int32_t found_r = b->right[cur];\n\
          \x20 int64_t replacement;\n\
+         \x20 int64_t freed = cur; /* arena slot that leaves the tree */\n\
          \x20 if (found_l != -1 && found_r != -1) {\n\
          \x20   /* Two children: copy in-order successor's key up,\n\
           * then unlink the successor. The successor's path\n\
@@ -6420,6 +6421,7 @@ fn emit_intent_bst_i64_helpers_c_body(out: &mut String, has_option_i64: bool) {
          \x20   }\n\
          \x20   b->keys[cur] = b->keys[s];\n\
          \x20   replacement = (int64_t)b->right[s];\n\
+         \x20   freed = s;\n\
          \x20 } else {\n\
          \x20   replacement = (found_l != -1) ? (int64_t)found_l : (int64_t)found_r;\n\
          \x20 }\n\
@@ -6431,7 +6433,6 @@ fn emit_intent_bst_i64_helpers_c_body(out: &mut String, has_option_i64: bool) {
          \x20   if (path_dir[plen - 1] == 0) b->left[parent] = (int32_t)replacement;\n\
          \x20   else                          b->right[parent] = (int32_t)replacement;\n\
          \x20 }\n\
-         \x20 b->len--;\n\
          \x20 /* Rebalance up the path. */\n\
          \x20 for (int i = plen - 1; i >= 0; i--) {\n\
          \x20   int64_t node = path[i];\n\
@@ -6444,6 +6445,25 @@ fn emit_intent_bst_i64_helpers_c_body(out: &mut String, has_option_i64: bool) {
          \x20     else                       b->right[parent] = (int32_t)new_root;\n\
          \x20   }\n\
          \x20 }\n\
+         \x20 /* Keep the arena dense: `len` is both the node count and the\n\
+          * next free slot, so move the last node into the freed slot and\n\
+          * repoint its parent (keys are unique: walk from the root). It\n\
+          * used to leave the hole and decrement len, so the next insert\n\
+          * overwrote a live node (corrupt tree, crash, 2026-12-27). */\n\
+         \x20 int64_t last = b->len - 1;\n\
+         \x20 if (freed != last) {\n\
+         \x20   b->keys[freed] = b->keys[last]; b->left[freed] = b->left[last];\n\
+         \x20   b->right[freed] = b->right[last]; b->heights[freed] = b->heights[last];\n\
+         \x20   if (b->root == last) b->root = freed;\n\
+         \x20   else {\n\
+         \x20     int64_t k = b->keys[freed], p = b->root;\n\
+         \x20     while (1) {\n\
+         \x20       if (k < b->keys[p]) { if (b->left[p] == (int32_t)last) { b->left[p] = (int32_t)freed; break; } p = b->left[p]; }\n\
+         \x20       else { if (b->right[p] == (int32_t)last) { b->right[p] = (int32_t)freed; break; } p = b->right[p]; }\n\
+         \x20     }\n\
+         \x20   }\n\
+         \x20 }\n\
+         \x20 b->len--;\n\
          \x20 return true;\n\
          }\n\
          /* Closure #354: clear() — free all four parallel arrays\n\
@@ -24419,7 +24439,10 @@ fn escape_c_string(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            // Three-digit octal, not \xHH: C hex escapes are greedy, so
+            // "a\0bc" became "a\x00bc" (one escape 0x00bc) and the string
+            // gained a garbage byte on the C backend (2026-12-27).
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\{:03o}", c as u32)),
             c => out.push(c),
         }
     }

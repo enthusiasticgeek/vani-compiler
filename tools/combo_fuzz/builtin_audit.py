@@ -14,7 +14,7 @@
 
 Usage: builtin_audit.py --vanic PATH [--only PREFIX] [--keep DIR] [--jobs N]
 """
-import argparse, itertools, os, re, subprocess, sys, tempfile, concurrent.futures as cf
+import argparse, itertools, os, re, signal, subprocess, sys, tempfile, concurrent.futures as cf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -69,12 +69,21 @@ def discover(vanic, name, d):
     return None
 
 
-def run(vanic, path, be, env=None):
+def run(vanic, path, be, env=None, timeout=120):
+    # Own process group: on a timeout kill vanic AND its child (lli or the
+    # compiled binary). subprocess.run's timeout kills only vanic, which
+    # left hung programs running as orphans for hours.
+    p = subprocess.Popen([vanic, "run", path, f"--backend={be}"], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
     try:
-        p = subprocess.run([vanic, "run", path, f"--backend={be}"], capture_output=True, text=True,
-                           timeout=120, env=env)
-        return p.returncode, p.stdout, p.stderr
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out, err
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()
         return -999, "", "timeout"
 
 
