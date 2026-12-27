@@ -118,7 +118,7 @@ def audit_one(vanic, name, sig, keep, ref=None):
         # first divergence
         n = min(len(L), len(C))
         k = next((i for i in range(n) if L[i] != C[i]), None)
-        if k is not None and name in NAN_SIGN_READERS and any("nanv()" in x for x in rows[start + k]):
+        while k is not None and name in NAN_SIGN_READERS and any("nanv()" in x for x in rows[start + k]):
             # The sign bit of a computed NaN is unspecified (documented):
             # skip this row and compare the rest.
             L[k] = C[k]

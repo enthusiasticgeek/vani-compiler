@@ -6356,9 +6356,14 @@ fn emit_vec_call(
                 "  {} = select i1 {}, i64 {}, i64 1\n",
                 cap, cond, n_op
             ));
+            // Overflowing count * size asks malloc for SIZE_MAX, which
+            // fails and traps "out of memory" in the checked wrapper.
             out.push_str(&format!(
-                "  {} = mul i64 {}, {}\n",
-                bytes, cap, elt_bits
+                "  {b}.p = call {{i64, i1}} @llvm.smul.with.overflow.i64(i64 {c}, i64 {e})\n  \
+                 {b}.v = extractvalue {{i64, i1}} {b}.p, 0\n  \
+                 {b}.o = extractvalue {{i64, i1}} {b}.p, 1\n  \
+                 {b} = select i1 {b}.o, i64 -1, i64 {b}.v\n",
+                b = bytes, c = cap, e = elt_bits
             ));
             out.push_str(&format!(
                 "  {} = call i8* @malloc(i64 {})\n",

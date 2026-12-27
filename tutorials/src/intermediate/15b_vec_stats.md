@@ -806,6 +806,15 @@ fn main() -> i64 {
 | `vec_clamp_scalar(ref xs, lo, hi) -> Vec<i64>` | clamp every element into `[lo, hi]` |
 | `vec_abs` / `vec_negate` / `vec_signum` / `vec_square` `(ref xs) -> Vec<i64>` | per-element `abs`/negate/`signum`/square, no scalar argument |
 
+These follow the same overflow rule as `+`, `-`, `*` on plain `i64`: a
+result that does not fit traps with `integer overflow in i64 add` (or `sub`,
+`mul`, `div`) and exit code 3 -- it never wraps silently. That covers
+`vec_abs` / `vec_negate` of `i64::MIN`, `vec_square` of a large element,
+`vec_div_scalar(ref xs, -1)` on `i64::MIN`, and `vec_pow_scalar` (computed by
+square-and-multiply, so even a huge `k` is fast). `vec_div_scalar` and
+`vec_mod_scalar` with `k == 0`, and `vec_pow_scalar` with `k < 0`, return an
+empty Vec; `vec_mod_scalar(ref xs, -1)` is all zeros.
+
 ---
 
 ## Comparison masks and pairwise operations

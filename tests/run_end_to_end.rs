@@ -17083,3 +17083,85 @@ fn embedded_memmove_fallback_steps_aside_for_any_user_memmove() {
             ll.lines().filter(|l| l.contains("@memmove(")).collect::<Vec<_>>().join("\n"));
     }
 }
+
+// 2026-12-27 (Vec built-in audit): vec_fill with a negative count gave a
+// huge length over a 1-slot buffer; Vec<bool> fill set only bit 0 of each
+// word; vec_chunks with a huge size overflowed its chunk count on LLVM;
+// vec_pow_scalar looped k times (a huge k never finished).
+#[test]
+fn vec_builtins_edge_values_agree_across_backends() {
+    let src = "fn idi(x: i64) -> i64 { return x; }\nfn main() -> i64 {\n  let a: Vec<i64> = vec_fill(idi(-1), 7);\n  print len(a);\n  let b: Vec<bool> = vec_fill(idi(70), true);\n  print b[1], b[63], b[64], b[69], len(b);\n  push(mut ref b, false);\n  print b[70], len(b);\n  let v: Vec<i64> = vec(idi(1), idi(2), idi(3));\n  let c: Vec<Vec<i64>> = vec_chunks(ref v, idi(9223372036854775807));\n  print len(c);\n  let w: Vec<i64> = vec(idi(1), idi(-1), idi(0));\n  let p: Vec<i64> = vec_pow_scalar(ref w, idi(9223372036854775806));\n  print p[0], p[1], p[2];\n  let m: Vec<i64> = vec(idi(-9223372036854775807 - 1), idi(5));\n  let r: Vec<i64> = vec_mod_scalar(ref m, idi(-1));\n  print r[0], r[1];\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("vec-edges", src) {
+        assert_eq!(out, "0\ntrue true true true 70\nfalse 71\n1\n1 1 0\n0 0\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: element-wise Vec<i64> built-ins (vec_add_scalar, vec_square,
+// vec_negate, vec_abs, vec_diff, vec_*_pairwise, vec_range_span,
+// vec_pow_scalar) wrapped silently on overflow (undefined behaviour in the C
+// runtime) while vec_sum trapped; vec_div_scalar(MIN, -1) crashed LLVM with
+// SIGFPE. They now trap like scalar arithmetic.
+#[test]
+fn vec_elementwise_overflow_traps_on_both_backends() {
+    let cases = [
+        ("vec_add_scalar(ref v, idi(9223372036854775807))", "add"),
+        ("vec_mul_scalar(ref v, idi(2))", "mul"),
+        ("vec_div_scalar(ref v, idi(-1))", "div"),
+        ("vec_square(ref v)", "mul"),
+        ("vec_negate(ref v)", "sub"),
+        ("vec_abs(ref v)", "sub"),
+        ("vec_diff(ref u)", "sub"),
+        ("vec_add_pairwise(ref v, ref v)", "add"),
+        ("vec_pow_scalar(ref v, idi(3))", "mul"),
+    ];
+    for (i, (call, op)) in cases.iter().enumerate() {
+        let src = format!("fn idi(x: i64) -> i64 {{ return x; }}\nfn main() -> i64 {{\n  let v: Vec<i64> = vec(idi(1), idi(-9223372036854775807 - 1));\n  let u: Vec<i64> = vec(idi(-9223372036854775807 - 1), idi(1));\n  let r: Vec<i64> = {call};\n  print len(r) + len(u);\n  return 0;\n}}\n");
+        for (out, code, err) in run_both_backends(&format!("vec-ovf-{i}"), &src) {
+            assert_eq!(out, "", "{call}: stderr: {err}");
+            assert_eq!(code, Some(3), "{call}: stderr: {err}");
+            assert!(err.contains(&format!("integer overflow in i64 {op}")), "{call}: stderr: {err}");
+        }
+    }
+    let span = "fn idi(x: i64) -> i64 { return x; }\nfn main() -> i64 {\n  let v: Vec<i64> = vec(idi(9223372036854775807), idi(-1));\n  print vec_range_span(ref v);\n  return 0;\n}\n";
+    for (_, code, err) in run_both_backends("vec-ovf-span", span) {
+        assert_eq!(code, Some(3), "stderr: {err}");
+        assert!(err.contains("integer overflow in i64 sub"), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: vec_fill copied an owned value into every slot (double free),
+// and vec_dot accepted a Vec<i64> with a Vec<f64> (cc failure on C, f64 bits
+// read as integers on LLVM). Both are now compile errors.
+#[test]
+fn vec_fill_owned_value_and_mixed_vec_dot_are_rejected() {
+    let fill = "fn main() -> i64 {\n  let w: Vec<i64> = vec(1, 2);\n  let r: Vec<Vec<i64>> = vec_fill(3, w);\n  print len(r);\n  return 0;\n}\n";
+    for (_, code, err) in run_both_backends("vec-fill-owned", fill) {
+        assert_eq!(code, Some(1), "stderr: {err}");
+        assert!(err.contains("vec_fill() copies its value into every slot"), "stderr: {err}");
+    }
+    let dot = "fn main() -> i64 {\n  let a: Vec<i64> = vec(1, 2);\n  let b: Vec<f64> = vec(1.0, 2.0);\n  print vec_dot(ref a, ref b);\n  return 0;\n}\n";
+    for (_, code, err) in run_both_backends("vec-dot-mixed", dot) {
+        assert_eq!(code, Some(1), "stderr: {err}");
+        assert!(err.contains("vec_dot() needs two vectors of the same element type"), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: vec_range over more than i64::MAX / 8 elements wrapped its
+// byte count on LLVM (small buffer, overrun -> crash); vec_clamp_scalar with
+// lo > hi gave hi on LLVM but lo on C (lo, like i64_clamp); vec_fill of a
+// `mut ref` made n aliases of one mutable borrow.
+#[test]
+fn vec_range_clamp_and_fill_mut_ref_edges() {
+    let src = "fn idi(x: i64) -> i64 { return x; }\nfn main() -> i64 {\n  let v: Vec<i64> = vec(idi(0), idi(9), idi(-5));\n  let r: Vec<i64> = vec_clamp_scalar(ref v, idi(3), idi(1));\n  print r[0], r[1], r[2];\n  let g: Vec<i64> = vec_range(idi(-9223372036854775807 - 1), idi(0));\n  print len(g);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("vec-range-clamp", src) {
+        assert_eq!(out, "3 1 3\n", "stderr: {err}");
+        assert_eq!(code, Some(3), "stderr: {err}");
+        assert!(err.contains("out of memory"), "stderr: {err}");
+    }
+    let fill = "fn main() -> i64 {\n  let w: Vec<i64> = vec(1, 2);\n  let r: Vec<mut ref Vec<i64>> = vec_fill(2, mut ref w);\n  return 0;\n}\n";
+    for (_, code, err) in run_both_backends("vec-fill-mutref", fill) {
+        assert_eq!(code, Some(1), "stderr: {err}");
+        assert!(err.contains("cannot copy a `mut ref`"), "stderr: {err}");
+    }
+}

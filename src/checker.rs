@@ -27292,6 +27292,25 @@ fn check_call(
             let n = coerce_checked(n_raw, &Type::I64, args[0].span, "vec_fill count", diagnostics);
             let val = check_expr(&args[1], env, signatures, diagnostics);
             let elem_ty = val.ty().clone();
+            // vec_fill copies `val` bit for bit into every slot, so an owned
+            // value (Vec, OwnedStr, ...) ended up shared by all n slots and
+            // freed n times (double free, 2026-12-27).
+            if matches!(elem_ty, Type::RefMut(_)) {
+                // n copies of one `mut ref` would be n live mutable aliases.
+                diagnostics.push(Diagnostic::new(
+                    args[1].span,
+                    format!("vec_fill() cannot copy a `mut ref` into every slot (that would make {} aliases of one mutable borrow)", "n"),
+                ));
+            } else if !elem_ty.is_copy() && !matches!(elem_ty, Type::Ref(_)) {
+                diagnostics.push(Diagnostic::new(
+                    args[1].span,
+                    format!(
+                        "vec_fill() copies its value into every slot, so it must be a Copy type, got {}; \
+                         build the Vec with a loop that pushes clone(ref val) instead",
+                        elem_ty
+                    ),
+                ));
+            }
             let ret_ty = Type::Vec(Box::new(elem_ty));
             return CheckedExpr::new(
                 TypedExprKind::Call {
@@ -32809,6 +32828,19 @@ fn check_vec_utility_builtin(
                     format!(
                         "vec_dot() arg 1 must be `ref Vec<i64>` or `ref Vec<f64>`, got {}",
                         a1_raw.ty()
+                    ),
+                ).with_elaboration(crate::diagnostic_elaborations::builtin_wrong_arg_type()));
+            } else if ok(&a0_raw.ty()) && a0_raw.ty().deref() != a1_raw.ty().deref() {
+                // Both must have the same element type: a mixed
+                // Vec<i64> . Vec<f64> was accepted and then miscompiled
+                // (the C backend failed in cc; LLVM read the f64 bits as
+                // integers, 2026-12-27).
+                diagnostics.push(Diagnostic::new(
+                    args[1].span,
+                    format!(
+                        "vec_dot() needs two vectors of the same element type, got {} and {}",
+                        a0_raw.ty().deref(),
+                        a1_raw.ty().deref()
                     ),
                 ).with_elaboration(crate::diagnostic_elaborations::builtin_wrong_arg_type()));
             }

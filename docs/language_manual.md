@@ -423,7 +423,7 @@ implement Drawable for Point {
 | Builtin | Signature | Notes |
 |---------|-----------|-------|
 | `vec(a, b, …)` | `-> Vec<T>` | literal |
-| `vec_fill(n, val)` | `-> Vec<T>` | bulk init |
+| `vec_fill(n, val)` | `-> Vec<T>` | bulk init; `val` must be Copy (clone owned values in a loop); `n <= 0` gives an empty Vec |
 | `vec_with_capacity(n)` | `-> Vec<T>` | pre-alloc |
 | `push(mut ref xs, val)` | `-> ()` | append (bare builtin, not `vec_push`) |
 | `len(xs)` | `-> u64` | length; also callable as `xs.len()` method-call sugar, same builtin either way |

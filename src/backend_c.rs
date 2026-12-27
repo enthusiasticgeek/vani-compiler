@@ -9666,10 +9666,11 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          static INTENT_UNUSED intent_vec_int64_t intent_vec_int64_t_range(int64_t lo, int64_t hi) {\n\
          \x20 intent_vec_int64_t v; v.data = (int64_t*)0; v.len = 0; v.capacity = 0;\n\
          \x20 if (hi <= lo) return v;\n\
-         \x20 uint64_t n = (uint64_t)(hi - lo);\n\
+         \x20 uint64_t n = (uint64_t)hi - (uint64_t)lo;\n\
+         \x20 if (n > SIZE_MAX / sizeof(int64_t)) intent_oom();\n\
          \x20 v.data = (int64_t*)malloc((size_t)n * sizeof(int64_t));\n\
          \x20 if (!v.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < n; i++) v.data[i] = lo + (int64_t)i;\n\
+         \x20 for (uint64_t i = 0; i < n; i++) v.data[i] = (int64_t)((uint64_t)lo + i);\n\
          \x20 v.len = n;\n\
          \x20 v.capacity = n;\n\
          \x20 return v;\n\
@@ -9877,7 +9878,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20   if (v < mn) mn = v;\n\
          \x20   if (v > mx) mx = v;\n\
          \x20 }\n\
-         \x20 return mx - mn;\n\
+         \x20 { int64_t __d; if (__builtin_sub_overflow(mx, mn, &__d)) { fprintf(stderr, \"integer overflow in i64 sub\\n\"); fflush(stdout); exit(3); } return __d; }\n\
          }\n\
          static INTENT_UNUSED int64_t intent_vec_int64_t_mode(const intent_vec_int64_t* xs) INTENT_UNUSED;\n\
          static INTENT_UNUSED int64_t intent_vec_int64_t_mode(const intent_vec_int64_t* xs) {\n\
@@ -10063,7 +10064,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = out_len;\n\
          \x20 r.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < out_len; i++) r.data[i] = xs->data[i + 1] - xs->data[i];\n\
+         \x20 for (uint64_t i = 0; i < out_len; i++) if (__builtin_sub_overflow(xs->data[i + 1], xs->data[i], &r.data[i])) { fprintf(stderr, \"integer overflow in i64 sub\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = out_len;\n\
          \x20 return r;\n\
          }\n\
@@ -10242,14 +10243,23 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] % v;\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = v == -1 ? 0 : xs->data[i] % v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
          }\n\
          static INTENT_UNUSED int64_t intent_vec_i64_pow_one(int64_t b, int64_t k) INTENT_UNUSED;\n\
          static INTENT_UNUSED int64_t intent_vec_i64_pow_one(int64_t b, int64_t k) {\n\
+         \x20 /* square-and-multiply: O(log k), and an overflow traps like i64_pow\n\
+         \x20  * (it used to loop k times, so a huge k never finished) */\n\
+         \x20 if (b == 0) return k == 0 ? 1 : 0;\n\
+         \x20 if (b == 1) return 1;\n\
+         \x20 if (b == -1) return (k & 1) ? -1 : 1;\n\
          \x20 int64_t r = 1;\n\
-         \x20 for (int64_t i = 0; i < k; i++) r = r * b;\n\
+         \x20 while (k > 0) {\n\
+         \x20   if (k & 1) { if (__builtin_mul_overflow(r, b, &r)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); } }\n\
+         \x20   k >>= 1;\n\
+         \x20   if (k > 0 && __builtin_mul_overflow(b, b, &b)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
+         \x20 }\n\
          \x20 return r;\n\
          }\n\
          static INTENT_UNUSED intent_vec_int64_t intent_vec_int64_t_pow_scalar(const intent_vec_int64_t* xs, int64_t k) INTENT_UNUSED;\n\
@@ -10301,7 +10311,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] + ys->data[i];\n\
+         \x20 for (uint64_t i = 0; i < n; i++) if (__builtin_add_overflow(xs->data[i], ys->data[i], &r.data[i])) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
          }\n\
@@ -10314,7 +10324,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] - ys->data[i];\n\
+         \x20 for (uint64_t i = 0; i < n; i++) if (__builtin_sub_overflow(xs->data[i], ys->data[i], &r.data[i])) { fprintf(stderr, \"integer overflow in i64 sub\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
          }\n\
@@ -10327,7 +10337,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] * ys->data[i];\n\
+         \x20 for (uint64_t i = 0; i < n; i++) if (__builtin_mul_overflow(xs->data[i], ys->data[i], &r.data[i])) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
          }\n\
@@ -10480,7 +10490,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] + v;\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) if (__builtin_add_overflow(xs->data[i], v, &r.data[i])) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
          }\n\
@@ -10491,7 +10501,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] - v;\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) if (__builtin_sub_overflow(xs->data[i], v, &r.data[i])) { fprintf(stderr, \"integer overflow in i64 sub\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
          }\n\
@@ -10502,7 +10512,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] * v;\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) if (__builtin_mul_overflow(xs->data[i], v, &r.data[i])) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
          }\n\
@@ -10513,7 +10523,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
          \x20 if (!r.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] / v;\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) { if (v == -1 && xs->data[i] == INT64_MIN) { fprintf(stderr, \"integer overflow in i64 div\\n\"); fflush(stdout); exit(3); } r.data[i] = xs->data[i] / v; }\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
          }\n\
@@ -10531,7 +10541,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t x = xs->data[i];\n\
-         \x20   v.data[i] = x < 0 ? -x : x;\n\
+         \x20   if (x == INT64_MIN) { fprintf(stderr, \"integer overflow in i64 sub\\n\"); fflush(stdout); exit(3); } v.data[i] = x < 0 ? -x : x;\n\
          \x20 }\n\
          \x20 v.len = xs->len;\n\
          \x20 return v;\n\
@@ -10543,7 +10553,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
          \x20 if (!v.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) v.data[i] = -xs->data[i];\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) if (__builtin_sub_overflow((int64_t)0, xs->data[i], &v.data[i])) { fprintf(stderr, \"integer overflow in i64 sub\\n\"); fflush(stdout); exit(3); }\n\
          \x20 v.len = xs->len;\n\
          \x20 return v;\n\
          }\n\
@@ -10568,7 +10578,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
          \x20 if (!v.data) intent_oom();\n\
-         \x20 for (uint64_t i = 0; i < xs->len; i++) v.data[i] = xs->data[i] * xs->data[i];\n\
+         \x20 for (uint64_t i = 0; i < xs->len; i++) if (__builtin_mul_overflow(xs->data[i], xs->data[i], &v.data[i])) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
          \x20 v.len = xs->len;\n\
          \x20 return v;\n\
          }\n\
@@ -18906,60 +18916,66 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                 Type::Vec(element) => element,
                 _ => unreachable!("vec_with_capacity() must return Vec<_>"),
             };
-            let c_element = c_element_storage(element);
             let vec_ty = vec_c_struct(element);
             let n_expr = emit_expr(&args[0]);
             format!(
-                "({{ int64_t _vwc_n = (int64_t)({n}); \
+                "({{ {vs} _vwc_v; int64_t _vwc_n = (int64_t)({n}); \
                    uint64_t _vwc_cap = (uint64_t)(_vwc_n > 0 ? _vwc_n : 1); \
-                   {ce}* _vwc_p = ({ce}*)malloc(_vwc_cap * sizeof({ce})); \
-                   {vs} _vwc_v; _vwc_v.data = _vwc_p; _vwc_v.len = 0; \
+                   if (_vwc_cap > SIZE_MAX / sizeof(*_vwc_v.data)) intent_oom(); \
+                   _vwc_v.data = (__typeof__(_vwc_v.data))malloc(_vwc_cap * sizeof(*_vwc_v.data)); \
+                   if (!_vwc_v.data) intent_oom(); \
+                   _vwc_v.len = 0; \
                    _vwc_v.capacity = _vwc_cap; _vwc_v; }})",
                 n = n_expr,
-                ce = c_element,
                 vs = vec_ty,
             )
         }
         "vec_fill" => {
             // Allocate Vec<T> of length n with every element equal to val.
-            // Uses memset for i8 (single libc call); otherwise a C for-loop.
+            // The buffer takes its element type from the Vec struct's own
+            // `data` field: Vec<bool> stores its elements as uint64_t, so
+            // c_element_storage's `_Bool` did not match (cc rejected it).
+            // A negative n gives an empty Vec, like vec_iota / vec_repeat;
+            // an oversized n traps "out of memory" (2026-12-27).
             let element = match result_ty {
                 Type::Vec(element) => element,
                 _ => unreachable!("vec_fill() must return Vec<_>"),
             };
-            let elt_bytes = crate::backend_llvm::vec_element_byte_size(element);
-            let c_element = c_element_storage(element);
             let vec_ty = vec_c_struct(element);
             let n_expr = emit_expr(&args[0]);
             let val_expr = emit_expr(&args[1]);
-            if elt_bytes == 1 {
-                format!(
-                    "({{ int64_t _vf_n = (int64_t)({n}); \
-                       uint64_t _vf_cap = (uint64_t)(_vf_n > 0 ? _vf_n : 1); \
-                       {ce}* _vf_p = ({ce}*)malloc(_vf_cap); \
-                       memset(_vf_p, (int)({val}), (size_t)_vf_cap); \
-                       {vs} _vf_v; _vf_v.data = _vf_p; _vf_v.len = (uint64_t)_vf_n; \
-                       _vf_v.capacity = _vf_cap; _vf_v; }})",
+            if matches!(**element, Type::Bool) {
+                // Vec<bool> is a packed bit array (len/capacity in bits,
+                // 64 per uint64_t word): fill whole words, then clear the
+                // bits past len in the last one. It used to store one
+                // element per word, so only bit 0 read back as `val`.
+                return format!(
+                    "({{ {vs} _vf_v; int64_t _vf_n = (int64_t)({n}); if (_vf_n < 0) _vf_n = 0; \
+                       uint64_t _vf_w = ((uint64_t)_vf_n + 63) / 64; if (_vf_w == 0) _vf_w = 1; \
+                       _vf_v.data = (uint64_t*)malloc(_vf_w * sizeof(uint64_t)); \
+                       if (!_vf_v.data) intent_oom(); \
+                       uint64_t _vf_fill = ({val}) ? ~UINT64_C(0) : UINT64_C(0); \
+                       for (uint64_t _vf_i = 0; _vf_i < _vf_w; _vf_i++) _vf_v.data[_vf_i] = _vf_fill; \
+                       if (_vf_n % 64) _vf_v.data[_vf_w - 1] &= (UINT64_C(1) << (_vf_n % 64)) - 1; \
+                       _vf_v.len = (uint64_t)_vf_n; _vf_v.capacity = _vf_w * 64; _vf_v; }})",
                     n = n_expr,
                     val = val_expr,
-                    ce = c_element,
                     vs = vec_ty,
-                )
-            } else {
-                format!(
-                    "({{ int64_t _vf_n = (int64_t)({n}); \
-                       uint64_t _vf_cap = (uint64_t)(_vf_n > 0 ? _vf_n : 1); \
-                       {ce}* _vf_p = ({ce}*)malloc(_vf_cap * sizeof({ce})); \
-                       {ce} _vf_val = ({val}); \
-                       for (int64_t _vf_i = 0; _vf_i < _vf_n; _vf_i++) _vf_p[_vf_i] = _vf_val; \
-                       {vs} _vf_v; _vf_v.data = _vf_p; _vf_v.len = (uint64_t)_vf_n; \
-                       _vf_v.capacity = _vf_cap; _vf_v; }})",
-                    n = n_expr,
-                    val = val_expr,
-                    ce = c_element,
-                    vs = vec_ty,
-                )
+                );
             }
+            format!(
+                "({{ {vs} _vf_v; int64_t _vf_n = (int64_t)({n}); if (_vf_n < 0) _vf_n = 0; \
+                   uint64_t _vf_cap = (uint64_t)(_vf_n > 0 ? _vf_n : 1); \
+                   if (_vf_cap > SIZE_MAX / sizeof(*_vf_v.data)) intent_oom(); \
+                   _vf_v.data = (__typeof__(_vf_v.data))malloc(_vf_cap * sizeof(*_vf_v.data)); \
+                   if (!_vf_v.data) intent_oom(); \
+                   __typeof__(*_vf_v.data) _vf_val = ({val}); \
+                   for (int64_t _vf_i = 0; _vf_i < _vf_n; _vf_i++) _vf_v.data[_vf_i] = _vf_val; \
+                   _vf_v.len = (uint64_t)_vf_n; _vf_v.capacity = _vf_cap; _vf_v; }})",
+                n = n_expr,
+                val = val_expr,
+                vs = vec_ty,
+            )
         }
         "push" => {
             let element = match result_ty {

@@ -67,6 +67,18 @@
 
 ### Fixed
 
+- Vec built-in audit (tools/combo_fuzz/vec_audit.py, C vs LLVM over edge vectors and scalars):
+  - `vec_fill` with a negative count produced a huge length over a 1-slot buffer (reads of garbage memory); it now gives an empty Vec, like `vec_iota` / `vec_repeat`. `Vec<bool>` fills now set every bit (only bit 0 of each word was set, so `b[1]` read `false`; the C backend also failed to compile it).
+  - `vec_fill` of an owned value (a Vec, OwnedStr, ...) shared one buffer between all slots and freed it repeatedly; it is now a compile error that suggests a clone loop.
+  - `vec_with_capacity`, `vec_fill` and `vec_range` with a count whose byte size overflows trap "out of memory" instead of allocating a small buffer behind a huge capacity.
+  - Element-wise `Vec<i64>` built-ins (`vec_add/sub/mul/div_scalar`, `vec_pow_scalar`, `vec_square`, `vec_negate`, `vec_abs`, `vec_diff`, `vec_add/sub/mul_pairwise`, `vec_range_span`) now trap on overflow like scalar arithmetic and `vec_sum`; they wrapped silently (undefined behaviour in the C runtime). `vec_div_scalar` / `vec_mod_scalar` with -1 no longer crash LLVM with SIGFPE (`x % -1` is 0).
+  - `vec_pow_scalar` uses square-and-multiply; a huge exponent looped forever, and its LLVM helper grew the stack per element.
+  - `vec_chunks` with a huge chunk size overflowed its chunk count on LLVM ("out of memory").
+  - `vec_dot` of a `Vec<i64>` with a `Vec<f64>` is a compile error (it miscompiled).
+  - `vec_range` over more than `i64::MAX / 8` elements wrapped its byte count on LLVM (small buffer, overrun, crash); it now traps "out of memory" like C.
+  - `vec_clamp_scalar` with `lo > hi` returned `hi` on LLVM and `lo` on C; both give `lo` now, like `i64_clamp`.
+  - `vec_fill(n, mut ref v)` is a compile error (it made n aliases of one mutable borrow).
+
 - Embedded (freestanding) LLVM output no longer emits its fallback `memmove` when the program already defines one with any signature (DhruvaOS defines `i32 @memmove`); the duplicate definition made the IR invalid.
 - NaN printing is now the same on all four backends: print, eprint and `f64_to_str` show `nan` whatever the sign bit (C masks the bit, because clang folded the old fabs-based version away). The sign bit of a NaN is still unspecified for `f64_copysign`/`f64_sign_bit`.
 - f64 builtins (`f64_min`/`max`/`min_3`/`max_3`, `f64_clamp`, `f64_chebyshev`, `f64_harmonic_mean`, `f64_quadratic_root`, `f64_pow_int`, `f64_trunc_to_i64`, `f64_round`) moved into the shared math prelude, so the C and LLVM backends now give the same results (NaN-ignoring min/max, -0 < +0, overflow-safe harmonic mean, half-away-from-zero rounding, out-of-range trunc traps).

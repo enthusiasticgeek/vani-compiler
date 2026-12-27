@@ -11169,9 +11169,15 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let xn_pk_m1 = ctx.fresh_tmp();
                 let k_minus_1 = ctx.fresh_tmp();
                 let num_chunks = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = sub i64 {}, 1\n", k_minus_1, k));
-                out.push_str(&format!("  {} = add i64 {}, {}\n", xn_pk_m1, xn, k_minus_1));
-                out.push_str(&format!("  {} = sdiv i64 {}, {}\n", num_chunks, xn_pk_m1, k));
+                // Computed as xn / k + (xn % k != 0): `xn + k - 1` overflowed
+                // for a huge k, giving a negative count (2026-12-27).
+                let q = ctx.fresh_tmp();
+                let rz = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = udiv i64 {}, {}\n", q, xn, k));
+                out.push_str(&format!("  {} = urem i64 {}, {}\n", k_minus_1, xn, k));
+                out.push_str(&format!("  {} = icmp ne i64 {}, 0\n", rz, k_minus_1));
+                out.push_str(&format!("  {} = zext i1 {} to i64\n", xn_pk_m1, rz));
+                out.push_str(&format!("  {} = add i64 {}, {}\n", num_chunks, q, xn_pk_m1));
                 // Allocate outer buffer (num_chunks * 24 bytes).
                 let bytes = ctx.fresh_tmp();
                 let buf_i8 = ctx.fresh_tmp();
@@ -11549,11 +11555,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     "  {} = select i1 {}, i64 {}, i64 1\n",
                     cap, cond, n_val
                 ));
-                let bytes = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = mul i64 {}, {}\n",
-                    bytes, cap, sizeof_expr
-                ));
+                let bytes = emit_alloc_bytes_ck(ctx, out, &cap, &sizeof_expr);
                 let raw = ctx.fresh_tmp();
                 out.push_str(&format!(
                     "  {} = call i8* @malloc(i64 {})\n",
@@ -11593,18 +11595,60 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let s_ty = vec_struct_name(element);
                 let elt_bytes = vec_element_byte_size(element) as i64;
                 let sizeof_expr = vec_element_size_expr(element);
-                let n_val = emit_expr(&args[0], ctx, out);
+                let n_raw = emit_expr(&args[0], ctx, out);
                 let fill_val = emit_expr(&args[1], ctx, out);
                 // cap = max(n, 1) to avoid zero-byte malloc
                 let cond = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = icmp sgt i64 {}, 0\n", cond, n_val));
+                out.push_str(&format!("  {} = icmp sgt i64 {}, 0\n", cond, n_raw));
+                // A negative n gives an empty Vec, like vec_iota / vec_repeat
+                // (it used to become a huge length over a 1-slot buffer).
+                let n_val = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  {} = select i1 {}, i64 {}, i64 0\n",
+                    n_val, cond, n_raw
+                ));
                 let cap = ctx.fresh_tmp();
                 out.push_str(&format!(
                     "  {} = select i1 {}, i64 {}, i64 1\n",
-                    cap, cond, n_val
+                    cap, cond, n_raw
                 ));
-                let bytes = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = mul i64 {}, {}\n", bytes, cap, sizeof_expr));
+                if matches!(**element, Type::Bool) {
+                    // Vec<bool> is a packed bit array (`{ i64*, len, cap }`,
+                    // len/cap in bits): fill whole words, then clear the
+                    // bits past len in the last word. It used to store one
+                    // element per byte, so only bit 0 read back as `val`.
+                    let mut t = || ctx.fresh_tmp();
+                    let (w0, w, wb, raw, vb, fb, buf, rem, nz) = (t(), t(), t(), t(), t(), t(), t(), t(), t());
+                    let (wm1, lastp, last, mask1, mask, masked) = (t(), t(), t(), t(), t(), t());
+                    let (wcap, s0, s1, s2) = (t(), t(), t(), t());
+                    let mask_lbl = ctx.fresh_label("vfillb_mask");
+                    let done_lbl = ctx.fresh_label("vfillb_done");
+                    out.push_str(&format!(
+                        "  {w0} = add i64 {cap}, 63\n  {w} = lshr i64 {w0}, 6\n  {wb} = shl i64 {w}, 3\n  \
+                         {raw} = call i8* @malloc(i64 {wb})\n  \
+                         {vb} = icmp ne i8 {fv}, 0\n  \
+                         {fb} = select i1 {vb}, i32 255, i32 0\n  \
+                         call i8* @memset(i8* {raw}, i32 {fb}, i64 {wb})\n  \
+                         {buf} = bitcast i8* {raw} to i64*\n  \
+                         {rem} = and i64 {n}, 63\n  {nz} = icmp ne i64 {rem}, 0\n  \
+                         br i1 {nz}, label %{ml}, label %{dl}\n{ml}:\n  \
+                         {wm1} = sub i64 {w}, 1\n  \
+                         {lastp} = getelementptr i64, i64* {buf}, i64 {wm1}\n  \
+                         {last} = load i64, i64* {lastp}\n  \
+                         {mask1} = shl i64 1, {rem}\n  {mask} = sub i64 {mask1}, 1\n  \
+                         {masked} = and i64 {last}, {mask}\n  store i64 {masked}, i64* {lastp}\n  \
+                         br label %{dl}\n{dl}:\n  \
+                         {wcap} = shl i64 {w}, 6\n  \
+                         {s0} = insertvalue {sty} undef, i64* {buf}, 0\n  \
+                         {s1} = insertvalue {sty} {s0}, i64 {n}, 1\n  \
+                         {s2} = insertvalue {sty} {s1}, i64 {wcap}, 2\n",
+                        cap = cap, n = n_val, fv = fill_val, sty = s_ty,
+                        ml = mask_lbl, dl = done_lbl,
+                    ));
+                    ctx.current_block = done_lbl;
+                    return s2;
+                }
+                let bytes = emit_alloc_bytes_ck(ctx, out, &cap, &sizeof_expr);
                 let raw = ctx.fresh_tmp();
                 out.push_str(&format!(
                     "  {} = call i8* @malloc(i64 {})\n",
@@ -21994,7 +22038,13 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
     out.push_str("  %vr_e2 = insertvalue %intent_vec_i64 %vr_e1, i64 0, 2\n");
     out.push_str("  ret %intent_vec_i64 %vr_e2\n");
     out.push_str("vr_alloc:\n");
-    out.push_str("  %vr_bytes = mul i64 %vr_diff, 8\n");
+    // hi - lo can exceed i64::MAX / 8 (it is an unsigned count up to
+    // 2^64 - 1): ask malloc for SIZE_MAX then, which fails and traps "out
+    // of memory". The wrapped product handed back a small buffer that
+    // the fill loop overran (2026-12-27).
+    out.push_str("  %vr_bytes0 = mul i64 %vr_diff, 8\n");
+    out.push_str("  %vr_big = icmp ugt i64 %vr_diff, 2305843009213693951\n");
+    out.push_str("  %vr_bytes = select i1 %vr_big, i64 -1, i64 %vr_bytes0\n");
     out.push_str("  %vr_buf_i8 = call i8* @malloc(i64 %vr_bytes)\n");
     out.push_str("  %vr_buf = bitcast i8* %vr_buf_i8 to i64*\n");
     out.push_str("  %vr_i_p = alloca i64\n");
@@ -22700,7 +22750,7 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
         out.push_str(&format!(
             "  %{p}_fn = load i64, i64* %{p}_mn_p\n", p = p));
         out.push_str(&format!(
-            "  %{p}_r = sub i64 %{p}_fm, %{p}_fn\n", p = p));
+            "  %{p}_r = call i64 @intent_ck_sub(i64 %{p}_fm, i64 %{p}_fn)\n", p = p));
         out.push_str(&format!(
             "  ret i64 %{p}_r\n", p = p));
         out.push_str("}\n\n");
@@ -23758,7 +23808,7 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
         out.push_str(&format!(
             "  %{p}_v_hi = load i64, i64* %{p}_s_hi\n", p = p));
         out.push_str(&format!(
-            "  %{p}_diff = sub i64 %{p}_v_hi, %{p}_v_lo\n", p = p));
+            "  %{p}_diff = call i64 @intent_ck_sub(i64 %{p}_v_hi, i64 %{p}_v_lo)\n", p = p));
         out.push_str(&format!(
             "  %{p}_dst = getelementptr i64, i64* %{p}_buf, i64 %{p}_i\n", p = p));
         out.push_str(&format!(
@@ -24573,10 +24623,20 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
             "  %{p}_x = load i64, i64* %{p}_slot_src\n",
             p = prefix,
         ));
-        out.push_str(&format!(
-            "  %{p}_t = {ir_op} i64 %{p}_x, %v\n",
-            p = prefix, ir_op = ir_op,
-        ));
+        if *ir_op == "srem" {
+            // x % -1 is 0, but `srem MIN, -1` is undefined (SIGFPE on
+            // x86): use the divisor 1, which gives the same 0.
+            out.push_str(&format!(
+                "  %{p}_vm1 = icmp eq i64 %v, -1\n  %{p}_vs = select i1 %{p}_vm1, i64 1, i64 %v\n  \
+                 %{p}_t = srem i64 %{p}_x, %{p}_vs\n",
+                p = prefix,
+            ));
+        } else {
+            out.push_str(&format!(
+                "  %{p}_t = {ir_op} i64 %{p}_x, %v\n",
+                p = prefix, ir_op = ir_op,
+            ));
+        }
         out.push_str(&format!(
             "  %{p}_slot_dst = getelementptr i64, i64* %{p}_buf, i64 %{p}_i\n",
             p = prefix,
@@ -24716,67 +24776,12 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
             "  %{p}_b = load i64, i64* %{p}_slot_src\n",
             p = prefix,
         ));
+        // One checked square-and-multiply per element (intent_i64_pow).
+        // This was a k-step multiply loop: a huge k never finished, an
+        // overflow wrapped silently, and its allocas sat inside the
+        // per-element loop, growing the stack with every element.
         out.push_str(&format!(
-            "  %{p}_acc_p = alloca i64\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  store i64 1, i64* %{p}_acc_p\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  %{p}_j_p = alloca i64\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  store i64 0, i64* %{p}_j_p\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  br label %{p}_inner\n",
-            p = prefix,
-        ));
-        out.push_str(&format!("{p}_inner:\n", p = prefix));
-        out.push_str(&format!(
-            "  %{p}_j = load i64, i64* %{p}_j_p\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  %{p}_inner_done = icmp sge i64 %{p}_j, %k\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  br i1 %{p}_inner_done, label %{p}_inner_fin, label %{p}_inner_body\n",
-            p = prefix,
-        ));
-        out.push_str(&format!("{p}_inner_body:\n", p = prefix));
-        out.push_str(&format!(
-            "  %{p}_acc_old = load i64, i64* %{p}_acc_p\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  %{p}_acc_new = mul i64 %{p}_acc_old, %{p}_b\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  store i64 %{p}_acc_new, i64* %{p}_acc_p\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  %{p}_j_inc = add i64 %{p}_j, 1\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  store i64 %{p}_j_inc, i64* %{p}_j_p\n",
-            p = prefix,
-        ));
-        out.push_str(&format!(
-            "  br label %{p}_inner\n",
-            p = prefix,
-        ));
-        out.push_str(&format!("{p}_inner_fin:\n", p = prefix));
-        out.push_str(&format!(
-            "  %{p}_acc_final = load i64, i64* %{p}_acc_p\n",
+            "  %{p}_acc_final = call i64 @intent_i64_pow(i64 %{p}_b, i64 %k)\n",
             p = prefix,
         ));
         out.push_str(&format!(
@@ -24824,9 +24829,9 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
     // body_fragment writes the per-elt transform with input bindings
     // %{p}_x and %{p}_y and output binding %t.
     for (op, prefix, body_fragment) in [
-        ("add_pairwise", "vepa", "  %t = add i64 %{p}_x, %{p}_y\n"),
-        ("sub_pairwise", "veps", "  %t = sub i64 %{p}_x, %{p}_y\n"),
-        ("mul_pairwise", "vepm", "  %t = mul i64 %{p}_x, %{p}_y\n"),
+        ("add_pairwise", "vepa", "  %t = call i64 @intent_ck_add(i64 %{p}_x, i64 %{p}_y)\n"),
+        ("sub_pairwise", "veps", "  %t = call i64 @intent_ck_sub(i64 %{p}_x, i64 %{p}_y)\n"),
+        ("mul_pairwise", "vepm", "  %t = call i64 @intent_ck_mul(i64 %{p}_x, i64 %{p}_y)\n"),
         ("min_pairwise", "vepn",
             "  %{p}_b = icmp slt i64 %{p}_x, %{p}_y\n\
              \x20%t = select i1 %{p}_b, i64 %{p}_x, i64 %{p}_y\n"),
@@ -25100,11 +25105,11 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
         ));
         // Apply hi ceiling: result = (clamped_lo > hi) ? hi : clamped_lo = min(clamped_lo, hi)
         out.push_str(&format!(
-            "  %{p}_above = icmp sgt i64 %{p}_clamped_lo, %hi\n",
+            "  %{p}_above = icmp sgt i64 %{p}_x, %hi\n",
             p = prefix,
         ));
         out.push_str(&format!(
-            "  %{p}_t = select i1 %{p}_above, i64 %hi, i64 %{p}_clamped_lo\n",
+            "  %{p}_hi_t = select i1 %{p}_above, i64 %hi, i64 %{p}_x\n  %{p}_t = select i1 %{p}_below, i64 %lo, i64 %{p}_hi_t\n",
             p = prefix,
         ));
         out.push_str(&format!(
@@ -25547,9 +25552,12 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
             "  %{p}_x = load i64, i64* %{p}_slot_src\n",
             p = prefix,
         ));
+        // Overflow and MIN / -1 trap like scalar arithmetic (they
+        // wrapped silently / crashed with SIGFPE before, 2026-12-27).
+        let ck = match *ir_op { "add" => "add", "sub" => "sub", "mul" => "mul", _ => "sdiv" };
         out.push_str(&format!(
-            "  %{p}_t = {ir_op} i64 %{p}_x, %v\n",
-            p = prefix, ir_op = ir_op,
+            "  %{p}_t = call i64 @intent_ck_{ck}(i64 %{p}_x, i64 %v)\n",
+            p = prefix, ck = ck,
         ));
         out.push_str(&format!(
             "  %{p}_slot_dst = getelementptr i64, i64* %{p}_buf, i64 %{p}_i\n",
@@ -25597,11 +25605,11 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
     for (op, prefix, transform) in [
         ("abs", "veabs",
             // abs: select(x < 0, -x, x)
-            "  %{p}_neg = sub i64 0, %{p}_v\n\
+            "  %{p}_neg = call i64 @intent_ck_sub(i64 0, i64 %{p}_v)\n\
              \x20%{p}_isneg = icmp slt i64 %{p}_v, 0\n\
              \x20%t = select i1 %{p}_isneg, i64 %{p}_neg, i64 %{p}_v\n"),
         ("negate", "veneg",
-            "  %t = sub i64 0, %{p}_v\n"),
+            "  %t = call i64 @intent_ck_sub(i64 0, i64 %{p}_v)\n"),
         ("signum", "vesig",
             // signum: (x > 0) - (x < 0)
             "  %{p}_pos = icmp sgt i64 %{p}_v, 0\n\
@@ -25610,7 +25618,7 @@ pub(crate) fn emit_intent_vec_int64_utility_definitions(out: &mut String) {
              \x20%{p}_neg_i = zext i1 %{p}_neg to i64\n\
              \x20%t = sub i64 %{p}_pos_i, %{p}_neg_i\n"),
         ("square", "vesq",
-            "  %t = mul i64 %{p}_v, %{p}_v\n"),
+            "  %t = call i64 @intent_ck_mul(i64 %{p}_v, i64 %{p}_v)\n"),
     ].iter() {
         out.push_str(&format!(
             "define %intent_vec_i64 @intent_vec_int64_t_{op}(%intent_vec_i64* %xs) {{\n",
@@ -27570,6 +27578,25 @@ pub(crate) fn emit_intent_str_pad_definitions(out: &mut String) {
 /// three are pure i64-only with no external dependency, so we
 /// can emit them unconditionally and let LLVM DCE drop unused
 /// ones.
+/// `count * elem_size` for an allocation. On overflow the product is
+/// replaced by i64 -1 (SIZE_MAX), which malloc cannot satisfy, so the
+/// checked malloc wrapper traps "out of memory" instead of handing back a
+/// buffer smaller than the capacity recorded for it.
+fn emit_alloc_bytes_ck(ctx: &mut FnCtx, out: &mut String, count: &str, elem_size: &str) -> String {
+    let pair = ctx.fresh_tmp();
+    out.push_str(&format!(
+        "  {} = call {{i64, i1}} @llvm.smul.with.overflow.i64(i64 {}, i64 {})\n",
+        pair, count, elem_size
+    ));
+    let prod = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = extractvalue {{i64, i1}} {}, 0\n", prod, pair));
+    let of = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = extractvalue {{i64, i1}} {}, 1\n", of, pair));
+    let bytes = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = select i1 {}, i64 -1, i64 {}\n", bytes, of, prod));
+    bytes
+}
+
 /// 2026-12-26: checked i64 helpers called by the math builtins (abs,
 /// i64_pow, i64_div_floor, ...) and the Vec reductions (vec_sum, ...).
 /// Those used raw `add`/`mul`/`sdiv`, so overflow wrapped silently and a
