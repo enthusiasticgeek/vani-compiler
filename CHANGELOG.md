@@ -67,6 +67,11 @@
 
 ### Fixed
 
+- Embedded (freestanding) LLVM output no longer emits its fallback `memmove` when the program already defines one with any signature (DhruvaOS defines `i32 @memmove`); the duplicate definition made the IR invalid.
+- NaN printing is now the same on all four backends: print, eprint and `f64_to_str` show `nan` whatever the sign bit (C masks the bit, because clang folded the old fabs-based version away). The sign bit of a NaN is still unspecified for `f64_copysign`/`f64_sign_bit`.
+- f64 builtins (`f64_min`/`max`/`min_3`/`max_3`, `f64_clamp`, `f64_chebyshev`, `f64_harmonic_mean`, `f64_quadratic_root`, `f64_pow_int`, `f64_trunc_to_i64`, `f64_round`) moved into the shared math prelude, so the C and LLVM backends now give the same results (NaN-ignoring min/max, -0 < +0, overflow-safe harmonic mean, half-away-from-zero rounding, out-of-range trunc traps).
+- `f64_uniform_random` is now rejected in pure functions like the other RNG builtins, and the LLVM backend sets up the RNG when only it is used.
+
 - Signed division after a zero guard (`if b == 0 { return f; } return a / b;`)
   dropped the whole runtime check once the divisor was proven nonzero, so
   `i64::MIN / -1` wrapped on C and crashed with SIGFPE on LLVM. The check is

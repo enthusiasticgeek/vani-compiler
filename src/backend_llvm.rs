@@ -27619,9 +27619,11 @@ pub(crate) fn with_ck_helpers(mut out: String) -> String {
     // loop back into a memmove call.
     if std::env::var("INTENT_TARGET_EMBEDDED").ok().as_deref() == Some("1")
         && out.contains("call i8* @memmove(")
-        && !out.contains("define i8* @memmove(")
-        && !out.contains("define internal i8* @memmove(")
-        && !out.contains("define dso_local i8* @memmove(")
+        // Any definition counts, whatever its signature: DhruvaOS defines
+        // `#[no_mangle] fn memmove(dst: u32, src: u32, n: u32) -> u32`
+        // (`define i32 @memmove(...)`), which the old i8*-only patterns
+        // missed, emitting a second definition (2026-12-27).
+        && !out.lines().any(|l| l.starts_with("define") && l.contains(" @memmove("))
     {
         out.push_str(
             "define internal i8* @memmove(i8* %d, i8* %s, i64 %n) \"no-builtins\" {\n\

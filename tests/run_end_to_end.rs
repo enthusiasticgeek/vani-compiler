@@ -17054,3 +17054,32 @@ fn f64_builtins_agree_across_backends() {
         assert!(err.contains("float-to-int cast out of range"), "stderr: {err}");
     }
 }
+
+// 2026-12-27: the freestanding memmove fallback is skipped when the program
+// defines memmove itself. The guard recognised only an `i8*` definition, so
+// DhruvaOS's `#[no_mangle] fn memmove(dst: u32, src: u32, n: u32) -> u32`
+// (`define i32 @memmove`) got a second, conflicting definition.
+#[test]
+fn embedded_memmove_fallback_steps_aside_for_any_user_memmove() {
+    let binary = env!("CARGO_BIN_EXE_intentc");
+    let dir = std::env::temp_dir().join(format!("memmove-guard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.vani");
+    let out_ll = dir.join("p.ll");
+    let user = "#[no_mangle]\nfn memmove(dst: u32, src: u32, n: u32) -> u32 { return dst + (0 as u32) * src * n; }\n";
+    let body = "fn main() -> i64 {\n  let buf: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];\n  let _ = copy_within(mut ref buf, 2, 0, 4);\n  return buf[0] as i64;\n}\n";
+    for (with_user, want) in [(true, 1usize), (false, 1usize)] {
+        let src = if with_user { format!("{user}{body}") } else { body.to_string() };
+        std::fs::write(&path, src).unwrap();
+        let o = Command::new(binary)
+            .args(["emit", path.to_str().unwrap(), "-o", out_ll.to_str().unwrap()])
+            .env("INTENT_TARGET_EMBEDDED", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "emit failed: {}", String::from_utf8_lossy(&o.stderr));
+        let ll = std::fs::read_to_string(&out_ll).unwrap();
+        let defs = ll.lines().filter(|l| l.starts_with("define") && l.contains(" @memmove(")).count();
+        assert_eq!(defs, want, "with_user={with_user}: memmove definitions:\n{}",
+            ll.lines().filter(|l| l.contains("@memmove(")).collect::<Vec<_>>().join("\n"));
+    }
+}
