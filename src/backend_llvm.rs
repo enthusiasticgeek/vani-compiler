@@ -2044,7 +2044,19 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
             ));
             // Load each capture via GEP into env-struct.
             let mut call_args_llvm: Vec<String> = Vec::new();
+            // 2026-12-26: word-env closure -- the one capture is packed in
+            // env_addr itself (see `ast::closure_env_word`).
+            let env_is_affine_w = crate::ast::CLOSURE_AFF_ENV_SET.with(|r| r.borrow().contains(env_struct_name.as_str()));
+            let word = !env_is_affine_w && capture_types.len() == 1 && crate::ast::closure_env_word(&capture_types[0]);
+            if word {
+                let (code, v) = llvm_word_unpack(&capture_types[0], "%env_addr", "cap_w");
+                out.push_str(&code);
+                call_args_llvm.push(format!("{} {}", llvm_type_string(&capture_types[0]), v));
+            }
             for (i, (cname, cty)) in capture_field_names.iter().zip(capture_types.iter()).enumerate() {
+                if word {
+                    break;
+                }
                 let _ = cname;
                 let cty_llvm = llvm_type_string(cty);
                 out.push_str(&format!(
@@ -2100,6 +2112,11 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
                 sname = sname, cname = ctor_name,
                 params = ctor_param_list.join(", "),
             ));
+            if word {
+                let (code, v) = llvm_word_pack(&capture_types[0], "%p_0", "w");
+                out.push_str(&code);
+                out.push_str(&format!("  %addr = add i64 {}, 0\n", v));
+            } else {
             out.push_str(&format!(
                 "  %env_sz = ptrtoint {est}* getelementptr ({est}, {est}* null, i32 1) to i64\n\
                  \x20 %env_raw = call i8* @malloc(i64 %env_sz)\n\
@@ -2121,6 +2138,7 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
                 "  %addr = ptrtoint {est}* %env to i64\n",
                 est = env_struct_llvm,
             ));
+            }
             // Build trampoline fn-ptr type
             let mut tp_llvm: Vec<String> = vec!["i64".to_string()];
             for a in args {
@@ -2138,13 +2156,28 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
             // 2026-12-26: `_at` constructor -- the environment is a stack
             // local the caller built (a non-escaping Copy-only closure).
             if let Some(id) = magic_name.strip_prefix("__intent_make_closure_") {
+                let (prep, envv) = if word {
+                    let cty = llvm_type_string(&capture_types[0]);
+                    let mut c = format!(
+                        "  %ap = inttoptr i64 %addr to {est}*\n  %fp = getelementptr {est}, {est}* %ap, i32 0, i32 0\n  %fv = load {cty}, {cty}* %fp\n",
+                        est = env_struct_llvm, cty = cty
+                    );
+                    let (code, v) = llvm_word_pack(&capture_types[0], "%fv", "aw");
+                    c.push_str(&code);
+                    (c, v)
+                } else {
+                    (String::new(), "%addr".to_string())
+                };
                 out.push_str(&format!(
                     "define {sname} @fn___intent_make_closure_at_{id}(i64 %addr) {{\n\
-                     \x20 %c0 = insertvalue {sname} undef, i64 %addr, 0\n\
+                     {prep}\
+                     \x20 %c0 = insertvalue {sname} undef, i64 {envv}, 0\n\
                      \x20 %c1 = insertvalue {sname} %c0, {fnp} @{tn}, 1\n\
                      \x20 ret {sname} %c1\n}}\n",
                     sname = sname,
                     id = id,
+                    prep = prep,
+                    envv = envv,
                     fnp = fnp_ty,
                     tn = trampoline_name,
                 ));
@@ -7203,8 +7236,10 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
         TypedExprKind::Unary { op: UnaryOp::Neg, expr } => {
             let inner = emit_expr(expr, ctx, out);
             let dest = ctx.fresh_tmp();
+            // 2026-12-26: `fneg`, not `fsub 0.0, x`: the latter gives +0.0
+            // for x = 0.0, so `-0.0` printed `0` here and `-0` on C.
             out.push_str(&format!(
-                "  {} = fsub {} 0.0, {}\n",
+                "  {} = fneg {} {}\n",
                 dest,
                 llvm_type(&expr.ty),
                 inner
@@ -16066,9 +16101,18 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             ) {
                 let n = emit_expr(&args[0], ctx, out);
                 let i = emit_expr(&args[1], ctx, out);
+                // 2026-12-26: a bit index outside 0..63 is a no-op (same as
+                // the C backend); `shl i64 1, 64` is poison in LLVM, so the
+                // amount is clamped first and the mask zeroed.
+                let ok = ctx.fresh_tmp();
+                let isafe = ctx.fresh_tmp();
+                let raw = ctx.fresh_tmp();
                 let mask = ctx.fresh_tmp();
                 let dest = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = shl i64 1, {}\n", mask, i));
+                out.push_str(&format!("  {} = icmp ult i64 {}, 64\n", ok, i));
+                out.push_str(&format!("  {} = select i1 {}, i64 {}, i64 0\n", isafe, ok, i));
+                out.push_str(&format!("  {} = shl i64 1, {}\n", raw, isafe));
+                out.push_str(&format!("  {} = select i1 {}, i64 {}, i64 0\n", mask, ok, raw));
                 match name.as_str() {
                     "i64_set_bit" => out.push_str(&format!(
                         "  {} = or i64 {}, {}\n", dest, n, mask
@@ -16401,12 +16445,19 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             if name == "i64_test_bit" {
                 let n = emit_expr(&args[0], ctx, out);
                 let i = emit_expr(&args[1], ctx, out);
+                // 2026-12-26: an index outside 0..63 tests false (C backend).
+                let ok = ctx.fresh_tmp();
+                let isafe = ctx.fresh_tmp();
                 let shifted = ctx.fresh_tmp();
                 let bit = ctx.fresh_tmp();
+                let set = ctx.fresh_tmp();
                 let dest = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = lshr i64 {}, {}\n", shifted, n, i));
+                out.push_str(&format!("  {} = icmp ult i64 {}, 64\n", ok, i));
+                out.push_str(&format!("  {} = select i1 {}, i64 {}, i64 0\n", isafe, ok, i));
+                out.push_str(&format!("  {} = lshr i64 {}, {}\n", shifted, n, isafe));
                 out.push_str(&format!("  {} = and i64 {}, 1\n", bit, shifted));
-                out.push_str(&format!("  {} = icmp ne i64 {}, 0\n", dest, bit));
+                out.push_str(&format!("  {} = icmp ne i64 {}, 0\n", set, bit));
+                out.push_str(&format!("  {} = and i1 {}, {}\n", dest, set, ok));
                 return dest;
             }
             // Closure #475: modular inverse via helper.
@@ -17661,19 +17712,20 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let x = emit_expr(&args[0], ctx, out);
                 let lo = emit_expr(&args[1], ctx, out);
                 let hi = emit_expr(&args[2], ctx, out);
-                // step 1: lo_clamped = x < lo ? lo : x
+                // 2026-12-26: x < lo ? lo : (x > hi ? hi : x) -- the C
+                // backend's order, so lo wins when lo > hi (the two
+                // backends returned different values there).
+                let gt_hi = ctx.fresh_tmp();
+                let hi_step = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = icmp sgt i64 {}, {}\n", gt_hi, x, hi));
+                out.push_str(&format!(
+                    "  {} = select i1 {}, i64 {}, i64 {}\n", hi_step, gt_hi, hi, x
+                ));
                 let lt_lo = ctx.fresh_tmp();
-                let lo_step = ctx.fresh_tmp();
+                let dest = ctx.fresh_tmp();
                 out.push_str(&format!("  {} = icmp slt i64 {}, {}\n", lt_lo, x, lo));
                 out.push_str(&format!(
-                    "  {} = select i1 {}, i64 {}, i64 {}\n", lo_step, lt_lo, lo, x
-                ));
-                // step 2: dest = lo_step > hi ? hi : lo_step
-                let gt_hi = ctx.fresh_tmp();
-                let dest = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = icmp sgt i64 {}, {}\n", gt_hi, lo_step, hi));
-                out.push_str(&format!(
-                    "  {} = select i1 {}, i64 {}, i64 {}\n", dest, gt_hi, hi, lo_step
+                    "  {} = select i1 {}, i64 {}, i64 {}\n", dest, lt_lo, lo, hi_step
                 ));
                 return dest;
             }
@@ -21134,18 +21186,20 @@ fn emit_eprint_expr_no_newline_llvm(expr: &TypedExpr, spec: &Option<crate::ast::
         }
         Type::F64 => {
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, true, "@.fmt.g", 3, ctx, out);
+            let shown = llvm_canon_nan(&value, ctx, out);
             out.push_str(&format!(
                 "  call i32 (i32, i8*, ...) @dprintf(i32 2, i8* {}, double {})\n",
-                fmt, value
+                fmt, shown
             ));
         }
         Type::F32 => {
             let dbl = ctx.fresh_tmp();
             out.push_str(&format!("  {} = fpext float {} to double\n", dbl, value));
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, true, "@.fmt.g", 3, ctx, out);
+            let shown = llvm_canon_nan(&dbl, ctx, out);
             out.push_str(&format!(
                 "  call i32 (i32, i8*, ...) @dprintf(i32 2, i8* {}, double {})\n",
-                fmt, dbl
+                fmt, shown
             ));
         }
         Type::Str | Type::OwnedStr => {
@@ -21242,18 +21296,20 @@ fn emit_print_expr_no_newline(expr: &TypedExpr, spec: &Option<crate::ast::Format
         }
         Type::F64 => {
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, false, "@.fmt.g", 3, ctx, out);
+            let shown = llvm_canon_nan(&value, ctx, out);
             out.push_str(&format!(
                 "  call i32 (i8*, ...) @printf(i8* {}, double {})\n",
-                fmt, value
+                fmt, shown
             ));
         }
         Type::F32 => {
             let dbl = ctx.fresh_tmp();
             out.push_str(&format!("  {} = fpext float {} to double\n", dbl, value));
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, false, "@.fmt.g", 3, ctx, out);
+            let shown = llvm_canon_nan(&dbl, ctx, out);
             out.push_str(&format!(
                 "  call i32 (i8*, ...) @printf(i8* {}, double {})\n",
-                fmt, dbl
+                fmt, shown
             ));
         }
         Type::Str => {
@@ -21825,7 +21881,13 @@ pub(crate) fn emit_intent_i64_to_str_definition(out: &mut String) {
     out.push_str("}\n\n");
 
     // Closure #359: f64_to_str via snprintf "%g".
-    out.push_str("define i8* @intent_f64_to_str(double %x) {\n");
+    // NaN prints as "nan" whatever its sign bit (see llvm_canon_nan).
+    out.push_str("define i8* @intent_f64_to_str(double %x_in) {\n");
+    out.push_str("  %fts_bits = bitcast double %x_in to i64\n");
+    out.push_str("  %fts_mag = and i64 %fts_bits, 9223372036854775807\n");
+    out.push_str("  %fts_abs = bitcast i64 %fts_mag to double\n");
+    out.push_str("  %fts_uno = fcmp uno double %x_in, 0.0\n");
+    out.push_str("  %x = select i1 %fts_uno, double %fts_abs, double %x_in\n");
     out.push_str("  %fts_buf = alloca [32 x i8]\n");
     out.push_str("  %fts_buf_p = getelementptr [32 x i8], [32 x i8]* %fts_buf, i64 0, i64 0\n");
     out.push_str("  %fts_fmt = getelementptr [3 x i8], [3 x i8]* @.fmt.g, i64 0, i64 0\n");
@@ -27516,7 +27578,62 @@ pub(crate) fn emit_intent_str_pad_definitions(out: &mut String) {
 /// byte-for-byte unchanged), with their own message globals and, when the
 /// module lacks it (SSA path), the `__intent_trap` helper.
 pub(crate) fn with_ck_helpers(mut out: String) -> String {
-    if !out.contains("@intent_ck_") {
+    // 2026-12-26: runtime helpers called malloc/realloc and used the
+    // result unchecked, so running out of memory wrote through a null
+    // pointer. Route every call through a wrapper that traps with
+    // "out of memory" (exit 3) instead. A module that defines its own
+    // malloc (a freestanding kernel) keeps it: the wrapper calls it.
+    let mut oom = String::new();
+    for (f, sig, args, size) in [
+        ("malloc", "i8* @intent_malloc_ck(i64 %n)", "i64 %n", "%n"),
+        ("realloc", "i8* @intent_realloc_ck(i8* %p, i64 %n)", "i8* %p, i64 %n", "%n"),
+    ] {
+        let call = format!("call i8* @{}(", f);
+        if !out.contains(&call) {
+            continue;
+        }
+        out = out.replace(&call, &format!("call i8* @intent_{}_ck(", f));
+        if oom.is_empty() {
+            oom.push_str(&crate::ssa_backend_llvm::trap_msg_global_def(".msg.oom", "out of memory\n"));
+        }
+        oom.push_str(&format!(
+            "define internal {sig} {{\n\
+             entry:\n  %r = call i8* @{f}({args})\n  %z = icmp eq i8* %r, null\n  \
+             %nz = icmp ne i64 {size}, 0\n  %bad = and i1 %z, %nz\n  br i1 %bad, label %oom, label %ok\n\
+             oom:\n  call void @__intent_trap(i8* {msg})\n  unreachable\n\
+             ok:\n  ret i8* %r\n}}\n",
+            sig = sig,
+            f = f,
+            args = args,
+            size = size,
+            msg = crate::ssa_backend_llvm::trap_msg_ref(".msg.oom", "out of memory\n"),
+        ));
+    }
+    // The wrappers trap through __intent_trap; the block at the end adds
+    // it when the module lacks it.
+    out.push_str(&oom);
+    // 2026-12-26: a freestanding build (INTENT_TARGET_EMBEDDED=1) has no C
+    // library, but copy_within / str_copy_to lower to memmove. When the
+    // program does not define memmove itself (DhruvaOS does), supply an
+    // overlap-safe byte copy. "no-builtins" stops LLVM from turning the
+    // loop back into a memmove call.
+    if std::env::var("INTENT_TARGET_EMBEDDED").ok().as_deref() == Some("1")
+        && out.contains("call i8* @memmove(")
+        && !out.contains("define i8* @memmove(")
+        && !out.contains("define internal i8* @memmove(")
+        && !out.contains("define dso_local i8* @memmove(")
+    {
+        out.push_str(
+            "define internal i8* @memmove(i8* %d, i8* %s, i64 %n) \"no-builtins\" {\n\
+             entry:\n  %fwd = icmp ult i8* %d, %s\n  br i1 %fwd, label %f_head, label %b_head\n\
+             f_head:\n  %fi = phi i64 [ 0, %entry ], [ %fi1, %f_body ]\n  %fdone = icmp uge i64 %fi, %n\n  br i1 %fdone, label %done, label %f_body\n\
+             f_body:\n  %fsp = getelementptr i8, i8* %s, i64 %fi\n  %fv = load volatile i8, i8* %fsp\n  %fdp = getelementptr i8, i8* %d, i64 %fi\n  store volatile i8 %fv, i8* %fdp\n  %fi1 = add i64 %fi, 1\n  br label %f_head\n\
+             b_head:\n  %bi = phi i64 [ %n, %entry ], [ %bi1, %b_body ]\n  %bdone = icmp eq i64 %bi, 0\n  br i1 %bdone, label %done, label %b_body\n\
+             b_body:\n  %bi1 = sub i64 %bi, 1\n  %bsp = getelementptr i8, i8* %s, i64 %bi1\n  %bv = load volatile i8, i8* %bsp\n  %bdp = getelementptr i8, i8* %d, i64 %bi1\n  store volatile i8 %bv, i8* %bdp\n  br label %b_head\n\
+             done:\n  ret i8* %d\n}\n",
+        );
+    }
+    if !out.contains("@intent_ck_") && oom.is_empty() {
         return out;
     }
     let mut add = String::new();
@@ -27582,6 +27699,37 @@ pub(crate) fn with_ck_helpers(mut out: String) -> String {
     }
     out.push_str(&add);
     out
+}
+
+/// 2026-12-26: word-env closures (see `ast::closure_env_word`): pack one
+/// capture `v` of type `t` into an i64 / unpack it again. Returns the
+/// instructions and the result value; `tag` keeps the temp names unique.
+fn llvm_word_pack(t: &Type, v: &str, tag: &str) -> (String, String) {
+    let r = format!("%{}_pk", tag);
+    let code = match t {
+        Type::I64 | Type::U64 => format!("  {} = add i64 {}, 0\n", r, v),
+        Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool => {
+            format!("  {} = zext {} {} to i64\n", r, llvm_type_string(t), v)
+        }
+        Type::F64 => format!("  {} = bitcast double {} to i64\n", r, v),
+        Type::F32 => format!("  %{tag}_b = bitcast float {v} to i32\n  {r} = zext i32 %{tag}_b to i64\n", tag = tag, v = v, r = r),
+        _ => format!("  {} = ptrtoint {} {} to i64\n", r, llvm_type_string(t), v),
+    };
+    (code, r)
+}
+
+fn llvm_word_unpack(t: &Type, e: &str, tag: &str) -> (String, String) {
+    let r = format!("%{}_up", tag);
+    let code = match t {
+        Type::I64 | Type::U64 => format!("  {} = add i64 {}, 0\n", r, e),
+        Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool => {
+            format!("  {} = trunc i64 {} to {}\n", r, e, llvm_type_string(t))
+        }
+        Type::F64 => format!("  {} = bitcast i64 {} to double\n", r, e),
+        Type::F32 => format!("  %{tag}_t = trunc i64 {e} to i32\n  {r} = bitcast i32 %{tag}_t to float\n", tag = tag, e = e, r = r),
+        _ => format!("  {} = inttoptr i64 {} to {}\n", r, e, llvm_type_string(t)),
+    };
+    (code, r)
 }
 
 /// `dest = a <op> b` for an i64 Vec reduction step: `add`/`mul` go
@@ -29002,7 +29150,7 @@ pub(crate) fn emit_intent_str_repeat_definition(out: &mut String) {
     out.push_str("  %sr_skip = or i1 %sr_zero_sl, %sr_zero_n\n");
     out.push_str("  br i1 %sr_skip, label %sr_empty, label %sr_alloc\n");
     out.push_str("sr_alloc:\n");
-    out.push_str("  %sr_total = mul i64 %sr_sl, %n\n");
+    out.push_str("  %sr_total = call i64 @intent_ck_mul(i64 %sr_sl, i64 %n)\n");
     out.push_str("  %sr_alloc_n = add i64 %sr_total, 1\n");
     out.push_str("  %sr_out = call i8* @malloc(i64 %sr_alloc_n)\n");
     out.push_str("  br label %sr_loop_head\n");
@@ -29281,6 +29429,10 @@ fn program_uses_rng(program: &TypedProgram) -> bool {
                     "seed_rng" | "rand_i64" | "rand_in_range"
                     | "rand_f64" | "rand_in_range_f64"
                     | "rand_bool" | "rand_choice" | "rand_normal"
+                    // 2026-12-27: missing, so a program whose only RNG use
+                    // was f64_uniform_random failed on LLVM with
+                    // "use of undefined value '@intent_rng_next'".
+                    | "f64_uniform_random"
                 ) {
                     return true;
                 }
@@ -53181,4 +53333,22 @@ mod tests {
         assert!(ll.contains("sdiv i64"), "expected sdiv in:\n{}", ll);
         assert!(ll.contains("udiv i64"), "expected udiv in:\n{}", ll);
     }
+}
+
+/// 2026-12-27: a NaN's sign bit depends on how it was computed (x86 `0/0`
+/// gives -NaN, LLVM's folded NaN is +NaN), so the C and LLVM backends
+/// printed the same expression as "-nan" and "nan". Printing clears the
+/// sign bit of a NaN; other values (including -0.0) are untouched.
+fn llvm_canon_nan(v: &str, ctx: &mut FnCtx, out: &mut String) -> String {
+    let b = ctx.fresh_tmp();
+    let m = ctx.fresh_tmp();
+    let a = ctx.fresh_tmp();
+    let u = ctx.fresh_tmp();
+    let r = ctx.fresh_tmp();
+    out.push_str(&format!("  {} = bitcast double {} to i64\n", b, v));
+    out.push_str(&format!("  {} = and i64 {}, 9223372036854775807\n", m, b));
+    out.push_str(&format!("  {} = bitcast i64 {} to double\n", a, m));
+    out.push_str(&format!("  {} = fcmp uno double {}, 0.0\n", u, v));
+    out.push_str(&format!("  {} = select i1 {}, double {}, double {}\n", r, u, a, v));
+    r
 }

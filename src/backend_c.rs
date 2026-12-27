@@ -1206,15 +1206,27 @@ pub fn emit_c(program: &TypedProgram) -> String {
             // 2026-12-26: `_at` constructor -- the environment is a stack
             // local the caller built (a non-escaping Copy-only closure).
             if let Some(id) = magic_name.strip_prefix("__intent_make_closure_") {
+                let env_expr = if !crate::ast::CLOSURE_AFF_ENV_SET.with(|r| r.borrow().contains(env_struct_name.as_str()))
+                    && capture_types.len() == 1
+                    && crate::ast::closure_env_word(&capture_types[0])
+                {
+                    c_word_pack(
+                        &capture_types[0],
+                        &format!("((({}*)(uintptr_t)addr)->{})", struct_c_name(env_struct_name), capture_names_for_at(program, env_struct_name)),
+                    )
+                } else {
+                    "addr".to_string()
+                };
                 at_ctors.push(format!(
                     "static inline {sname} fn___intent_make_closure_at_{id}(uint64_t addr) {{\n\
                      \x20 {sname} __c;\n\
-                     \x20 __c.env = addr;\n\
+                     \x20 __c.env = {env_expr};\n\
                      \x20 __c.call = &{tn};\n\
                      \x20 return __c;\n\
                      }}\n\n",
                     sname = sname,
                     id = id,
+                    env_expr = env_expr,
                     tn = trampoline_name,
                 ));
             }
@@ -1241,8 +1253,15 @@ pub fn emit_c(program: &TypedProgram) -> String {
             // a closure passed to another function and called through its
             // parameter, which used to leak the block.
             let affine = crate::ast::CLOSURE_AFF_ENV_SET.with(|r| r.borrow().contains(env_struct_name.as_str()));
+            let word = !affine && capture_types.len() == 1 && crate::ast::closure_env_word(&capture_types[0]);
             for cname in &capture_names {
-                call_args.push(if affine { format!("__e.{}", cname) } else { format!("env->{}", cname) });
+                call_args.push(if word {
+                    c_word_unpack(&capture_types[0], "env_addr")
+                } else if affine {
+                    format!("__e.{}", cname)
+                } else {
+                    format!("env->{}", cname)
+                });
             }
             // Trampoline param names: y0, y1, ...
             let mut tramp_params: Vec<String> = vec!["uint64_t env_addr".to_string()];
@@ -1326,10 +1345,26 @@ pub fn emit_c(program: &TypedProgram) -> String {
                 // closures from the same site shared their captures). A
                 // Copy-only closure is freely copyable, so nothing owns the
                 // block: it is kept for the program's lifetime.
+                if word {
+                    body.push_str(&format!(
+                        "static inline {sname} {ctor}({params}) {{\n\
+                         \x20 {sname} __c;\n\
+                         \x20 __c.env = {pack};\n\
+                         \x20 __c.call = &{tn};\n\
+                         \x20 return __c;\n\
+                         }}\n\n",
+                        sname = sname,
+                        ctor = ctor_name,
+                        params = params_str,
+                        pack = c_word_pack(&capture_types[0], &format!("p_{}", capture_names[0])),
+                        tn = trampoline_name,
+                    ));
+                    continue;
+                }
                 body.push_str(&format!(
                     "static inline {sname} {ctor}({params}) {{\n\
                      \x20 {env_c}* __env_slot = ({env_c}*)malloc(sizeof({env_c}));\n\
-                     \x20 if (!__env_slot) abort();\n\
+                     \x20 if (!__env_slot) intent_oom();\n\
                      \x20 *__env_slot = ({env_c}){{ {inits} }};\n\
                      \x20 {sname} __c;\n\
                      \x20 __c.env = (uint64_t)(uintptr_t)__env_slot;\n\
@@ -2082,6 +2117,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         if uses_slices { out.push_str(&slice_typedefs()); }
         out.push_str("typedef int bool;\n");
         out.push_str("#define intent_print_lock() ((void)0)\n#define intent_print_unlock() ((void)0)\n");
+        out.push_str("static inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n");
     } else {
         // Must precede every system header: glibc gates syscall() and other
         // GNU/BSD extensions behind _GNU_SOURCE, and the compiler is invoked
@@ -2095,6 +2131,10 @@ pub fn emit_c(program: &TypedProgram) -> String {
         out.push_str("#include <stdlib.h>\n");
         out.push_str("#include <string.h>\n");
         out.push_str("#include <math.h>\n");
+        // 2026-12-26: a failed allocation in a runtime helper reports and
+        // exits 3 like every other trap (it was a bare abort(), exit 134;
+        // the LLVM backend prints "out of memory" and exits 3).
+        out.push_str("static void intent_oom(void) __attribute__((noreturn, unused));\nstatic void intent_oom(void) { fprintf(stderr, \"out of memory\\n\"); fflush(stdout); exit(3); }\n/* NaN prints as nan whatever its sign bit (2026-12-27). */\nstatic inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n");
         out.push_str(PRINT_LOCK_C);
         if uses_slices { out.push_str(&slice_typedefs()); }
         // Bug found 2026-08-04 by `tools/localfuzz`: a bare (no
@@ -3005,7 +3045,7 @@ fn emit_intent_deque_helpers_c_body(out: &mut String, has_option_i64: bool) {
          static INTENT_UNUSED void intent_deque_i64_grow(intent_deque_i64* d) {\n\
          \x20 uint64_t new_cap = d->capacity == 0 ? 4 : d->capacity * 2;\n\
          \x20 int64_t* new_data = (int64_t*)malloc(new_cap * sizeof(int64_t));\n\
-         \x20 if (!new_data) abort();\n\
+         \x20 if (!new_data) intent_oom();\n\
          \x20 /* Unwrap the ring into the new buffer. */\n\
          \x20 for (uint64_t i = 0; i < d->len; i++) {\n\
          \x20   new_data[i] = d->data[(d->front + i) % d->capacity];\n\
@@ -3465,7 +3505,7 @@ fn emit_intent_unsafe_alloc_helpers_c_body(out: &mut String) {
          \x20 if (n < 0) abort();\n\
          \x20 size_t total = ((size_t)n + 3) * sizeof(int64_t);\n\
          \x20 int64_t* base = (int64_t*)calloc(total, 1);\n\
-         \x20 if (!base) abort();\n\
+         \x20 if (!base) intent_oom();\n\
          \x20 base[0] = n;\n\
          \x20 base[1] = INTENT_UNSAFE_ALLOC_PREFIX_CANARY;\n\
          \x20 base[n + 2] = INTENT_UNSAFE_ALLOC_SUFFIX_CANARY;\n\
@@ -3570,7 +3610,7 @@ fn emit_intent_region_helpers_c_body(out: &mut String) {
          \x20 if (r->len == r->capacity) {\n\
          \x20   size_t new_cap = r->capacity == 0 ? 8 : r->capacity * 2;\n\
          \x20   int64_t* new_data = (int64_t*)realloc(r->data, new_cap * sizeof(int64_t));\n\
-         \x20   if (!new_data) abort();\n\
+         \x20   if (!new_data) intent_oom();\n\
          \x20   r->data = new_data;\n\
          \x20   r->capacity = new_cap;\n\
          \x20 }\n\
@@ -4452,7 +4492,7 @@ fn emit_intent_hashmap_pair_c_body_strk(
              \x20  * memcpy so the bundle is C11-pure. */\n\
              \x20 size_t k_len = strlen(k);\n\
              \x20 char* k_owned = (char*)malloc(k_len + 1);\n\
-             \x20 if (!k_owned) abort();\n\
+             \x20 if (!k_owned) intent_oom();\n\
              \x20 memcpy(k_owned, k, k_len + 1);\n\
              \x20 if (first_tomb != -1) {{\n\
              \x20   uint64_t slot = (uint64_t)first_tomb;\n\
@@ -4788,7 +4828,7 @@ fn emit_intent_hashmap_pair_c_body_i64k_strv(
              \x20     const char* src = m->values[i];\n\
              \x20     size_t n = strlen(src);\n\
              \x20     char* copy = (char*)malloc(n + 1);\n\
-             \x20     if (!copy) abort();\n\
+             \x20     if (!copy) intent_oom();\n\
              \x20     memcpy(copy, src, n + 1);\n\
              \x20     r.tag = 0; r.payload = copy; return r;\n\
              \x20   }}\n\
@@ -4810,7 +4850,7 @@ fn emit_intent_hashmap_pair_c_body_i64k_strv(
              \x20     r.tag = 0; r.payload = m->values[i];\n\
              \x20     size_t n_new = strlen(v);\n\
              \x20     char* v_owned = (char*)malloc(n_new + 1);\n\
-             \x20     if (!v_owned) abort();\n\
+             \x20     if (!v_owned) intent_oom();\n\
              \x20     memcpy(v_owned, v, n_new + 1);\n\
              \x20     m->values[i] = v_owned;\n\
              \x20     return r;\n\
@@ -4823,7 +4863,7 @@ fn emit_intent_hashmap_pair_c_body_i64k_strv(
              \x20  * builtin args; cloning sidesteps the double-free. */\n\
              \x20 size_t n = strlen(v);\n\
              \x20 char* v_owned = (char*)malloc(n + 1);\n\
-             \x20 if (!v_owned) abort();\n\
+             \x20 if (!v_owned) intent_oom();\n\
              \x20 memcpy(v_owned, v, n + 1);\n\
              \x20 if (first_tomb != -1) {{\n\
              \x20   uint64_t slot = (uint64_t)first_tomb;\n\
@@ -4977,7 +5017,7 @@ fn emit_intent_hashmap_pair_c_body_strk_strv(
              \x20     const char* src = m->values[i];\n\
              \x20     size_t n = strlen(src);\n\
              \x20     char* copy = (char*)malloc(n + 1);\n\
-             \x20     if (!copy) abort();\n\
+             \x20     if (!copy) intent_oom();\n\
              \x20     memcpy(copy, src, n + 1);\n\
              \x20     r.tag = 0; r.payload = copy; return r;\n\
              \x20   }}\n\
@@ -5008,11 +5048,11 @@ fn emit_intent_hashmap_pair_c_body_strk_strv(
              \x20 /* Clone both K and V. */\n\
              \x20 size_t nk = strlen(k);\n\
              \x20 char* k_owned = (char*)malloc(nk + 1);\n\
-             \x20 if (!k_owned) abort();\n\
+             \x20 if (!k_owned) intent_oom();\n\
              \x20 memcpy(k_owned, k, nk + 1);\n\
              \x20 size_t nv = strlen(v);\n\
              \x20 char* v_owned = (char*)malloc(nv + 1);\n\
-             \x20 if (!v_owned) abort();\n\
+             \x20 if (!v_owned) intent_oom();\n\
              \x20 memcpy(v_owned, v, nv + 1);\n\
              \x20 if (first_tomb != -1) {{\n\
              \x20   uint64_t slot = (uint64_t)first_tomb;\n\
@@ -5207,7 +5247,7 @@ fn emit_intent_hashmap_pair_c_body_vec_i64k(
              \x20 k_owned.capacity = k.len;\n\
              \x20 if (k.len > 0) {{\n\
              \x20   k_owned.data = (int64_t*)malloc((size_t)k.len * sizeof(int64_t));\n\
-             \x20   if (!k_owned.data) abort();\n\
+             \x20   if (!k_owned.data) intent_oom();\n\
              \x20   memcpy(k_owned.data, k.data, (size_t)k.len * sizeof(int64_t));\n\
              \x20 }} else {{\n\
              \x20   k_owned.data = (int64_t*)0;\n\
@@ -5492,7 +5532,7 @@ fn emit_intent_btreeset_helpers_c_body(out: &mut String, has_option_i64: bool, e
          \x20 if (s->len >= s->capacity) {\n\
          \x20   s->capacity = s->capacity ? s->capacity * 2 : 4;\n\
          \x20   s->keys = (int64_t*)realloc(s->keys, s->capacity * sizeof(int64_t));\n\
-         \x20   if (!s->keys) abort();\n\
+         \x20   if (!s->keys) intent_oom();\n\
          \x20 }\n\
          \x20 if (i < s->len) memmove(s->keys + i + 1, s->keys + i, (s->len - i) * sizeof(int64_t));\n\
          \x20 s->keys[i] = k;\n\
@@ -5521,7 +5561,7 @@ fn emit_intent_btreeset_helpers_c_body(out: &mut String, has_option_i64: bool, e
              \x20   if (out->len >= out->capacity) {\n\
              \x20     uint64_t new_cap = out->capacity == 0 ? 8 : out->capacity * 2;\n\
              \x20     out->data = (int64_t*)realloc(out->data, (size_t)new_cap * sizeof(int64_t));\n\
-             \x20     if (!out->data) abort();\n\
+             \x20     if (!out->data) intent_oom();\n\
              \x20     out->capacity = new_cap;\n\
              \x20   }\n\
              \x20   out->data[out->len++] = s->keys[i];\n\
@@ -5723,7 +5763,7 @@ fn emit_intent_btreemap_helpers_c_body(out: &mut String, has_option_i64: bool, e
              \x20   if (out->len >= out->capacity) {\n\
              \x20     uint64_t new_cap = out->capacity == 0 ? 8 : out->capacity * 2;\n\
              \x20     out->data = (int64_t*)realloc(out->data, (size_t)new_cap * sizeof(int64_t));\n\
-             \x20     if (!out->data) abort();\n\
+             \x20     if (!out->data) intent_oom();\n\
              \x20     out->capacity = new_cap;\n\
              \x20   }\n\
              \x20   out->data[out->len++] = m->keys[i];\n\
@@ -5739,7 +5779,7 @@ fn emit_intent_btreemap_helpers_c_body(out: &mut String, has_option_i64: bool, e
              \x20   if (out->len >= out->capacity) {\n\
              \x20     uint64_t new_cap = out->capacity == 0 ? 8 : out->capacity * 2;\n\
              \x20     out->data = (int64_t*)realloc(out->data, (size_t)new_cap * sizeof(int64_t));\n\
-             \x20     if (!out->data) abort();\n\
+             \x20     if (!out->data) intent_oom();\n\
              \x20     out->capacity = new_cap;\n\
              \x20   }\n\
              \x20   out->data[out->len++] = m->values[i];\n\
@@ -5948,7 +5988,7 @@ fn emit_intent_binary_heap_helpers_c_body(out: &mut String, has_option_i64: bool
          \x20 if (h->len >= h->capacity) {\n\
          \x20   h->capacity = h->capacity ? h->capacity * 2 : 4;\n\
          \x20   h->data = (int64_t*)realloc(h->data, h->capacity * sizeof(int64_t));\n\
-         \x20   if (!h->data) abort();\n\
+         \x20   if (!h->data) intent_oom();\n\
          \x20 }\n\
          \x20 uint64_t i = h->len;\n\
          \x20 h->data[i] = v;\n\
@@ -6080,7 +6120,7 @@ fn emit_intent_bloom_filter_helpers_c_body(out: &mut String) {
          \x20 if (num_hashes <= 0) num_hashes = 1;\n\
          \x20 int64_t bytes = (num_bits + 7) / 8;\n\
          \x20 bf.bits = (uint8_t*)calloc((size_t)bytes, 1);\n\
-         \x20 if (!bf.bits) abort();\n\
+         \x20 if (!bf.bits) intent_oom();\n\
          \x20 bf.num_bits = bytes * 8;\n\
          \x20 bf.num_hashes = num_hashes;\n\
          \x20 bf.insert_count = 0;\n\
@@ -6785,7 +6825,7 @@ fn emit_intent_graph_helpers_c_body(out: &mut String, has_option_i64: bool, emit
          \x20 int64_t nn = g->num_nodes;\n\
          \x20 int64_t ne = g->num_edges;\n\
          \x20 g->adj_start = (int32_t*)malloc((size_t)(nn + 1) * sizeof(int32_t));\n\
-         \x20 if (!g->adj_start) abort();\n\
+         \x20 if (!g->adj_start) intent_oom();\n\
          \x20 for (int64_t i = 0; i <= nn; i++) g->adj_start[i] = 0;\n\
          \x20 /* Count out-degrees in adj_start[s+1]. */\n\
          \x20 for (int64_t e = 0; e < ne; e++) {\n\
@@ -6802,7 +6842,7 @@ fn emit_intent_graph_helpers_c_body(out: &mut String, has_option_i64: bool, emit
          \x20 }\n\
          \x20 /* Per-source bucket cursor: starts at adj_start[s]. */\n\
          \x20 int32_t* cur = (int32_t*)malloc((size_t)nn * sizeof(int32_t));\n\
-         \x20 if (!cur) abort();\n\
+         \x20 if (!cur) intent_oom();\n\
          \x20 for (int64_t i = 0; i < nn; i++) cur[i] = g->adj_start[i];\n\
          \x20 for (int64_t e = 0; e < ne; e++) {\n\
          \x20   int32_t s = g->edge_src[e];\n\
@@ -6827,7 +6867,7 @@ fn emit_intent_graph_helpers_c_body(out: &mut String, has_option_i64: bool, emit
          \x20 int64_t nn = g->num_nodes;\n\
          \x20 int64_t ne = g->num_edges;\n\
          \x20 g->rev_adj_start = (int32_t*)malloc((size_t)(nn + 1) * sizeof(int32_t));\n\
-         \x20 if (!g->rev_adj_start) abort();\n\
+         \x20 if (!g->rev_adj_start) intent_oom();\n\
          \x20 for (int64_t i = 0; i <= nn; i++) g->rev_adj_start[i] = 0;\n\
          \x20 /* Count in-degrees in rev_adj_start[d+1]. */\n\
          \x20 for (int64_t e = 0; e < ne; e++) {\n\
@@ -6842,7 +6882,7 @@ fn emit_intent_graph_helpers_c_body(out: &mut String, has_option_i64: bool, emit
          \x20   if (!g->rev_adj_csr_src || !g->rev_adj_csr_weight) abort();\n\
          \x20 }\n\
          \x20 int32_t* cur = (int32_t*)malloc((size_t)nn * sizeof(int32_t));\n\
-         \x20 if (!cur) abort();\n\
+         \x20 if (!cur) intent_oom();\n\
          \x20 for (int64_t i = 0; i < nn; i++) cur[i] = g->rev_adj_start[i];\n\
          \x20 for (int64_t e = 0; e < ne; e++) {\n\
          \x20   int32_t d = g->edge_dst[e];\n\
@@ -7020,7 +7060,7 @@ fn emit_intent_graph_helpers_c_body(out: &mut String, has_option_i64: bool, emit
          \x20   uint64_t new_cap = out->capacity == 0 ? 8 : out->capacity;\n\
          \x20   while (new_cap < needed) new_cap *= 2;\n\
          \x20   out->data = (int64_t*)realloc(out->data, (size_t)new_cap * sizeof(int64_t));\n\
-         \x20   if (!out->data) abort();\n\
+         \x20   if (!out->data) intent_oom();\n\
          \x20   out->capacity = new_cap;\n\
          \x20 }\n\
          \x20 int64_t processed = 0;\n\
@@ -9340,18 +9380,18 @@ pub(crate) fn emit_intent_i64_to_str_c(out: &mut String) {
          \x20 int n = snprintf(buf, sizeof(buf), \"%lld\", (long long)x);\n\
          \x20 if (n < 0) abort();\n\
          \x20 char* out = (char*)malloc((size_t)n + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 memcpy(out, buf, (size_t)n + 1);\n\
          \x20 return out;\n\
          }\n\
          static char* intent_f64_to_str(double x) INTENT_UNUSED;\n\
          static char* intent_f64_to_str(double x) {\n\
          \x20 char buf[32];\n\
-         \x20 int n = snprintf(buf, sizeof(buf), \"%g\", x);\n\
+         \x20 int n = snprintf(buf, sizeof(buf), \"%g\", intent_fcanon(x));\n\
          \x20 if (n < 0) abort();\n\
          \x20 if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);\n\
          \x20 char* out = (char*)malloc((size_t)n + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 memcpy(out, buf, (size_t)n);\n\
          \x20 out[n] = 0;\n\
          \x20 return out;\n\
@@ -9362,7 +9402,7 @@ pub(crate) fn emit_intent_i64_to_str_c(out: &mut String) {
          \x20 int n = snprintf(NULL, 0, \"%.*f\", prec, x);\n\
          \x20 if (n < 0) abort();\n\
          \x20 char* out = (char*)malloc((size_t)n + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 int n2 = snprintf(out, (size_t)n + 1, \"%.*f\", prec, x);\n\
          \x20 if (n2 < 0) abort();\n\
          \x20 return out;\n\
@@ -9372,7 +9412,7 @@ pub(crate) fn emit_intent_i64_to_str_c(out: &mut String) {
          \x20 const char* src = b ? \"true\" : \"false\";\n\
          \x20 size_t n = b ? 4 : 5;\n\
          \x20 char* out = (char*)malloc(n + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 memcpy(out, src, n + 1);\n\
          \x20 return out;\n\
          }\n\n",
@@ -9530,7 +9570,7 @@ pub(crate) fn emit_intent_vec_chunks_helper_c(out: &mut String) {
          \x20 uint64_t num_chunks = (xs->len + uk - 1) / uk;\n\
          \x20 r.capacity = num_chunks;\n\
          \x20 r.data = (intent_vec_int64_t*)malloc(num_chunks * sizeof(intent_vec_int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < num_chunks; i++) {\n\
          \x20   uint64_t start = i * uk;\n\
          \x20   uint64_t end = start + uk;\n\
@@ -9538,7 +9578,7 @@ pub(crate) fn emit_intent_vec_chunks_helper_c(out: &mut String) {
          \x20   uint64_t clen = end - start;\n\
          \x20   intent_vec_int64_t inner;\n\
          \x20   inner.data = (int64_t*)malloc(clen * sizeof(int64_t));\n\
-         \x20   if (!inner.data) abort();\n\
+         \x20   if (!inner.data) intent_oom();\n\
          \x20   for (uint64_t j = 0; j < clen; j++) inner.data[j] = xs->data[start + j];\n\
          \x20   inner.len = clen;\n\
          \x20   inner.capacity = clen;\n\
@@ -9556,11 +9596,11 @@ pub(crate) fn emit_intent_vec_chunks_helper_c(out: &mut String) {
          \x20 uint64_t num = xs->len - uk + 1;\n\
          \x20 r.capacity = num;\n\
          \x20 r.data = (intent_vec_int64_t*)malloc(num * sizeof(intent_vec_int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < num; i++) {\n\
          \x20   intent_vec_int64_t inner;\n\
          \x20   inner.data = (int64_t*)malloc(uk * sizeof(int64_t));\n\
-         \x20   if (!inner.data) abort();\n\
+         \x20   if (!inner.data) intent_oom();\n\
          \x20   for (uint64_t j = 0; j < uk; j++) inner.data[j] = xs->data[i + j];\n\
          \x20   inner.len = uk;\n\
          \x20   inner.capacity = uk;\n\
@@ -9579,7 +9619,7 @@ pub(crate) fn emit_intent_vec_chunks_helper_c(out: &mut String) {
          \x20 for (uint64_t i = 1; i < xs->len; i++) if (xs->data[i] != xs->data[i-1]) ng++;\n\
          \x20 r.capacity = ng;\n\
          \x20 r.data = (intent_vec_int64_t*)malloc(ng * sizeof(intent_vec_int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t gi = 0;\n\
          \x20 uint64_t run_start = 0;\n\
          \x20 for (uint64_t i = 1; i <= xs->len; i++) {\n\
@@ -9587,7 +9627,7 @@ pub(crate) fn emit_intent_vec_chunks_helper_c(out: &mut String) {
          \x20     uint64_t rlen = i - run_start;\n\
          \x20     intent_vec_int64_t inner;\n\
          \x20     inner.data = (int64_t*)malloc(rlen * sizeof(int64_t));\n\
-         \x20     if (!inner.data) abort();\n\
+         \x20     if (!inner.data) intent_oom();\n\
          \x20     for (uint64_t j = 0; j < rlen; j++) inner.data[j] = xs->data[run_start + j];\n\
          \x20     inner.len = rlen;\n\
          \x20     inner.capacity = rlen;\n\
@@ -9608,7 +9648,7 @@ pub(crate) fn emit_intent_vec_chunks_helper_c(out: &mut String) {
          \x20 if (total == 0) return r;\n\
          \x20 r.capacity = total;\n\
          \x20 r.data = (int64_t*)malloc(total * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t k = 0;\n\
          \x20 for (uint64_t i = 0; i < xss->len; i++) {\n\
          \x20   const intent_vec_int64_t* inner = &xss->data[i];\n\
@@ -9628,7 +9668,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (hi <= lo) return v;\n\
          \x20 uint64_t n = (uint64_t)(hi - lo);\n\
          \x20 v.data = (int64_t*)malloc((size_t)n * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) v.data[i] = lo + (int64_t)i;\n\
          \x20 v.len = n;\n\
          \x20 v.capacity = n;\n\
@@ -9640,7 +9680,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n <= 0) return v;\n\
          \x20 uint64_t un = (uint64_t)n;\n\
          \x20 v.data = (int64_t*)malloc((size_t)un * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < un; i++) v.data[i] = val;\n\
          \x20 v.len = un;\n\
          \x20 v.capacity = un;\n\
@@ -9654,7 +9694,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20   uint64_t new_cap = xs->capacity ? xs->capacity : 4;\n\
          \x20   while (new_cap < need) new_cap *= 2;\n\
          \x20   xs->data = (int64_t*)realloc(xs->data, (size_t)new_cap * sizeof(int64_t));\n\
-         \x20   if (!xs->data) abort();\n\
+         \x20   if (!xs->data) intent_oom();\n\
          \x20   xs->capacity = new_cap;\n\
          \x20 }\n\
          \x20 memcpy(xs->data + xs->len, ys->data, (size_t)ys->len * sizeof(int64_t));\n\
@@ -9667,7 +9707,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t total = xs->len + ys->len;\n\
          \x20 if (total == 0) return v;\n\
          \x20 v.data = (int64_t*)malloc((size_t)total * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 if (xs->len > 0) memcpy(v.data, xs->data, (size_t)xs->len * sizeof(int64_t));\n\
          \x20 if (ys->len > 0) memcpy(v.data + xs->len, ys->data, (size_t)ys->len * sizeof(int64_t));\n\
          \x20 v.len = total;\n\
@@ -9689,7 +9729,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (xs->len == 0 || ys->len == 0) return out;\n\
          \x20 out.capacity = xs->len < ys->len ? xs->len : ys->len;\n\
          \x20 out.data = (int64_t*)malloc(out.capacity * sizeof(int64_t));\n\
-         \x20 if (!out.data) abort();\n\
+         \x20 if (!out.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t v = xs->data[i];\n\
          \x20   if (intent_vec_int64_t_contains_value(ys, v) && !intent_vec_int64_t_contains_value(&out, v)) out.data[out.len++] = v;\n\
@@ -9703,7 +9743,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (xs->len == 0) return out;\n\
          \x20 out.capacity = xs->len;\n\
          \x20 out.data = (int64_t*)malloc(out.capacity * sizeof(int64_t));\n\
-         \x20 if (!out.data) abort();\n\
+         \x20 if (!out.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t v = xs->data[i];\n\
          \x20   if (!intent_vec_int64_t_contains_value(ys, v) && !intent_vec_int64_t_contains_value(&out, v)) out.data[out.len++] = v;\n\
@@ -9718,7 +9758,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (total == 0) return out;\n\
          \x20 out.capacity = total;\n\
          \x20 out.data = (int64_t*)malloc(out.capacity * sizeof(int64_t));\n\
-         \x20 if (!out.data) abort();\n\
+         \x20 if (!out.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t v = xs->data[i];\n\
          \x20   if (!intent_vec_int64_t_contains_value(&out, v)) out.data[out.len++] = v;\n\
@@ -9747,7 +9787,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t acc = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   if (__builtin_add_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
@@ -9768,7 +9808,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t acc = 1;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   if (__builtin_mul_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
@@ -9783,7 +9823,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t acc = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   acc = acc ^ xs->data[i];\n\
@@ -9798,7 +9838,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t acc = (int64_t)-1;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   acc = acc & xs->data[i];\n\
@@ -9813,7 +9853,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t acc = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   acc = acc | xs->data[i];\n\
@@ -9886,7 +9926,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(xs->len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 int64_t acc = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   if (__builtin_add_overflow(acc, xs->data[i], &acc)) { fprintf(stderr, \"integer overflow in i64 add\\n\"); fflush(stdout); exit(3); }\n\
@@ -9903,7 +9943,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = xs->len * 2 - 1;\n\
          \x20 r.capacity = out_len;\n\
          \x20 r.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   r.data[i * 2] = xs->data[i];\n\
          \x20   if (i + 1 < xs->len) r.data[i * 2 + 1] = sep;\n\
@@ -9928,7 +9968,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (total == 0) return r;\n\
          \x20 r.capacity = total;\n\
          \x20 r.data = (int64_t*)malloc(total * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t i = 0, j = 0, k = 0;\n\
          \x20 while (i < xn && j < yn) {\n\
          \x20   if (xs->data[i] <= ys->data[j]) r.data[k++] = xs->data[i++];\n\
@@ -9946,7 +9986,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = n + 1;\n\
          \x20 r.capacity = out_len;\n\
          \x20 r.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t insert_at = n;\n\
          \x20 for (uint64_t i = 0; i < n; i++) if (xs->data[i] >= v) { insert_at = i; break; }\n\
          \x20 for (uint64_t i = 0; i < insert_at; i++) r.data[i] = xs->data[i];\n\
@@ -9994,7 +10034,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (c == 0) return r;\n\
          \x20 r.capacity = c;\n\
          \x20 r.data = (int64_t*)malloc(c * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t k = 0;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) if (xs->data[i] == v) r.data[k++] = (int64_t)i;\n\
          \x20 r.len = c;\n\
@@ -10006,7 +10046,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(xs->len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 r.data[0] = xs->data[0];\n\
          \x20 uint64_t out = 1;\n\
          \x20 for (uint64_t i = 1; i < xs->len; i++) if (xs->data[i] != xs->data[i - 1]) r.data[out++] = xs->data[i];\n\
@@ -10022,7 +10062,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = xs->len - 1;\n\
          \x20 r.capacity = out_len;\n\
          \x20 r.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < out_len; i++) r.data[i] = xs->data[i + 1] - xs->data[i];\n\
          \x20 r.len = out_len;\n\
          \x20 return r;\n\
@@ -10040,7 +10080,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20   if (target_len == 0) return r;\n\
          \x20   r.capacity = (uint64_t)target_len;\n\
          \x20   r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20   if (!r.data) abort();\n\
+         \x20   if (!r.data) intent_oom();\n\
          \x20   for (uint64_t i = 0; i < r.capacity; i++) r.data[i] = fill;\n\
          \x20   r.len = r.capacity;\n\
          \x20   return r;\n\
@@ -10050,7 +10090,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (out_len == 0) return r;\n\
          \x20 r.capacity = out_len;\n\
          \x20 r.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t pad = out_len - xs->len;\n\
          \x20 for (uint64_t i = 0; i < pad; i++) r.data[i] = fill;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[pad + i] = xs->data[i];\n\
@@ -10065,7 +10105,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20   if (target_len == 0) return r;\n\
          \x20   r.capacity = (uint64_t)target_len;\n\
          \x20   r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20   if (!r.data) abort();\n\
+         \x20   if (!r.data) intent_oom();\n\
          \x20   for (uint64_t i = 0; i < r.capacity; i++) r.data[i] = fill;\n\
          \x20   r.len = r.capacity;\n\
          \x20   return r;\n\
@@ -10075,7 +10115,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (out_len == 0) return r;\n\
          \x20 r.capacity = out_len;\n\
          \x20 r.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i];\n\
          \x20 for (uint64_t i = xs->len; i < out_len; i++) r.data[i] = fill;\n\
          \x20 r.len = out_len;\n\
@@ -10089,7 +10129,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] == old_v) ? new_v : xs->data[i];\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10142,7 +10182,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t shift = (uint64_t)k % xs->len;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[(i + shift) % xs->len];\n\
          \x20 r.len = xs->len;\n\
@@ -10154,7 +10194,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t shift = (uint64_t)k % xs->len;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   uint64_t src = (i + xs->len - shift) % xs->len;\n\
@@ -10169,7 +10209,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t shift = (uint64_t)k > xs->len ? xs->len : (uint64_t)k;\n\
          \x20 uint64_t kept = xs->len - shift;\n\
          \x20 for (uint64_t i = 0; i < kept; i++) r.data[i] = xs->data[i + shift];\n\
@@ -10183,7 +10223,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 uint64_t shift = (uint64_t)k > xs->len ? xs->len : (uint64_t)k;\n\
          \x20 for (uint64_t i = 0; i < shift; i++) r.data[i] = 0;\n\
          \x20 for (uint64_t i = shift; i < xs->len; i++) r.data[i] = xs->data[i - shift];\n\
@@ -10201,7 +10241,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || v == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] % v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10218,7 +10258,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = intent_vec_i64_pow_one(xs->data[i], k);\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10229,7 +10269,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0 || k > 63) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   /* cast to unsigned to make the shift well-defined on negative inputs */\n\
          \x20   uint64_t ux = (uint64_t)xs->data[i];\n\
@@ -10244,7 +10284,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || k < 0 || k > 63) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] >> k;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10260,7 +10300,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n == 0) return r;\n\
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] + ys->data[i];\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
@@ -10273,7 +10313,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n == 0) return r;\n\
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] - ys->data[i];\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
@@ -10286,7 +10326,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n == 0) return r;\n\
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] * ys->data[i];\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
@@ -10299,7 +10339,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n == 0) return r;\n\
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] < ys->data[i] ? xs->data[i] : ys->data[i];\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
@@ -10312,7 +10352,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n == 0) return r;\n\
          \x20 r.capacity = n;\n\
          \x20 r.data = (int64_t*)malloc(n * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) r.data[i] = xs->data[i] > ys->data[i] ? xs->data[i] : ys->data[i];\n\
          \x20 r.len = n;\n\
          \x20 return r;\n\
@@ -10325,7 +10365,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t x = xs->data[i];\n\
          \x20   r.data[i] = x < lo ? lo : (x > hi ? hi : x);\n\
@@ -10342,7 +10382,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] < v ? xs->data[i] : v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10353,7 +10393,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] > v ? xs->data[i] : v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10368,7 +10408,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] == v) ? 1 : 0;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10379,7 +10419,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] != v) ? 1 : 0;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10390,7 +10430,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] < v) ? 1 : 0;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10401,7 +10441,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] <= v) ? 1 : 0;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10412,7 +10452,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] > v) ? 1 : 0;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10423,7 +10463,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = (xs->data[i] >= v) ? 1 : 0;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10439,7 +10479,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] + v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10450,7 +10490,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] - v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10461,7 +10501,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] * v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10472,7 +10512,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0 || v == 0) return r;\n\
          \x20 r.capacity = xs->len;\n\
          \x20 r.data = (int64_t*)malloc(r.capacity * sizeof(int64_t));\n\
-         \x20 if (!r.data) abort();\n\
+         \x20 if (!r.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) r.data[i] = xs->data[i] / v;\n\
          \x20 r.len = xs->len;\n\
          \x20 return r;\n\
@@ -10488,7 +10528,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t x = xs->data[i];\n\
          \x20   v.data[i] = x < 0 ? -x : x;\n\
@@ -10502,7 +10542,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) v.data[i] = -xs->data[i];\n\
          \x20 v.len = xs->len;\n\
          \x20 return v;\n\
@@ -10513,7 +10553,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   int64_t x = xs->data[i];\n\
          \x20   v.data[i] = (x > 0) - (x < 0);\n\
@@ -10527,7 +10567,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) v.data[i] = xs->data[i] * xs->data[i];\n\
          \x20 v.len = xs->len;\n\
          \x20 return v;\n\
@@ -10544,7 +10584,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = xs->len - (uint64_t)k + 1;\n\
          \x20 v.capacity = out_len;\n\
          \x20 v.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < out_len; i++) {\n\
          \x20   int64_t m = xs->data[i];\n\
          \x20   for (int64_t j = 1; j < k; j++) if (xs->data[i + (uint64_t)j] > m) m = xs->data[i + (uint64_t)j];\n\
@@ -10560,7 +10600,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = xs->len - (uint64_t)k + 1;\n\
          \x20 v.capacity = out_len;\n\
          \x20 v.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < out_len; i++) {\n\
          \x20   int64_t m = xs->data[i];\n\
          \x20   for (int64_t j = 1; j < k; j++) if (xs->data[i + (uint64_t)j] < m) m = xs->data[i + (uint64_t)j];\n\
@@ -10576,7 +10616,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = xs->len - (uint64_t)k + 1;\n\
          \x20 v.capacity = out_len;\n\
          \x20 v.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 /* Checked per-window sum (same order as the LLVM backend): a\n\
          \x20    rolling acc - out + in could overflow, or wrap, differently. */\n\
          \x20 for (uint64_t i = 0; i < out_len; i++) {\n\
@@ -10594,7 +10634,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 uint64_t out_len = xs->len - (uint64_t)k + 1;\n\
          \x20 v.capacity = out_len;\n\
          \x20 v.data = (int64_t*)malloc(out_len * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < out_len; i++) {\n\
          \x20   int64_t p = 1;\n\
          \x20   for (int64_t j = 0; j < k; j++) if (__builtin_mul_overflow(p, xs->data[i + (uint64_t)j], &p)) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
@@ -10645,7 +10685,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t m = xs->data[0]; v.data[0] = m;\n\
          \x20 for (uint64_t i = 1; i < xs->len; i++) {\n\
          \x20   if (xs->data[i] > m) m = xs->data[i];\n\
@@ -10660,7 +10700,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 int64_t m = xs->data[0]; v.data[0] = m;\n\
          \x20 for (uint64_t i = 1; i < xs->len; i++) {\n\
          \x20   if (xs->data[i] < m) m = xs->data[i];\n\
@@ -10678,7 +10718,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (n <= 0) return v;\n\
          \x20 v.capacity = (uint64_t)n;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (int64_t i = 0; i < n; i++) v.data[i] = i;\n\
          \x20 v.len = (uint64_t)n;\n\
          \x20 return v;\n\
@@ -10695,7 +10735,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (size_t i = 0; i < xs->len; ++i) {\n\
          \x20   v.data[xs->len - 1 - i] = xs->data[i];\n\
          \x20 }\n\
@@ -10708,7 +10748,7 @@ pub(crate) fn emit_intent_vec_int64_utility_helpers_c(out: &mut String) {
          \x20 if (!xs || xs->len == 0) return v;\n\
          \x20 v.capacity = xs->len;\n\
          \x20 v.data = (int64_t*)malloc(v.capacity * sizeof(int64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (size_t i = 0; i < xs->len; ++i) {\n\
          \x20   int seen = 0;\n\
          \x20   for (size_t j = 0; j < v.len; ++j) {\n\
@@ -10757,7 +10797,7 @@ pub(crate) fn emit_intent_str_join_c(out: &mut String) {
          static char* intent_str_join(const intent_vec_owned_str* xs, const char* sep) {\n\
          \x20 if (!xs || xs->len == 0) {\n\
          \x20   char* e = (char*)malloc(1);\n\
-         \x20   if (!e) abort();\n\
+         \x20   if (!e) intent_oom();\n\
          \x20   e[0] = 0;\n\
          \x20   return e;\n\
          \x20 }\n\
@@ -10769,7 +10809,7 @@ pub(crate) fn emit_intent_str_join_c(out: &mut String) {
          \x20 }\n\
          \x20 if (xs->len > 1) total += sep_l * (xs->len - 1);\n\
          \x20 char* out = (char*)malloc(total + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 char* p = out;\n\
          \x20 for (uint64_t i = 0; i < xs->len; i++) {\n\
          \x20   if (i > 0 && sep_l > 0) {\n\
@@ -10826,7 +10866,7 @@ pub(crate) fn emit_intent_str_strip_c(out: &mut String) {
          \x20 if (pl > 0 && pl <= sl && strncmp(s, p, pl) == 0) off = pl;\n\
          \x20 size_t out_len = sl - off;\n\
          \x20 char* out = (char*)malloc(out_len + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 if (out_len > 0) memcpy(out, s + off, out_len);\n\
          \x20 out[out_len] = 0;\n\
          \x20 return out;\n\
@@ -10838,7 +10878,7 @@ pub(crate) fn emit_intent_str_strip_c(out: &mut String) {
          \x20 size_t out_len = sl;\n\
          \x20 if (fl > 0 && fl <= sl && strncmp(s + sl - fl, sfx, fl) == 0) out_len = sl - fl;\n\
          \x20 char* out = (char*)malloc(out_len + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 if (out_len > 0) memcpy(out, s, out_len);\n\
          \x20 out[out_len] = 0;\n\
          \x20 return out;\n\
@@ -10871,7 +10911,7 @@ pub(crate) fn emit_intent_str_reverse_c(out: &mut String) {
          static char* intent_str_reverse(const char* s) {\n\
          \x20 size_t sl = s ? strlen(s) : 0;\n\
          \x20 char* out = (char*)malloc(sl + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 for (size_t i = 0; i < sl; i++) out[i] = s[sl - 1 - i];\n\
          \x20 out[sl] = 0;\n\
          \x20 return out;\n\
@@ -10891,7 +10931,7 @@ pub(crate) fn emit_intent_str_chars_c(out: &mut String) {
          \x20 out.len = sl; out.capacity = sl;\n\
          \x20 if (sl == 0) { out.data = (int64_t*)0; return out; }\n\
          \x20 out.data = (int64_t*)malloc(sl * sizeof(int64_t));\n\
-         \x20 if (!out.data) abort();\n\
+         \x20 if (!out.data) intent_oom();\n\
          \x20 for (size_t i = 0; i < sl; i++) out.data[i] = (int64_t)(uint8_t)s[i];\n\
          \x20 return out;\n\
          }\n\n",
@@ -10911,7 +10951,7 @@ pub(crate) fn emit_intent_str_pad_c(out: &mut String) {
          \x20 char fill = (ch && ch[0]) ? ch[0] : ' ';\n\
          \x20 size_t target = (n < 0 || (uint64_t)n < sl) ? sl : (size_t)n;\n\
          \x20 char* out = (char*)malloc(target + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 size_t pad_count = target - sl;\n\
          \x20 for (size_t i = 0; i < pad_count; i++) out[i] = fill;\n\
          \x20 if (sl > 0 && s) memcpy(out + pad_count, s, sl);\n\
@@ -10924,7 +10964,7 @@ pub(crate) fn emit_intent_str_pad_c(out: &mut String) {
          \x20 char fill = (ch && ch[0]) ? ch[0] : ' ';\n\
          \x20 size_t target = (n < 0 || (uint64_t)n < sl) ? sl : (size_t)n;\n\
          \x20 char* out = (char*)malloc(target + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 if (sl > 0 && s) memcpy(out, s, sl);\n\
          \x20 for (size_t i = sl; i < target; i++) out[i] = fill;\n\
          \x20 out[target] = 0;\n\
@@ -10945,11 +10985,11 @@ pub(crate) fn emit_intent_str_split_c(out: &mut String) {
          \x20 /* Empty delim: one element = dup(s). */\n\
          \x20 if (dl == 0) {\n\
          \x20   char* dup = (char*)malloc(sl + 1);\n\
-         \x20   if (!dup) abort();\n\
+         \x20   if (!dup) intent_oom();\n\
          \x20   memcpy(dup, s, sl + 1);\n\
          \x20   out.capacity = 4;\n\
          \x20   out.data = (char**)malloc(out.capacity * sizeof(char*));\n\
-         \x20   if (!out.data) abort();\n\
+         \x20   if (!out.data) intent_oom();\n\
          \x20   out.data[0] = dup;\n\
          \x20   out.len = 1;\n\
          \x20   return out;\n\
@@ -10959,14 +10999,14 @@ pub(crate) fn emit_intent_str_split_c(out: &mut String) {
          \x20   const char* m = strstr(p, delim);\n\
          \x20   size_t span = m ? (size_t)(m - p) : strlen(p);\n\
          \x20   char* dup = (char*)malloc(span + 1);\n\
-         \x20   if (!dup) abort();\n\
+         \x20   if (!dup) intent_oom();\n\
          \x20   if (span > 0) memcpy(dup, p, span);\n\
          \x20   dup[span] = 0;\n\
          \x20   /* inline push (no per-type helper dependency). */\n\
          \x20   if (out.len >= out.capacity) {\n\
          \x20     out.capacity = out.capacity ? out.capacity * 2 : 4;\n\
          \x20     out.data = (char**)realloc(out.data, out.capacity * sizeof(char*));\n\
-         \x20     if (!out.data) abort();\n\
+         \x20     if (!out.data) intent_oom();\n\
          \x20   }\n\
          \x20   out.data[out.len++] = dup;\n\
          \x20   if (!m) break;\n\
@@ -10996,7 +11036,7 @@ pub(crate) fn emit_intent_str_replace_c(out: &mut String) {
          \x20 size_t s_len = strlen(s);\n\
          \x20 if (fn_len == 0) {\n\
          \x20   char* dup = (char*)malloc(s_len + 1);\n\
-         \x20   if (!dup) abort();\n\
+         \x20   if (!dup) intent_oom();\n\
          \x20   memcpy(dup, s, s_len + 1);\n\
          \x20   return dup;\n\
          \x20 }\n\
@@ -11015,7 +11055,7 @@ pub(crate) fn emit_intent_str_replace_c(out: &mut String) {
          \x20 /* New length: original - hits*from + hits*to. */\n\
          \x20 size_t new_len = s_len + hits * to_len - hits * fn_len;\n\
          \x20 char* out_buf = (char*)malloc(new_len + 1);\n\
-         \x20 if (!out_buf) abort();\n\
+         \x20 if (!out_buf) intent_oom();\n\
          \x20 /* Pass 2: walk + copy spans + replacements. */\n\
          \x20 const char* src = s;\n\
          \x20 char* dst = out_buf;\n\
@@ -11055,7 +11095,7 @@ pub(crate) fn emit_intent_substring_c(out: &mut String) {
          \x20 int64_t remaining = (int64_t)sl - lo;\n\
          \x20 int64_t take = want < remaining ? want : remaining;\n\
          \x20 char* out = (char*)malloc((size_t)take + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 if (take > 0 && s) memcpy(out, s + lo, (size_t)take);\n\
          \x20 out[take] = 0;\n\
          \x20 return out;\n\
@@ -11074,7 +11114,7 @@ pub(crate) fn emit_intent_str_case_c(out: &mut String) {
          static char* intent_str_to_upper(const char* s) {\n\
          \x20 size_t sl = s ? strlen(s) : 0;\n\
          \x20 char* out = (char*)malloc(sl + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 for (size_t i = 0; i < sl; ++i) {\n\
          \x20   char c = s[i];\n\
          \x20   out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;\n\
@@ -11086,7 +11126,7 @@ pub(crate) fn emit_intent_str_case_c(out: &mut String) {
          static char* intent_str_to_lower(const char* s) {\n\
          \x20 size_t sl = s ? strlen(s) : 0;\n\
          \x20 char* out = (char*)malloc(sl + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 for (size_t i = 0; i < sl; ++i) {\n\
          \x20   char c = s[i];\n\
          \x20   out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;\n\
@@ -11108,14 +11148,14 @@ pub(crate) fn emit_intent_str_repeat_c(out: &mut String) {
          \x20 size_t sl = s ? strlen(s) : 0;\n\
          \x20 if (n <= 0 || sl == 0) {\n\
          \x20   char* e = (char*)malloc(1);\n\
-         \x20   if (!e) abort();\n\
+         \x20   if (!e) intent_oom();\n\
          \x20   e[0] = 0;\n\
          \x20   return e;\n\
          \x20 }\n\
-         \x20 if ((uint64_t)n > (SIZE_MAX - 1) / sl) abort();\n\
+         \x20 if ((uint64_t)n > (SIZE_MAX - 1) / sl) { fprintf(stderr, \"integer overflow in i64 mul\\n\"); fflush(stdout); exit(3); }\n\
          \x20 size_t total = sl * (size_t)n;\n\
          \x20 char* out = (char*)malloc(total + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 char* p = out;\n\
          \x20 for (int64_t i = 0; i < n; ++i) {\n\
          \x20   memcpy(p, s, sl);\n\
@@ -11140,7 +11180,7 @@ pub(crate) fn emit_intent_str_trim_c(out: &mut String) {
          static char* intent_str_trim(const char* s) {\n\
          \x20 if (!s) {\n\
          \x20   char* e = (char*)malloc(1);\n\
-         \x20   if (!e) abort();\n\
+         \x20   if (!e) intent_oom();\n\
          \x20   e[0] = 0;\n\
          \x20   return e;\n\
          \x20 }\n\
@@ -11153,7 +11193,7 @@ pub(crate) fn emit_intent_str_trim_c(out: &mut String) {
          \x20   else break;\n\
          \x20 }\n\
          \x20 char* out = (char*)malloc(n + 1);\n\
-         \x20 if (!out) abort();\n\
+         \x20 if (!out) intent_oom();\n\
          \x20 if (n > 0) memcpy(out, lo, n);\n\
          \x20 out[n] = 0;\n\
          \x20 return out;\n\
@@ -11874,7 +11914,7 @@ fn emit_vec_bool_bundle(out: &mut String) {
          \x20 intent_vec_bool v;\n\
          \x20 uint64_t words = n == 0 ? 1 : (n + 63) / 64;\n\
          \x20 v.data = (uint64_t*)calloc(words, sizeof(uint64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 for (uint64_t i = 0; i < n; i++) {\n\
          \x20   if (init[i]) v.data[i / 64] |= (UINT64_C(1) << (i % 64));\n\
          \x20 }\n\
@@ -11884,7 +11924,7 @@ fn emit_vec_bool_bundle(out: &mut String) {
          \x20 if (xs.len >= xs.capacity) {\n\
          \x20   uint64_t nc = xs.capacity ? xs.capacity * 2 : 64;\n\
          \x20   xs.data = (uint64_t*)realloc(xs.data, ((nc + 63) / 64) * sizeof(uint64_t));\n\
-         \x20   if (!xs.data) abort(); xs.capacity = nc;\n\
+         \x20   if (!xs.data) intent_oom(); xs.capacity = nc;\n\
          \x20 }\n\
          \x20 if (v) xs.data[xs.len / 64] |= (UINT64_C(1) << (xs.len % 64));\n\
          \x20 else   xs.data[xs.len / 64] &= ~(UINT64_C(1) << (xs.len % 64));\n\
@@ -11894,7 +11934,7 @@ fn emit_vec_bool_bundle(out: &mut String) {
          \x20 if (xs->len >= xs->capacity) {\n\
          \x20   uint64_t nc = xs->capacity ? xs->capacity * 2 : 64;\n\
          \x20   xs->data = (uint64_t*)realloc(xs->data, ((nc + 63) / 64) * sizeof(uint64_t));\n\
-         \x20   if (!xs->data) abort(); xs->capacity = nc;\n\
+         \x20   if (!xs->data) intent_oom(); xs->capacity = nc;\n\
          \x20 }\n\
          \x20 if (v) xs->data[xs->len / 64] |= (UINT64_C(1) << (xs->len % 64));\n\
          \x20 else   xs->data[xs->len / 64] &= ~(UINT64_C(1) << (xs->len % 64));\n\
@@ -11926,7 +11966,7 @@ fn emit_vec_bool_bundle(out: &mut String) {
          \x20 if (xs->len >= xs->capacity) {\n\
          \x20   uint64_t nc = xs->capacity ? xs->capacity * 2 : 64;\n\
          \x20   xs->data = (uint64_t*)realloc(xs->data, ((nc + 63) / 64) * sizeof(uint64_t));\n\
-         \x20   if (!xs->data) abort(); xs->capacity = nc;\n\
+         \x20   if (!xs->data) intent_oom(); xs->capacity = nc;\n\
          \x20 }\n\
          \x20 for (uint64_t k = xs->len; k > i; k--) {\n\
          \x20   bool prev = (bool)((xs->data[(k-1)/64] >> ((k-1)%64)) & 1);\n\
@@ -11958,7 +11998,7 @@ fn emit_vec_bool_bundle(out: &mut String) {
          \x20 uint64_t words = (xs.capacity + 63) / 64;\n\
          \x20 intent_vec_bool v;\n\
          \x20 v.data = (uint64_t*)malloc(words * sizeof(uint64_t));\n\
-         \x20 if (!v.data) abort();\n\
+         \x20 if (!v.data) intent_oom();\n\
          \x20 memcpy(v.data, xs.data, words * sizeof(uint64_t));\n\
          \x20 v.len = xs.len; v.capacity = xs.capacity; return v;\n\
          }\n\
@@ -12059,7 +12099,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
         "static INTENT_UNUSED {sn} {sn}__from(uint64_t n, const {ct}* init) {{\
 \n    {sn} v;\
 \n    v.data = ({ct}*)malloc((n == 0 ? 1 : n) * sizeof({ct}));\
-\n    if (!v.data) abort();\
+\n    if (!v.data) intent_oom();\
 \n    if (n > 0) memcpy(v.data, init, n * sizeof({ct}));\
 \n    v.len = n;\
 \n    v.capacity = n == 0 ? 1 : n;\
@@ -12085,7 +12125,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    if (xs.len >= xs.capacity) {{\
 \n        xs.capacity = xs.capacity ? xs.capacity * 2 : 1;\
 \n        xs.data = ({ct}*)realloc(xs.data, xs.capacity * sizeof({ct}));\
-\n        if (!xs.data) abort();\
+\n        if (!xs.data) intent_oom();\
 \n    }}\
 \n{store}\
 \n    return xs;\
@@ -12113,7 +12153,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    if (xs->len >= xs->capacity) {{\
 \n        xs->capacity = xs->capacity ? xs->capacity * 2 : 1;\
 \n        xs->data = ({ct}*)realloc(xs->data, xs->capacity * sizeof({ct}));\
-\n        if (!xs->data) abort();\
+\n        if (!xs->data) intent_oom();\
 \n    }}\
 \n{store}\
 \n    return (int64_t)xs->len;\
@@ -12200,7 +12240,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    if (xs->len >= xs->capacity) {{\
 \n        xs->capacity = xs->capacity ? xs->capacity * 2 : 1;\
 \n        xs->data = ({ct}*)realloc(xs->data, xs->capacity * sizeof({ct}));\
-\n        if (!xs->data) abort();\
+\n        if (!xs->data) intent_oom();\
 \n    }}\
 \n    if (i < xs->len) {{ memmove(xs->data + i + 1, xs->data + i, (xs->len - i) * sizeof({ct})); }}\
 \n    xs->data[i] = v;\
@@ -12393,7 +12433,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.capacity = xs->len;\
 \n    if (xs->len == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(xs->len * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    for (uint64_t i = 0; i < xs->len; i++) {{\
 \n        out.data[i] = f(xs->data[i]);\
 \n    }}\
@@ -12457,7 +12497,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.capacity = hits;\
 \n    if (hits == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(hits * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    uint64_t w = 0;\
 \n    for (uint64_t i = 0; i < xs->len; i++) {{\
 \n        int64_t mapped = f(xs->data[i]);\
@@ -12489,7 +12529,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.capacity = total;\
 \n    if (total == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(total * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    if (xs->len) memcpy(out.data, xs->data, xs->len * sizeof(int64_t));\
 \n    if (ys->len) memcpy(out.data + xs->len, ys->data, ys->len * sizeof(int64_t));\
 \n    return out;\
@@ -12608,7 +12648,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.capacity = (uint64_t)take;\
 \n    if (take == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc((uint64_t)take * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    memcpy(out.data, xs->data, (uint64_t)take * sizeof(int64_t));\
 \n    return out;\
 \n}}\n",
@@ -12624,7 +12664,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.capacity = kept;\
 \n    if (kept == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(kept * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    memcpy(out.data, xs->data + drop, kept * sizeof(int64_t));\
 \n    return out;\
 \n}}\n",
@@ -12647,7 +12687,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.capacity = hits;\
 \n    if (hits == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(hits * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    uint64_t w = 0;\
 \n    for (uint64_t i = 0; i < xs->len; i++) {{\
 \n        if (p(xs->data[i])) {{ out.data[w++] = xs->data[i]; }}\
@@ -12741,7 +12781,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.len = n; out.capacity = n;\
 \n    if (n == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(n * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    for (uint64_t i = 0; i < n; i++) out.data[i] = f(xs->data[i], ys->data[i]);\
 \n    return out;\
 \n}}\n",
@@ -12756,7 +12796,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.len = n; out.capacity = n;\
 \n    if (n == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(n * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    memcpy(out.data, xs->data, n * sizeof(int64_t));\
 \n    return out;\
 \n}}\n",
@@ -12771,7 +12811,7 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
 \n    out.len = n; out.capacity = n;\
 \n    if (n == 0) {{ out.data = (int64_t*)0; return out; }}\
 \n    out.data = (int64_t*)malloc(n * sizeof(int64_t));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    memcpy(out.data, xs->data + skip, n * sizeof(int64_t));\
 \n    return out;\
 \n}}\n",
@@ -12828,7 +12868,7 @@ static INTENT_UNUSED int64_t {sn}__heap_push({sn}* xs, int64_t v) {{\
 \n    if (xs->len >= xs->capacity) {{\
 \n        xs->capacity = xs->capacity ? xs->capacity * 2 : 1;\
 \n        xs->data = (int64_t*)realloc(xs->data, xs->capacity * sizeof(int64_t));\
-\n        if (!xs->data) abort();\
+\n        if (!xs->data) intent_oom();\
 \n    }}\
 \n    xs->data[xs->len] = v;\
 \n    xs->len++;\
@@ -12970,7 +13010,7 @@ static INTENT_UNUSED {opt_name} {sn}__heap_peek(const {sn}* xs) {{\
 \n    out.capacity = xs->len;\
 \n    if (xs->len == 0) {{ out.data = (double*)0; return out; }}\
 \n    out.data = (double*)malloc(xs->len * sizeof(double));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    for (uint64_t i = 0; i < xs->len; i++) out.data[i] = f(xs->data[i]);\
 \n    return out;\
 \n}}\n",
@@ -13003,7 +13043,7 @@ static INTENT_UNUSED {opt_name} {sn}__heap_peek(const {sn}* xs) {{\
 \n    out.capacity = hits;\
 \n    if (hits == 0) {{ out.data = (double*)0; return out; }}\
 \n    out.data = (double*)malloc(hits * sizeof(double));\
-\n    if (!out.data) abort();\
+\n    if (!out.data) intent_oom();\
 \n    uint64_t w = 0;\
 \n    for (uint64_t i = 0; i < xs->len; i++) {{ if (p(xs->data[i])) out.data[w++] = xs->data[i]; }}\
 \n    return out;\
@@ -13122,7 +13162,7 @@ static INTENT_UNUSED {opt_name} {sn}__heap_peek(const {sn}* xs) {{\
         "static INTENT_UNUSED {sn} {sn}__clone({sn} xs) {{\
 \n    {sn} c;\
 \n    c.data = ({ct}*)malloc((xs.len == 0 ? 1 : xs.len) * sizeof({ct}));\
-\n    if (!c.data) abort();\
+\n    if (!c.data) intent_oom();\
 \n{body}\
 \n    c.len = xs.len;\
 \n    c.capacity = xs.len == 0 ? 1 : xs.len;\
@@ -16777,9 +16817,9 @@ fn emit_print_expr_no_newline(expr: &TypedExpr, spec: &Option<crate::ast::Format
                 Some(p) => format!("%{}.{}f", flags, p),
                 None => format!("%{}g", flags),
             };
-            out.push_str(&format!("  printf(\"{}\", (double)(", conv));
+            out.push_str(&format!("  printf(\"{}\", intent_fcanon((double)(", conv));
             out.push_str(&emit_expr(expr));
-            out.push_str("));\n");
+            out.push_str(")));\n");
         }
         Type::Str => {
             out.push_str("  fputs(");
@@ -16901,9 +16941,9 @@ fn emit_eprint_expr_no_newline(expr: &TypedExpr, spec: &Option<crate::ast::Forma
                 Some(p) => format!("%{}.{}f", flags, p),
                 None => format!("%{}g", flags),
             };
-            out.push_str(&format!("  fprintf(stderr, \"{}\", (double)(", conv));
+            out.push_str(&format!("  fprintf(stderr, \"{}\", intent_fcanon((double)(", conv));
             out.push_str(&emit_expr(expr));
-            out.push_str("));\n");
+            out.push_str(")));\n");
         }
         Type::Str => {
             out.push_str("  fputs(");
@@ -18808,7 +18848,7 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
                     format!("{}(0, (const {}*)0)", vec_helper(element, "from"), c_element)
                 } else {
                     let mut stmt = format!(
-                        "({{ {ce}* _v_buf = ({ce}*)malloc({n} * sizeof({ce})); if (!_v_buf) abort();",
+                        "({{ {ce}* _v_buf = ({ce}*)malloc({n} * sizeof({ce})); if (!_v_buf) intent_oom();",
                         ce = c_element,
                         n = n,
                     );
@@ -21749,23 +21789,31 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // clear_bit(n, i) = n & ~(1 << i)
         // toggle_bit(n, i) = n ^ (1 << i)
         // test_bit(n, i) = (n >> i) & 1 != 0
+        // 2026-12-26: an index outside 0..63 is a no-op / false, with no
+        // undefined shift (`1 << 64`, `1 << 63` on int64_t were UB).
         "i64_set_bit" => format!(
-            "(({}) | ((int64_t)1 << ({})))",
+            "({{ int64_t __bx = ({}); int64_t __bi = ({}); (uint64_t)__bi < 64 ? (int64_t)((uint64_t)__bx | ((uint64_t)1 << __bi)) : __bx; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
+        // 2026-12-26: an index outside 0..63 is a no-op / false, with no
+        // undefined shift (`1 << 64`, `1 << 63` on int64_t were UB).
         "i64_clear_bit" => format!(
-            "(({}) & ~((int64_t)1 << ({})))",
+            "({{ int64_t __bx = ({}); int64_t __bi = ({}); (uint64_t)__bi < 64 ? (int64_t)((uint64_t)__bx & ~((uint64_t)1 << __bi)) : __bx; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
+        // 2026-12-26: an index outside 0..63 is a no-op / false, with no
+        // undefined shift (`1 << 64`, `1 << 63` on int64_t were UB).
         "i64_toggle_bit" => format!(
-            "(({}) ^ ((int64_t)1 << ({})))",
+            "({{ int64_t __bx = ({}); int64_t __bi = ({}); (uint64_t)__bi < 64 ? (int64_t)((uint64_t)__bx ^ ((uint64_t)1 << __bi)) : __bx; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
+        // 2026-12-26: an index outside 0..63 is a no-op / false, with no
+        // undefined shift (`1 << 64`, `1 << 63` on int64_t were UB).
         "i64_test_bit" => format!(
-            "((((uint64_t)({}) >> ({})) & 1) != 0)",
+            "({{ int64_t __bx = ({}); int64_t __bi = ({}); (uint64_t)__bi < 64 && (((uint64_t)__bx >> __bi) & 1) != 0; }})",
             emit_expr(&args[0]),
             emit_expr(&args[1])
         ),
@@ -22766,6 +22814,38 @@ fn emit_to_slice_c(inner: &TypedExpr, target: &Type) -> String {
             format!("(({sn}){{ ({src}){sep}data, (int64_t)({src}){sep}len }})", sn = sn, src = src, sep = sep)
         }
         other => unreachable!("checker: slice from {:?}", other),
+    }
+}
+
+/// First field name of a closure env struct (for the `_at` constructor of a
+/// word-env closure).
+fn capture_names_for_at(program: &TypedProgram, env_struct_name: &str) -> String {
+    program.structs.iter().find(|d| d.name == env_struct_name)
+        .and_then(|d| d.fields.first().map(|(n, _)| n.clone()))
+        .unwrap_or_else(|| "c0".to_string())
+}
+
+/// 2026-12-26: word-env closures -- pack one capture into the closure's
+/// 64-bit env field, and unpack it in the trampoline.
+fn c_word_pack(t: &Type, x: &str) -> String {
+    match t {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 => format!("((uint64_t)(int64_t)({}))", x),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool => format!("((uint64_t)({}))", x),
+        Type::F64 => format!("({{ double __d = ({}); uint64_t __w; memcpy(&__w, &__d, 8); __w; }})", x),
+        Type::F32 => format!("({{ float __f = ({}); uint32_t __u; memcpy(&__u, &__f, 4); (uint64_t)__u; }})", x),
+        _ => format!("((uint64_t)(uintptr_t)({}))", x),
+    }
+}
+
+fn c_word_unpack(t: &Type, e: &str) -> String {
+    match t {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+            format!("(({})({}))", c_type_name(t), e)
+        }
+        Type::Bool => format!("(({}) != 0)", e),
+        Type::F64 => format!("({{ uint64_t __w = ({}); double __d; memcpy(&__d, &__w, 8); __d; }})", e),
+        Type::F32 => format!("({{ uint32_t __u = (uint32_t)({}); float __f; memcpy(&__f, &__u, 4); __f; }})", e),
+        _ => format!("((void*)(uintptr_t)({}))", e),
     }
 }
 
@@ -24037,13 +24117,14 @@ fn emit_runtime_helpers(out: &mut String, body: &str) {
         out.push_str(ty);
         out.push_str("_shift(");
         out.push_str(c_ty);
-        out.push_str(" x, unsigned bits) { ");
+        // 2026-12-26: was assert() -- SIGABRT (exit 134, buffered stdout
+        // lost) and no check at all under NDEBUG. Trap like the other
+        // backends: message + exit 3.
+        out.push_str(" x, unsigned bits) { if (__builtin_expect(!(");
         if *signed {
-            out.push_str("assert(x >= 0 && ");
-        } else {
-            out.push_str("assert(");
+            out.push_str("x >= 0 && ");
         }
-        out.push_str("(uint64_t)x < bits); return x; }\n");
+        out.push_str("(uint64_t)x < bits), 0)) { fprintf(stderr, \"shift amount out of range\\n\"); fflush(stdout); exit(3); } return x; }\n");
     }
 
     // L4: overflow helpers for Add/Sub/Mul.

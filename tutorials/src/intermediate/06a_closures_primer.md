@@ -333,7 +333,10 @@ stack of the scope that made it, gone when the scope ends. A closure that
 leaves its scope (returned, stored in a struct or `Vec`, assigned to
 another variable) keeps them on the heap for the rest of the program,
 because a closure value can be copied freely and nothing tracks the last
-copy.
+copy. The exception is a closure with a single capture that is a number,
+a `bool` or a reference: that value is carried inside the closure value
+itself, so even a returned closure (`fn mk(k: i64) -> Closure(i64) ->
+i64`) allocates nothing.
 
 Every example so far captured a value that never changed after the
 closure was created. Capturing **by reference** (`[ref name]`) is

@@ -16979,3 +16979,78 @@ fn field_index_assign_tuple_vec_and_local_closures() {
         assert!(err.contains("index out of bounds: 3, len 3"), "{err}");
     }
 }
+
+// 2026-12-26 (fourth round): `~`, `bool as int`, character literals,
+// negative-zero negation, word-env closures (escaping factories without a
+// heap block), str_repeat size overflow and out-of-memory traps.
+#[test]
+fn bitnot_bool_cast_char_literals_negzero_and_word_closures() {
+    let src = "fn nu(a: u8) -> u8 { return ~a; }\nfn ns(a: i32) -> i32 { return ~a; }\nfn bi(b: bool) -> i64 { return b as i64; }\nfn neg(x: f64) -> f64 { return -x; }\nfn mk(k: i64) -> Closure(i64) -> i64 { let f = fn(x: i64) -> i64 { return x + k; }; return f; }\nfn mkf(s: f64) -> Closure(f64) -> f64 { let f = fn(x: f64) -> f64 { return x * s; }; return f; }\nfn main() -> i64 {\n  print nu(15); print ns(5); print bi(true) + bi(false);\n  let c: u8 = 'A'; print c; print '\\n' as i64;\n  print neg(0.0);\n  let a = mk(10); let b = mk(20); print a(1); print b(1);\n  let g = mkf(2.5); print g(4.0);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("round4", src) {
+        assert_eq!(out, "240\n-6\n1\n65\n10\n-0\n11\n21\n10\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+#[test]
+fn str_repeat_size_overflow_and_out_of_memory_trap() {
+    // 8 * 2^61 = 2^64 overflows; 8 * 2^59 = 2^62 bytes fits i64 but cannot be allocated
+    for (n, msg) in [("2305843009213693952", "integer overflow"), ("576460752303423488", "out of memory")] {
+        let src = format!("fn main() -> i64 {{ let s: OwnedStr = str_repeat(\"abcdefgh\", {n}); print len(s); return 0; }}\n");
+        for (_, code, err) in run_both_backends("repeat", &src) {
+            assert_eq!(code, Some(3), "{n}: {err}");
+            assert!(err.contains(msg), "{n}: {err}");
+        }
+    }
+}
+
+// 2026-12-26 (friction round): multi-field enum variants, guarded arms
+// with differently named bindings, capturing lambdas as call arguments,
+// literal shifts taking the target type, constant shifts folded like the
+// run-time shift.
+#[test]
+fn multi_field_variants_guards_lambda_args_and_shifts() {
+    let src = "enum P { At(i64, i64), Gone }\nenum E { A(i64), B }\nmethods on P { fn dist(self: P) -> i64 { return match self { P.At(x, y) then x * x + y * y, P.Gone then -1 }; } }\nfn cls(p: P) -> i64 { return match p { P.At(x, y) if x == y then 100, P.At(a, b) then a - b, P.Gone then 0 }; }\nfn g(e: E) -> i64 { return match e { E.A(v) if v > 3 then 1, E.A(w) then w * 10, E.B then 0 }; }\nfn apply(f: Closure(i64) -> i64, x: i64) -> i64 { return f(x); }\nfn sh(k: u32) -> u32 { return 1 << k; }\nfn main() -> i64 {\n  print P.At(3, 4).dist(); print cls(P.At(2, 2)); print cls(P.At(5, 1));\n  let q: P = P.At(7, 2); if let P.At(m, n) = q { print m * n; }\n  print g(E.A(5)); print g(E.A(2));\n  let k: i64 = 10; print apply(fn(x: i64) -> i64 { return x + k; }, 5);\n  print sh(31);\n  let c: i8 = (9 as i8) << (4 as i8); print c; print (-1) << 1;\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("friction", src) {
+        assert_eq!(out, "25\n100\n4\n14\n1\n20\n15\n2147483648\n-112\n-2\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: a user function may reuse a built-in's name.
+#[test]
+fn user_function_can_shadow_a_builtin_name() {
+    let src = "fn find(v: ref Vec<i64>, t: i64) -> i64 { for i from 0 to len(v) { if v[i] == t { return i as i64; } } return -1; }\nfn count(n: i64) -> i64 { return n * 2; }\nfn main() -> i64 { let v: Vec<i64> = vec(4, 9, 2); print find(ref v, 9); print find(ref v, 7); print count(21); print v.contains(9); return 0; }\n";
+    for (out, code, err) in run_both_backends("shadow", src) {
+        assert_eq!(out, "1\n-1\n42\ntrue\n", "{err}");
+        assert_eq!(code, Some(0));
+    }
+}
+
+// 2026-12-26: a `b == 0` guard proved the divisor nonzero and dropped the
+// whole division check, so `MIN / -1` wrapped on C and raised SIGFPE on
+// LLVM. The builtin audit also found i64_gcd trapping on MIN and
+// i64_pow_mod / i64_mod_inverse overflowing for a modulus near MAX.
+#[test]
+fn guarded_division_still_traps_min_by_minus_one_and_i64_math_edges() {
+    let src = "fn idi(x: i64) -> i64 { return x; }\nfn sd(a: i64, b: i64, f: i64) -> i64 {\n  if b == 0 { return f; }\n  return a / b;\n}\nfn main() -> i64 {\n  print sd(idi(7), idi(0), 5);\n  print i64_gcd(idi(-9223372036854775807 - 1), idi(1000));\n  print i64_pow_mod(idi(7), idi(1000), idi(9223372036854775807));\n  print i64_mod_inverse(idi(7), idi(9223372036854775806));\n  print i64_safe_div(idi(7), idi(0), idi(5));\n  print sd(idi(-9223372036854775807 - 1), idi(-1), 5);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("guarded-div", src) {
+        assert_eq!(out, "5\n8\n6910822526416238178\n1317624576693539401\n5\n", "stderr: {err}");
+        assert_eq!(code, Some(3), "stderr: {err}");
+        assert!(err.contains("integer overflow"), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: f64 built-ins that disagreed between backends (min/max on
+// signed zeros, clamp with lo > hi, chebyshev with NaN, harmonic_mean
+// overflow, quadratic_root, pow_int looping |k| times, round/trunc of an
+// out-of-range value) now share one prelude definition; NaN prints "nan".
+#[test]
+fn f64_builtins_agree_across_backends() {
+    let src = "fn idf(x: f64) -> f64 { return x; }\nfn idi(x: i64) -> i64 { return x; }\nfn main() -> i64 {\n  print f64_min(idf(0.0), idf(-0.0)), f64_max(idf(-0.0), idf(0.0)), f64_min(f64_nan(), idf(2.0));\n  print f64_min_3(idf(3.0), idf(1.0), idf(2.0)), f64_max_3(idf(3.0), idf(1.0), idf(2.0));\n  print f64_clamp(idf(0.0), idf(1.0), idf(0.5)), f64_clamp(idf(7.0), idf(1.0), idf(5.0));\n  print f64_chebyshev(idf(-3.0), idf(2.0)), f64_chebyshev(idf(1.0), f64_nan());\n  print f64_harmonic_mean(idf(1.0e308), idf(0.5)), f64_harmonic_mean(idf(1.0e308), idf(1.0e308)), f64_harmonic_mean(idf(2.0), idf(6.0));\n  print f64_quadratic_root(idf(1.0), idf(-3.0), idf(2.0)), f64_quadratic_root(idf(0.5), idf(0.0), idf(5e-324));\n  print f64_pow_int(idf(2.0), idi(10)), f64_pow_int(idf(2.0), idi(-2)), f64_pow_int(idf(1.0), idi(9223372036854775807)), f64_pow_int(idf(-1.0), idi(-9223372036854775807 - 1));\n  print f64_round(idf(2.5)), f64_round(idf(-2.5)), f64_round(idf(0.49999999999999994)), f64_trunc_to_i64(idf(-7.9));\n  print f64_round(idf(1.0e308));\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("f64-prelude", src) {
+        assert_eq!(out, "-0 0 2\n1 3\n1 5\n3 nan\n1 1e+308 3\n2 nan\n1024 0.25 1 1\n3 -3 0 -7\n", "stderr: {err}");
+        assert_eq!(code, Some(3), "stderr: {err}");
+        assert!(err.contains("float-to-int cast out of range"), "stderr: {err}");
+    }
+}

@@ -147,7 +147,7 @@ impl TlsSnapshot {
 }
 
 const BUILTIN_FUNCTION_NAMES: &[&str] =
-    &["vec", "push", "pop", "set", "sort", "sort_by", "sort_desc", "vec_swap", "vec_remove_at", "vec_replace_all", "reverse", "dedup", "find", "contains", "binary_search", "swap_remove", "insert", "clear", "str_contains", "str_starts_with", "str_ends_with", "str_trim", "str_replace", "str_split", "parse_int", "parse_float", "i64_to_str", "f64_to_str", "bool_to_str", "str_index_of", "substring", "str_repeat", "str_to_upper", "str_to_lower", "parse_bool", "str_join", "str_pad_left", "str_pad_right", "str_lines", "str_chars", "str_reverse", "str_strip_prefix", "str_strip_suffix", "str_count_char", "pow", "sqrt", "sin", "cos", "tan", "floor", "ceil", "abs", "log", "log2", "log10", "exp", "atan2", "f64_is_nan", "f64_is_inf", "f64_is_finite", "f64_pi", "f64_e", "f64_inf", "f64_nan", "f64_round", "f64_trunc_to_i64", "i64_gcd", "i64_lcm", "i64_pow", "i64_abs_diff", "i64_signum", "f64_signum", "is_ascii_digit", "is_ascii_alpha", "is_ascii_alphanumeric", "is_ascii_whitespace", "i64_count_set_bits", "i64_leading_zeros", "i64_trailing_zeros", "i64_bswap", "i64_rotate_left", "i64_rotate_right", "f64_to_bits", "f64_from_bits", "i64_min_value", "i64_max_value", "f64_max_finite", "i64_div_floor", "i64_mod_floor", "f64_lerp", "f64_clamp01", "i64_log2_floor", "i64_log2_ceil", "i64_is_power_of_2", "i64_next_power_of_2", "i64_saturating_add", "i64_saturating_sub", "i64_saturating_mul", "i64_min", "i64_max", "i64_clamp", "f64_min", "f64_max", "f64_clamp", "i64_isqrt", "f64_hypot", "f64_to_radians", "f64_to_degrees", "asin", "acos", "atan", "sinh", "cosh", "tanh", "f64_epsilon", "f64_min_positive", "f64_min_subnormal", "f64_copysign", "f64_fma", "f64_remainder", "f64_is_normal", "f64_is_subnormal", "f64_sign_bit", "f64_next_up", "f64_next_down", "i64_div_ceil", "i64_div_round", "f64_trunc", "f64_frac", "i64_count_digits", "i64_log10_floor", "i64_log10_ceil", "i64_pow_mod", "i64_is_prime", "i64_factorial", "i64_fibonacci", "i64_binomial", "i64_perm", "i64_avg", "i64_wrap", "f64_wrap", "f64_mod_floor", "i64_min_3", "i64_max_3", "f64_min_3", "f64_max_3", "f64_sigmoid", "f64_softsign", "f64_step", "f64_smoothstep", "f64_smoothstep5", "f64_inv_lerp", "f64_chebyshev", "f64_l1_norm", "i64_isqrt_ceil", "i64_is_perfect_square", "i64_divisor_count", "i64_divisor_sum", "i64_totient", "i64_radical", "i64_next_prime", "i64_prev_prime", "i64_mod_inverse", "i64_set_bit", "i64_clear_bit", "i64_toggle_bit", "i64_test_bit", "i64_reverse_bits", "f64_relu", "f64_leaky_relu", "f64_softplus", "f64_swish", "f64_logit", "f64_sinc", "f64_safe_div", "f64_safe_sqrt", "i64_safe_div", "f64_safe_log", "f64_geometric_mean", "f64_harmonic_mean", "f64_quadratic_mean", "f64_log_b", "f64_erf", "f64_erfc", "f64_tgamma", "f64_lgamma", "f64_cbrt", "f64_expm1", "f64_log1p", "f64_exp2", "f64_exp10", "f64_inv_sqrt", "f64_round_to", "f64_sec", "f64_csc", "f64_cot", "f64_normal_pdf", "f64_normal_cdf", "f64_lerp_clamp", "f64_atan2_deg", "f64_uniform_random", "f64_inv_smoothstep", "f64_atan_deg", "f64_rgb_to_grayscale", "i64_pack_rgb", "i64_unpack_rgb_r", "i64_unpack_rgb_g", "i64_unpack_rgb_b", "f64_remap", "str_byte_at", "str_len_bytes", "str_starts_with_byte", "str_ends_with_byte", "str_byte_count", "str_index_of_byte", "str_last_index_of_byte", "str_count_ascii_digits", "str_count_ascii_alpha", "str_count_ascii_alphanumeric", "str_count_ascii_whitespace", "str_count_ascii_upper", "str_count_ascii_lower", "str_count_ascii_punct", "str_count_ascii_control", "str_first_byte", "str_last_byte", "seed_rng", "rand_i64", "rand_in_range", "hash_i64", "hash_f64", "hash_str", "hash_combine", "siphash_i64", "siphash_str", "heap_push", "heap_pop", "heap_peek", "heapify", "deque_new", "deque_push_back", "deque_push_front", "deque_pop_back", "deque_pop_front", "deque_peek_back", "deque_peek_front", "deque_len", "deque_clear", "hashset_new", "hashset_insert", "hashset_contains", "hashset_remove", "hashset_len", "hashset_clear", "hashmap_new", "hashmap_insert", "hashmap_get", "hashmap_contains_key", "hashmap_remove", "hashmap_len", "hashmap_clear", "btreeset_new", "btreeset_insert", "btreeset_contains", "btreeset_remove", "btreeset_len", "btreeset_range", "btreeset_min", "btreeset_max", "btreeset_clear", "btreemap_new", "btreemap_insert", "btreemap_get", "btreemap_contains_key", "btreemap_remove", "btreemap_len", "btreemap_range_keys", "btreemap_range_values", "btreemap_min_key", "btreemap_max_key", "btreemap_clear", "vec_map", "vec_fold", "vec_filter", "vec_position", "vec_count_if", "vec_max_by", "vec_min_by", "vec_zip_with", "vec_take", "vec_drop", "vec_take_while", "vec_drop_while", "vec_map_fold", "vec_filter_fold", "vec_map_filter", "vec_map_filter_fold", "vec_sum", "vec_product", "vec_min", "vec_max", "vec_count", "vec_any", "vec_all", "vec_chain", "vec_range", "vec_repeat", "vec_extend", "vec_concat", "vec_reverse_copy", "vec_unique", "vec_iota", "vec_first", "vec_last", "vec_running_sum", "vec_dot", "vec_intersect", "vec_difference", "vec_union", "option_unwrap_or", "option_is_some", "option_is_none", "option_map", "option_filter", "option_or", "option_and_then", "option_unwrap_or_f64", "option_is_some_f64", "option_is_none_f64", "union_find_new", "union_find_union", "union_find_find", "union_find_connected", "union_find_count", "union_find_clear", "binary_heap_new", "binary_heap_push", "binary_heap_pop", "binary_heap_peek", "binary_heap_len", "binary_heap_clear", "bloom_filter_new", "bloom_filter_insert", "bloom_filter_contains", "bloom_filter_len", "bloom_filter_count", "bloom_filter_clear", "bst_new", "bst_insert", "bst_contains", "bst_remove", "bst_len", "bst_min", "bst_max", "bst_clear", "graph_new", "graph_add_edge", "graph_num_nodes", "graph_num_edges", "graph_bfs_reach", "graph_dfs_reach", "graph_dijkstra", "graph_has_cycle", "graph_mst_kruskal", "graph_mst_prim", "graph_astar", "graph_topo_sort", "graph_clear", "trie_new", "trie_insert", "trie_contains", "trie_starts_with", "trie_delete", "trie_len", "trie_node_count", "trie_clear", "skiplist_new", "skiplist_insert", "skiplist_contains", "skiplist_remove", "skiplist_len", "skiplist_min", "skiplist_max", "skiplist_clear", "clone", "clone_at", "hash_combine_3", "hash_combine_4", "hash_pair", "hash_triple", "f64_hash_pair", "f64_hash_triple", "str_hash_pair", "str_hash_triple", "vec_argmin", "vec_argmax", "vec_count_value", "vec_index_of_value", "vec_last_index_of_value", "vec_cumulative_max", "vec_cumulative_min", "vec_running_product", "vec_running_xor", "vec_running_and", "vec_running_or", "vec_all_equal", "vec_is_sorted_asc", "vec_is_sorted_desc", "vec_is_palindrome", "vec_sliding_max", "vec_sliding_min", "vec_sliding_sum", "vec_sliding_product", "vec_abs", "vec_negate", "vec_signum", "vec_square", "vec_add_scalar", "vec_sub_scalar", "vec_mul_scalar", "vec_div_scalar", "vec_eq_mask", "vec_ne_mask", "vec_lt_mask", "vec_le_mask", "vec_gt_mask", "vec_ge_mask", "vec_min_with_scalar", "vec_max_with_scalar", "vec_clamp_scalar", "vec_add_pairwise", "vec_sub_pairwise", "vec_mul_pairwise", "vec_min_pairwise", "vec_max_pairwise", "vec_mod_scalar", "vec_pow_scalar", "vec_shl_scalar", "vec_shr_scalar", "vec_rotate_left", "vec_rotate_right", "vec_shift_left", "vec_shift_right", "vec_subset_of", "vec_disjoint", "vec_equal_set", "vec_equal_seq", "vec_diff", "vec_pad_left", "vec_pad_right", "vec_replace_value", "vec_count_distinct", "vec_indices_of_value", "vec_dedup_consecutive", "vec_mean", "vec_merge_sorted", "vec_insert_sorted", "vec_is_sorted_unique", "vec_range_span", "vec_mode", "vec_kth_smallest", "vec_median", "i64_byte_at", "i64_set_byte", "i64_count_leading_ones", "i64_count_trailing_ones", "f64_asin_deg", "f64_acos_deg", "f64_sec_deg", "f64_csc_deg", "f64_cot_deg", "str_is_ascii", "str_is_digit_only", "str_is_alpha_only", "str_is_alphanumeric_only", "str_is_whitespace_only", "str_is_empty", "rand_f64", "rand_in_range_f64", "rand_bool", "rand_choice", "rand_normal", "vec_chunks", "vec_windows", "vec_flatten", "vec_group_by_value", "i64_parity", "i64_mod_pos", "i64_cube_root", "f64_pow_int", "f64_round_to_multiple", "f64_quadratic_root", "vec_running_mean", "vec_intersperse", "pool_new", "pool_alloc", "pool_get", "pool_free", "taint", "assert_safe", "raw_load", "raw_store", "unsafe_alloc", "unsafe_free", "bptr_new", "bptr_get", "bptr_set", "bptr_len", "region_new", "region_alloc_i64", "region_len", "region_borrow_i64", "aref_load", "aref_store", "mmio_read_u32", "mmio_write_u32", "mmio_read_u8", "mmio_read_u16", "mmio_write_u8", "mmio_write_u16", "ref_addr", "addr_ref", "addr_bytes", "addr_view", "str_addr", "memory_barrier", "slice", "addr_slice", "copy_within", "str_copy_to", "atomic_cas_u32", "sleep_ms", "assert_eq_i64", "assert_eq_f64", "assert_eq_bool", "assert_eq_str",
+    &["vec", "push", "pop", "set", "sort", "sort_by", "sort_desc", "vec_swap", "vec_remove_at", "vec_replace_all", "reverse", "dedup", "find", "contains", "binary_search", "swap_remove", "insert", "clear", "str_contains", "str_starts_with", "str_ends_with", "str_trim", "str_replace", "str_split", "parse_int", "parse_float", "i64_to_str", "f64_to_str", "bool_to_str", "str_index_of", "substring", "str_repeat", "str_to_upper", "str_to_lower", "parse_bool", "str_join", "str_pad_left", "str_pad_right", "str_lines", "str_chars", "str_reverse", "str_strip_prefix", "str_strip_suffix", "str_count_char", "pow", "sqrt", "sin", "cos", "tan", "floor", "ceil", "abs", "log", "log2", "log10", "exp", "atan2", "f64_is_nan", "f64_is_inf", "f64_is_finite", "f64_pi", "f64_e", "f64_inf", "f64_nan", "f64_round", "f64_trunc_to_i64", "i64_gcd", "i64_lcm", "i64_pow", "i64_abs_diff", "i64_signum", "f64_signum", "is_ascii_digit", "is_ascii_alpha", "is_ascii_alphanumeric", "is_ascii_whitespace", "i64_count_set_bits", "i64_leading_zeros", "i64_trailing_zeros", "i64_bswap", "i64_rotate_left", "i64_rotate_right", "f64_to_bits", "f64_from_bits", "i64_min_value", "i64_max_value", "f64_max_finite", "i64_div_floor", "i64_mod_floor", "f64_lerp", "f64_clamp01", "i64_log2_floor", "i64_log2_ceil", "i64_is_power_of_2", "i64_next_power_of_2", "i64_saturating_add", "i64_saturating_sub", "i64_saturating_mul", "i64_min", "i64_max", "i64_clamp", "f64_min", "f64_max", "f64_clamp", "i64_isqrt", "f64_hypot", "f64_to_radians", "f64_to_degrees", "asin", "acos", "atan", "sinh", "cosh", "tanh", "f64_epsilon", "f64_min_positive", "f64_min_subnormal", "f64_copysign", "f64_fma", "f64_remainder", "f64_is_normal", "f64_is_subnormal", "f64_sign_bit", "f64_next_up", "f64_next_down", "i64_div_ceil", "i64_div_round", "f64_trunc", "f64_frac", "i64_count_digits", "i64_log10_floor", "i64_log10_ceil", "i64_pow_mod", "i64_is_prime", "i64_factorial", "i64_fibonacci", "i64_binomial", "i64_perm", "i64_avg", "i64_wrap", "f64_wrap", "f64_mod_floor", "i64_min_3", "i64_max_3", "f64_min_3", "f64_max_3", "f64_sigmoid", "f64_softsign", "f64_step", "f64_smoothstep", "f64_smoothstep5", "f64_inv_lerp", "f64_chebyshev", "f64_l1_norm", "i64_isqrt_ceil", "i64_is_perfect_square", "i64_divisor_count", "i64_divisor_sum", "i64_totient", "i64_radical", "i64_next_prime", "i64_prev_prime", "i64_mod_inverse", "i64_set_bit", "i64_clear_bit", "i64_toggle_bit", "i64_test_bit", "i64_reverse_bits", "f64_relu", "f64_leaky_relu", "f64_softplus", "f64_swish", "f64_logit", "f64_sinc", "f64_safe_div", "f64_safe_sqrt", "i64_safe_div", "f64_safe_log", "f64_geometric_mean", "f64_harmonic_mean", "f64_quadratic_mean", "f64_log_b", "f64_erf", "f64_erfc", "f64_tgamma", "f64_lgamma", "f64_cbrt", "f64_expm1", "f64_log1p", "f64_exp2", "f64_exp10", "f64_inv_sqrt", "f64_round_to", "f64_sec", "f64_csc", "f64_cot", "f64_normal_pdf", "f64_normal_cdf", "f64_lerp_clamp", "f64_atan2_deg", "f64_uniform_random", "f64_inv_smoothstep", "f64_atan_deg", "f64_rgb_to_grayscale", "i64_pack_rgb", "i64_unpack_rgb_r", "i64_unpack_rgb_g", "i64_unpack_rgb_b", "f64_remap", "str_byte_at", "str_len_bytes", "str_starts_with_byte", "str_ends_with_byte", "str_byte_count", "str_index_of_byte", "str_last_index_of_byte", "str_count_ascii_digits", "str_count_ascii_alpha", "str_count_ascii_alphanumeric", "str_count_ascii_whitespace", "str_count_ascii_upper", "str_count_ascii_lower", "str_count_ascii_punct", "str_count_ascii_control", "str_first_byte", "str_last_byte", "seed_rng", "rand_i64", "rand_in_range", "hash_i64", "hash_f64", "hash_str", "hash_combine", "siphash_i64", "siphash_str", "heap_push", "heap_pop", "heap_peek", "heapify", "deque_new", "deque_push_back", "deque_push_front", "deque_pop_back", "deque_pop_front", "deque_peek_back", "deque_peek_front", "deque_len", "deque_clear", "hashset_new", "hashset_insert", "hashset_contains", "hashset_remove", "hashset_len", "hashset_clear", "hashmap_new", "hashmap_insert", "hashmap_get", "hashmap_contains_key", "hashmap_remove", "hashmap_len", "hashmap_clear", "btreeset_new", "btreeset_insert", "btreeset_contains", "btreeset_remove", "btreeset_len", "btreeset_range", "btreeset_min", "btreeset_max", "btreeset_clear", "btreemap_new", "btreemap_insert", "btreemap_get", "btreemap_contains_key", "btreemap_remove", "btreemap_len", "btreemap_range_keys", "btreemap_range_values", "btreemap_min_key", "btreemap_max_key", "btreemap_clear", "vec_map", "vec_fold", "vec_filter", "vec_position", "vec_count_if", "vec_max_by", "vec_min_by", "vec_zip_with", "vec_take", "vec_drop", "vec_take_while", "vec_drop_while", "vec_map_fold", "vec_filter_fold", "vec_map_filter", "vec_map_filter_fold", "vec_sum", "vec_product", "vec_min", "vec_max", "vec_count", "vec_any", "vec_all", "vec_chain", "vec_range", "vec_repeat", "vec_extend", "vec_concat", "vec_reverse_copy", "vec_unique", "vec_iota", "vec_first", "vec_last", "vec_running_sum", "vec_dot", "vec_intersect", "vec_difference", "vec_union", "option_unwrap_or", "option_is_some", "option_is_none", "option_map", "option_filter", "option_or", "option_and_then", "option_unwrap_or_f64", "option_is_some_f64", "option_is_none_f64", "union_find_new", "union_find_union", "union_find_find", "union_find_connected", "union_find_count", "union_find_clear", "binary_heap_new", "binary_heap_push", "binary_heap_pop", "binary_heap_peek", "binary_heap_len", "binary_heap_clear", "bloom_filter_new", "bloom_filter_insert", "bloom_filter_contains", "bloom_filter_len", "bloom_filter_count", "bloom_filter_clear", "bst_new", "bst_insert", "bst_contains", "bst_remove", "bst_len", "bst_min", "bst_max", "bst_clear", "graph_new", "graph_add_edge", "graph_num_nodes", "graph_num_edges", "graph_bfs_reach", "graph_dfs_reach", "graph_dijkstra", "graph_has_cycle", "graph_mst_kruskal", "graph_mst_prim", "graph_astar", "graph_topo_sort", "graph_clear", "trie_new", "trie_insert", "trie_contains", "trie_starts_with", "trie_delete", "trie_len", "trie_node_count", "trie_clear", "skiplist_new", "skiplist_insert", "skiplist_contains", "skiplist_remove", "skiplist_len", "skiplist_min", "skiplist_max", "skiplist_clear", "clone", "clone_at", "hash_combine_3", "hash_combine_4", "hash_pair", "hash_triple", "f64_hash_pair", "f64_hash_triple", "str_hash_pair", "str_hash_triple", "vec_argmin", "vec_argmax", "vec_count_value", "vec_index_of_value", "vec_last_index_of_value", "vec_cumulative_max", "vec_cumulative_min", "vec_running_product", "vec_running_xor", "vec_running_and", "vec_running_or", "vec_all_equal", "vec_is_sorted_asc", "vec_is_sorted_desc", "vec_is_palindrome", "vec_sliding_max", "vec_sliding_min", "vec_sliding_sum", "vec_sliding_product", "vec_abs", "vec_negate", "vec_signum", "vec_square", "vec_add_scalar", "vec_sub_scalar", "vec_mul_scalar", "vec_div_scalar", "vec_eq_mask", "vec_ne_mask", "vec_lt_mask", "vec_le_mask", "vec_gt_mask", "vec_ge_mask", "vec_min_with_scalar", "vec_max_with_scalar", "vec_clamp_scalar", "vec_add_pairwise", "vec_sub_pairwise", "vec_mul_pairwise", "vec_min_pairwise", "vec_max_pairwise", "vec_mod_scalar", "vec_pow_scalar", "vec_shl_scalar", "vec_shr_scalar", "vec_rotate_left", "vec_rotate_right", "vec_shift_left", "vec_shift_right", "vec_subset_of", "vec_disjoint", "vec_equal_set", "vec_equal_seq", "vec_diff", "vec_pad_left", "vec_pad_right", "vec_replace_value", "vec_count_distinct", "vec_indices_of_value", "vec_dedup_consecutive", "vec_mean", "vec_merge_sorted", "vec_insert_sorted", "vec_is_sorted_unique", "vec_range_span", "vec_mode", "vec_kth_smallest", "vec_median", "i64_byte_at", "i64_set_byte", "i64_count_leading_ones", "i64_count_trailing_ones", "f64_asin_deg", "f64_acos_deg", "f64_sec_deg", "f64_csc_deg", "f64_cot_deg", "str_is_ascii", "str_is_digit_only", "str_is_alpha_only", "str_is_alphanumeric_only", "str_is_whitespace_only", "str_is_empty", "rand_f64", "rand_in_range_f64", "rand_bool", "rand_choice", "rand_normal", "vec_chunks", "vec_windows", "vec_flatten", "vec_group_by_value", "i64_parity", "i64_mod_pos", "i64_cube_root", "f64_pow_int", "f64_round_to_multiple", "f64_quadratic_root", "vec_running_mean", "vec_intersperse", "pool_new", "pool_alloc", "pool_get", "pool_free", "taint", "assert_safe", "raw_load", "raw_store", "unsafe_alloc", "unsafe_free", "bptr_new", "bptr_get", "bptr_set", "bptr_len", "region_new", "region_alloc_i64", "region_len", "region_borrow_i64", "aref_load", "aref_store", "mmio_read_u32", "mmio_write_u32", "mmio_read_u8", "mmio_read_u16", "mmio_write_u8", "mmio_write_u16", "ref_addr", "addr_ref", "addr_bytes", "addr_view", "str_addr", "memory_barrier", "slice", "addr_slice", "copy_within", "str_copy_to", "__intent_bitnot", "atomic_cas_u32", "sleep_ms", "assert_eq_i64", "assert_eq_f64", "assert_eq_bool", "assert_eq_str",
     // Dhruva OS round 42 (2026-08-29): explicit mod-2^N wraparound
     // arithmetic for any integer width. Generic over i8/u8/i16/u16/
     // i32/u32/i64/u64 (both args must share the same integer type;
@@ -975,6 +975,9 @@ fn check_impl(
     // rest of the checker sees a flat program with
     // colon-colon-mangled names.
     flatten_modules_in_program(&mut program, &mut diagnostics, kosh_boundary_names);
+    desugar_multi_payload(&mut program);
+    rename_builtin_shadowing_fns(&mut program);
+    inject_math_prelude(&mut program);
     __prof_mark!("flatten_modules_in_program");
 
     // Closure #308: lambda-lift anonymous fn expressions.
@@ -1787,9 +1790,10 @@ fn check_impl(
                 diagnostics.push(Diagnostic::new(
                     decl.variants[i].name_span,
                     format!(
-                        "enum '{}' variant '{}' has {} payload fields — \
-                         only single-field payloads supported in v1 (T1.3 \
-                         phase 2b)",
+                        "enum '{}' variant '{}' has {} payload fields -- a multi-field variant \
+                         needs plain-value fields (numbers, bool, Str, references, arrays/tuples of \
+                         those) in v1; for an owned field (OwnedStr, Box, Vec) use one payload, e.g. \
+                         a Box of a struct",
                         decl.name,
                         decl.variants[i].name,
                         decl.variants[i].payload.len()
@@ -3211,6 +3215,500 @@ fn closure_binding_stays_local(
     allowed == total
 }
 
+/// Post-order mutable walk over every expression and statement in a body:
+/// `fe` sees each expression after its children, `fs` each statement
+/// after its children. Mirrors `rename_vars_in_stmt` / `_expr`.
+fn walk_body_mut(
+    body: &mut Vec<crate::ast::Stmt>,
+    fe: &mut dyn FnMut(&mut crate::ast::Expr),
+    fs: &mut dyn FnMut(&mut crate::ast::Stmt),
+) {
+    for s in body.iter_mut() {
+        walk_stmt_mut(s, fe, fs);
+    }
+}
+
+fn walk_stmt_mut(
+    stmt: &mut crate::ast::Stmt,
+    fe: &mut dyn FnMut(&mut crate::ast::Expr),
+    fs: &mut dyn FnMut(&mut crate::ast::Stmt),
+) {
+    use crate::ast::Stmt as S;
+    match stmt {
+        S::Let { expr, .. } | S::LetTuple { expr, .. } | S::Return { expr, .. }
+        | S::Assert { expr, .. } | S::Prove { expr, .. } | S::Assign { expr, .. } => walk_expr_mut(expr, fe, fs),
+        S::Print { items, .. } | S::EPrint { items, .. } => {
+            for it in items {
+                if let crate::ast::PrintItem::Expr(e, _) = it { walk_expr_mut(e, fe, fs); }
+            }
+        }
+        S::PrintBlock { groups, .. } => {
+            for items in groups {
+                for it in items {
+                    if let crate::ast::PrintItem::Expr(e, _) = it { walk_expr_mut(e, fe, fs); }
+                }
+            }
+        }
+        S::If { cond, then_body, else_body, .. } => {
+            walk_expr_mut(cond, fe, fs);
+            walk_body_mut(then_body, fe, fs);
+            walk_body_mut(else_body, fe, fs);
+        }
+        S::While { cond, invariants, body, .. } => {
+            walk_expr_mut(cond, fe, fs);
+            for i in invariants { walk_expr_mut(i, fe, fs); }
+            walk_body_mut(body, fe, fs);
+        }
+        S::IndexAssign { index, value, .. } => { walk_expr_mut(index, fe, fs); walk_expr_mut(value, fe, fs); }
+        S::FieldAssign { object, value, .. } => { walk_expr_mut(object, fe, fs); walk_expr_mut(value, fe, fs); }
+        S::For { start, end, invariants, body, .. } => {
+            walk_expr_mut(start, fe, fs);
+            walk_expr_mut(end, fe, fs);
+            for i in invariants { walk_expr_mut(i, fe, fs); }
+            walk_body_mut(body, fe, fs);
+        }
+        S::ForIter { body, .. } | S::UnsafeBlock { body, .. } => walk_body_mut(body, fe, fs),
+        S::IfLet { scrutinee, then_body, else_body, .. } => {
+            walk_expr_mut(scrutinee, fe, fs);
+            walk_body_mut(then_body, fe, fs);
+            walk_body_mut(else_body, fe, fs);
+        }
+        S::WhileLet { scrutinee, invariants, body, .. } => {
+            walk_expr_mut(scrutinee, fe, fs);
+            for i in invariants { walk_expr_mut(i, fe, fs); }
+            walk_body_mut(body, fe, fs);
+        }
+        S::Select { arms, .. } => {
+            for arm in arms {
+                walk_expr_mut(&mut arm.poll_call, fe, fs);
+                walk_body_mut(&mut arm.body, fe, fs);
+            }
+        }
+        _ => {}
+    }
+    fs(stmt);
+}
+
+fn walk_expr_mut(
+    expr: &mut crate::ast::Expr,
+    fe: &mut dyn FnMut(&mut crate::ast::Expr),
+    fs: &mut dyn FnMut(&mut crate::ast::Stmt),
+) {
+    match &mut expr.kind {
+        ExprKind::Unary { expr: e, .. } | ExprKind::Cast { expr: e, .. } | ExprKind::Try { inner: e }
+        | ExprKind::Ref { inner: e } | ExprKind::RefMut { inner: e } | ExprKind::Len { array: e }
+        | ExprKind::TupleAccess { tuple: e, .. } | ExprKind::FieldAccess { object: e, .. } => walk_expr_mut(e, fe, fs),
+        ExprKind::Binary { left, right, .. } => { walk_expr_mut(left, fe, fs); walk_expr_mut(right, fe, fs); }
+        ExprKind::Index { array, index } => { walk_expr_mut(array, fe, fs); walk_expr_mut(index, fe, fs); }
+        ExprKind::Call { args, .. } | ExprKind::TaskSpawnCall { args, .. } => { for a in args { walk_expr_mut(a, fe, fs); } }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            walk_expr_mut(receiver, fe, fs);
+            for a in args { walk_expr_mut(a, fe, fs); }
+        }
+        ExprKind::IndirectCall { callee, args } => {
+            walk_expr_mut(callee, fe, fs);
+            for a in args { walk_expr_mut(a, fe, fs); }
+        }
+        ExprKind::ArrayLit { elements } | ExprKind::Tuple(elements) => { for e in elements { walk_expr_mut(e, fe, fs); } }
+        ExprKind::StructLit { fields, .. } => { for (_, e) in fields { walk_expr_mut(e, fe, fs); } }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr_mut(scrutinee, fe, fs);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard { walk_expr_mut(g, fe, fs); }
+                walk_expr_mut(&mut arm.body, fe, fs);
+            }
+        }
+        ExprKind::IfExpr { cond, then_value, else_value } => {
+            walk_expr_mut(cond, fe, fs);
+            walk_expr_mut(then_value, fe, fs);
+            walk_expr_mut(else_value, fe, fs);
+        }
+        ExprKind::Block { stmts, tail } => {
+            walk_body_mut(stmts, fe, fs);
+            walk_expr_mut(tail, fe, fs);
+        }
+        ExprKind::WhileLoop { cond, body, .. } => {
+            walk_expr_mut(cond, fe, fs);
+            walk_body_mut(body, fe, fs);
+        }
+        ExprKind::Forall { body, .. } => walk_expr_mut(body, fe, fs),
+        ExprKind::AnonFn { body, .. } => walk_body_mut(body, fe, fs),
+        _ => {}
+    }
+    fe(expr);
+}
+
+/// 2026-12-26: a guarded arm falls through to the next arm of the same
+/// variant inside one dispatch case, and the backends declare only the
+/// FIRST arm's payload binding there. `E.A(v) if v > 3 then 1, E.A(w) then
+/// w * 10` therefore referenced an undeclared `w` (invalid C / LLVM). When
+/// arms of one match bind the same variant under different names, give
+/// them all one fresh name (renamed in each arm's guard and body; a fresh
+/// name cannot capture an outer variable). Multi-field bindings
+/// (`__intent_mp:..`) are unified by their list position the same way.
+fn unify_same_variant_bindings(arms: &mut Vec<crate::ast::MatchArm>, fresh: &dyn Fn() -> String) {
+    use crate::ast::Pattern;
+    let mut groups: std::collections::HashMap<(String, String), Vec<usize>> = std::collections::HashMap::new();
+    for (i, arm) in arms.iter().enumerate() {
+        if let Pattern::VariantWithBinding { enum_name, variant, .. } = &arm.pattern {
+            groups.entry((enum_name.clone(), variant.clone())).or_default().push(i);
+        }
+    }
+    for (_, idxs) in groups {
+        if idxs.len() < 2 {
+            continue;
+        }
+        let names: Vec<String> = idxs.iter().map(|&i| match &arms[i].pattern {
+            Pattern::VariantWithBinding { binding, .. } => binding.clone(),
+            _ => unreachable!(),
+        }).collect();
+        if names.iter().all(|n| *n == names[0]) {
+            continue;
+        }
+        let multi = names[0].starts_with("__intent_mp:");
+        if names.iter().any(|n| n.starts_with("__intent_mp:") != multi) {
+            continue; // mixed shapes: the checker reports the mismatch
+        }
+        let k = if multi { names[0].trim_start_matches("__intent_mp:").split(',').count() } else { 1 };
+        let shared: Vec<String> = (0..k).map(|_| fresh()).collect();
+        for (&i, name) in idxs.iter().zip(names.iter()) {
+            let olds: Vec<String> = if multi {
+                name.trim_start_matches("__intent_mp:").split(',').map(|x| x.to_string()).collect()
+            } else {
+                vec![name.clone()]
+            };
+            if olds.len() != k {
+                continue;
+            }
+            let map: std::collections::HashMap<String, String> = olds.iter().cloned().zip(shared.iter().cloned())
+                .filter(|(o, _)| o != "_" && !o.starts_with('_'))
+                .collect();
+            let arm = &mut arms[i];
+            if let Some(g) = arm.guard.as_mut() {
+                rename_vars_in_expr(g, &map);
+            }
+            rename_vars_in_expr(&mut arm.body, &map);
+            if let Pattern::VariantWithBinding { binding, .. } = &mut arm.pattern {
+                *binding = if multi {
+                    format!("__intent_mp:{}", olds.iter().zip(shared.iter()).map(|(o, s2)| if map.contains_key(o) { s2.clone() } else { o.clone() }).collect::<Vec<_>>().join(","))
+                } else if map.contains_key(name) {
+                    shared[0].clone()
+                } else {
+                    name.clone()
+                };
+            }
+        }
+    }
+}
+
+
+/// 2026-12-26: multi-field enum variants (`enum Sh { Re(i64, i64) }`).
+/// Each such variant of a non-generic enum gets a hidden struct
+/// `__<Enum>_<Variant> { _0: T0, _1: T1, .. }` as its single payload:
+///   * `Sh.Re(a, b)` builds `Sh.Re(__Sh_Re { _0: a, _1: b })`;
+///   * the pattern `Sh.Re(w, h) then body` (parsed as the binding
+///     `__intent_mp:w,h`) binds the struct and unpacks it:
+///     `Sh.Re(__intent_mpv_N) then { let w = __intent_mpv_N._0; .. body }`;
+///     `if let` / `while let` bodies get the same leading `let`s.
+/// Generic enums keep the single-field rule (their error stays).
+fn desugar_multi_payload(program: &mut Program) {
+    use crate::ast::{Expr, Pattern, Stmt};
+    let mut multi: std::collections::HashMap<(String, String), (String, usize)> = std::collections::HashMap::new();
+    let mut new_structs = Vec::new();
+    for e in program.enums.iter_mut() {
+        if !e.type_params.is_empty() {
+            continue;
+        }
+        for v in e.variants.iter_mut() {
+            if v.payload.len() < 2 {
+                continue;
+            }
+            // Only plain-value fields for now: the hidden struct must be a
+            // Copy payload (a non-Copy struct payload is not admitted in v1).
+            fn plain(t: &crate::ast::Type) -> bool {
+                use crate::ast::Type as T;
+                match t {
+                    T::I8 | T::I16 | T::I32 | T::I64 | T::U8 | T::U16 | T::U32 | T::U64
+                    | T::F32 | T::F64 | T::Bool | T::Str | T::Ref(_) => true,
+                    T::Array { element, .. } => plain(element),
+                    T::Tuple(ts) => ts.iter().all(plain),
+                    _ => false,
+                }
+            }
+            if !v.payload.iter().all(plain) {
+                continue;
+            }
+            let sname = format!("__{}_{}", e.name, v.name);
+            let fields = v.payload.iter().enumerate().map(|(i, t)| crate::ast::StructField {
+                name: format!("_{}", i),
+                ty: t.clone(),
+                span: v.name_span,
+            }).collect();
+            new_structs.push(crate::ast::StructDecl {
+                name: sname.clone(),
+                name_span: v.name_span,
+                type_params: Vec::new(),
+                fields,
+                span: v.name_span,
+                repr: None,
+            });
+            multi.insert((e.name.clone(), v.name.clone()), (sname.clone(), v.payload.len()));
+            v.payload = vec![crate::ast::Type::Struct(sname)];
+        }
+    }
+    program.structs.extend(new_structs);
+    let counter = std::cell::Cell::new(0usize);
+    let unpack = |names: &[&str], tmp: &str, span: crate::span::Span| -> Vec<Stmt> {
+        names.iter().enumerate().map(|(i, n)| Stmt::Let {
+            name: n.to_string(),
+            annotation: None,
+            expr: Expr {
+                kind: ExprKind::FieldAccess {
+                    object: Box::new(Expr { kind: ExprKind::Var(tmp.to_string()), span }),
+                    field: format!("_{}", i),
+                },
+                span,
+            },
+            span,
+        }).collect()
+    };
+    let fresh = || {
+        let n = counter.get();
+        counter.set(n + 1);
+        format!("__intent_mpv_{}", n)
+    };
+    let mut fix_body = |body: &mut Vec<Stmt>| {
+        let mut fe = |e: &mut Expr| {
+            let span = e.span;
+            match &mut e.kind {
+                ExprKind::MethodCall { receiver, method, args, .. } => {
+                    if let ExprKind::Var(en) = &receiver.kind {
+                        if let Some((sname, n)) = multi.get(&(en.clone(), method.clone())) {
+                            if args.len() == *n {
+                                let fields: Vec<(String, Expr)> = args.drain(..).enumerate()
+                                    .map(|(i, a)| (format!("_{}", i), a)).collect();
+                                args.push(Expr {
+                                    kind: ExprKind::StructLit { type_name: sname.clone(), type_name_span: span, fields },
+                                    span,
+                                });
+                            }
+                        }
+                    }
+                }
+                ExprKind::Match { arms, .. } => {
+                    unify_same_variant_bindings(arms, &fresh);
+                    // one struct temp per variant within this match, so arms
+                    // that fall through to each other share the binding
+                    let mut per_variant: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
+                    for arm in arms.iter_mut() {
+                        if let Pattern::VariantWithBinding { binding, enum_name, variant } = &mut arm.pattern {
+                            if let Some(list) = binding.strip_prefix("__intent_mp:").map(|l| l.to_string()) {
+                                let tmp = per_variant.entry((enum_name.clone(), variant.clone())).or_insert_with(&fresh).clone();
+                                *binding = tmp.clone();
+                                let names: Vec<&str> = list.split(',').collect();
+                                let stmts = unpack(&names, &tmp, arm.pattern_span);
+                                // A guard sees the bindings too.
+                                // (substituted in place: backends evaluate a guard
+                                // before the arm's statements run)
+                                if let Some(g) = arm.guard.as_mut() {
+                                    let mut fe2 = |x: &mut Expr| {
+                                        if let ExprKind::Var(v) = &x.kind {
+                                            if let Some(i) = names.iter().position(|n| *n == v.as_str()) {
+                                                let sp = x.span;
+                                                x.kind = ExprKind::FieldAccess {
+                                                    object: Box::new(Expr { kind: ExprKind::Var(tmp.clone()), span: sp }),
+                                                    field: format!("_{}", i),
+                                                };
+                                            }
+                                        }
+                                    };
+                                    let mut fs2 = |_s: &mut Stmt| {};
+                                    walk_expr_mut(g, &mut fe2, &mut fs2);
+                                }
+                                let old = std::mem::replace(&mut arm.body, Expr { kind: ExprKind::Bool(false), span: arm.pattern_span });
+                                let bspan = old.span;
+                                arm.body = Expr { kind: ExprKind::Block { stmts, tail: Box::new(old) }, span: bspan };
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        let mut fs = |s: &mut Stmt| {
+            let (pattern, span, body) = match s {
+                Stmt::IfLet { pattern, pattern_span, then_body, .. } => (pattern, *pattern_span, then_body),
+                Stmt::WhileLet { pattern, pattern_span, body, .. } => (pattern, *pattern_span, body),
+                _ => return,
+            };
+            if let Pattern::VariantWithBinding { binding, .. } = pattern {
+                if let Some(list) = binding.strip_prefix("__intent_mp:").map(|l| l.to_string()) {
+                    let tmp = fresh();
+                    *binding = tmp.clone();
+                    let names: Vec<&str> = list.split(',').collect();
+                    let mut stmts = unpack(&names, &tmp, span);
+                    stmts.append(body);
+                    *body = stmts;
+                }
+            }
+        };
+        walk_body_mut(body, &mut fe, &mut fs);
+    };
+    for f in program.functions.iter_mut() {
+        fix_body(&mut f.body);
+    }
+    for mb in program.methods_blocks.iter_mut() {
+        for m in mb.methods.iter_mut() {
+            fix_body(&mut m.body);
+        }
+    }
+    for im in program.impls.iter_mut() {
+        for m in im.methods.iter_mut() {
+            fix_body(&mut m.body);
+        }
+    }
+}
+
+/// 2026-12-26: a user function may reuse a built-in's name (`fn find(..)`,
+/// `fn count(..)`, ...); it shadows the built-in for plain calls in this
+/// program. With several hundred built-ins, natural names collided and
+/// were rejected. The user function is renamed `__user_<name>` and every
+/// plain call `name(..)` is pointed at it, so the backends (which special-
+/// case built-in names) never mix the two. Method-call syntax (`v.find(x)`)
+/// still means the built-in. `extern` / `#[no_mangle]` functions keep the
+/// error: renaming them would change a linker symbol.
+fn rename_builtin_shadowing_fns(program: &mut Program) {
+    let mut renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for f in program.functions.iter_mut() {
+        if BUILTIN_FUNCTION_NAMES.contains(&f.name.as_str()) && !f.is_extern && !f.no_mangle {
+            let new = format!("__user_{}", f.name);
+            renames.insert(f.name.clone(), new.clone());
+            f.name = new;
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    let mut fe = |e: &mut crate::ast::Expr| {
+        if let ExprKind::Call { name, .. } = &mut e.kind {
+            if let Some(n) = renames.get(name.as_str()) {
+                *name = n.clone();
+            }
+        }
+    };
+    let mut fs = |_s: &mut crate::ast::Stmt| {};
+    for f in program.functions.iter_mut() {
+        walk_body_mut(&mut f.body, &mut fe, &mut fs);
+        for r in f.requires.iter_mut().chain(f.ensures.iter_mut()) {
+            walk_expr_mut(r, &mut fe, &mut fs);
+        }
+    }
+    for mb in program.methods_blocks.iter_mut() {
+        for m in mb.methods.iter_mut() {
+            walk_body_mut(&mut m.body, &mut fe, &mut fs);
+        }
+    }
+    for im in program.impls.iter_mut() {
+        for m in im.methods.iter_mut() {
+            walk_body_mut(&mut m.body, &mut fe, &mut fs);
+        }
+    }
+}
+
+/// 2026-12-26: integer math built-ins implemented in vāṇī itself
+/// (src/math_prelude.vani) instead of a hand-written copy per backend.
+/// When a program calls one, the prelude's functions are parsed and
+/// appended, and the calls are pointed at the `__vani_` versions. See the
+/// header of math_prelude.vani for the bugs this replaced.
+const MATH_PRELUDE_SRC: &str = include_str!("math_prelude.vani");
+const MATH_PRELUDE_BUILTINS: &[&str] = &[
+    "i64_isqrt", "i64_isqrt_ceil", "i64_is_perfect_square", "i64_cube_root",
+    "i64_log10_floor", "i64_log10_ceil", "i64_is_prime", "i64_next_prime",
+    "i64_prev_prime", "i64_divisor_count", "i64_divisor_sum", "i64_totient",
+    "i64_radical", "i64_pow_mod", "i64_mod_inverse", "i64_gcd", "i64_safe_div",
+    "f64_min", "f64_max", "f64_min_3", "f64_max_3", "f64_clamp", "f64_chebyshev",
+    "f64_harmonic_mean", "f64_quadratic_root", "f64_pow_int", "f64_trunc_to_i64",
+    "f64_round",
+];
+
+fn inject_math_prelude(program: &mut Program) {
+    let mut used = false;
+    {
+        let mut fe = |e: &mut crate::ast::Expr| {
+            if let ExprKind::Call { name, .. } = &mut e.kind {
+                // (a user fn with a built-in's name was already renamed to
+                // `__user_<name>`, so a bare name here is the built-in)
+                if MATH_PRELUDE_BUILTINS.contains(&name.as_str()) {
+                    *name = format!("__vani_{}", name);
+                    used = true;
+                }
+            }
+        };
+        let mut fs = |_s: &mut crate::ast::Stmt| {};
+        for f in program.functions.iter_mut() {
+            walk_body_mut(&mut f.body, &mut fe, &mut fs);
+        }
+        for mb in program.methods_blocks.iter_mut() {
+            for m in mb.methods.iter_mut() {
+                walk_body_mut(&mut m.body, &mut fe, &mut fs);
+            }
+        }
+        for im in program.impls.iter_mut() {
+            for m in im.methods.iter_mut() {
+                walk_body_mut(&mut m.body, &mut fe, &mut fs);
+            }
+        }
+    }
+    if !used || program.functions.iter().any(|f| f.name.starts_with("__vani_")) {
+        return;
+    }
+    // The prelude is compiler source: failing to parse it is a compiler
+    // bug, never something to skip silently (the renamed calls would then
+    // fail as undefined functions with no hint why).
+    let tokens = crate::lexer::lex(MATH_PRELUDE_SRC)
+        .unwrap_or_else(|e| panic!("math prelude does not lex: {:?}", e));
+    let (prelude, diags) = crate::parser::parse(tokens);
+    assert!(diags.is_empty(), "math prelude does not parse: {:?}", diags);
+    // Append only the prelude functions the program reaches, so a program
+    // that calls `f64_min` does not also compile the factorizer.
+    let mut by_name: std::collections::HashMap<String, crate::ast::Function> =
+        prelude.functions.into_iter().map(|f| (f.name.clone(), f)).collect();
+    let mut calls = |body: &mut Vec<crate::ast::Stmt>, out: &mut Vec<String>| {
+        let mut fe = |e: &mut crate::ast::Expr| {
+            if let ExprKind::Call { name, .. } = &e.kind {
+                if name.starts_with("__vani_") {
+                    out.push(name.clone());
+                }
+            }
+        };
+        let mut fs = |_s: &mut crate::ast::Stmt| {};
+        walk_body_mut(body, &mut fe, &mut fs);
+    };
+    let mut work: Vec<String> = Vec::new();
+    for f in program.functions.iter_mut() {
+        calls(&mut f.body, &mut work);
+    }
+    for mb in program.methods_blocks.iter_mut() {
+        for m in mb.methods.iter_mut() {
+            calls(&mut m.body, &mut work);
+        }
+    }
+    for im in program.impls.iter_mut() {
+        for m in im.methods.iter_mut() {
+            calls(&mut m.body, &mut work);
+        }
+    }
+    let mut added: Vec<crate::ast::Function> = Vec::new();
+    while let Some(n) = work.pop() {
+        if let Some(mut f) = by_name.remove(&n) {
+            calls(&mut f.body, &mut work);
+            added.push(f);
+        }
+    }
+    program.functions.extend(added);
+}
+
+
 static MATCH_SCRUTINEE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
@@ -3303,14 +3801,54 @@ fn hoist_match_temporaries(body: &mut Vec<crate::ast::Stmt>) {
             _ => {}
         }
     }
+    // 2026-12-26: a lambda literal written directly as a call argument
+    // (`apply(fn(x: i64) -> i64 { return x + k; }, 5)`) was only lifted
+    // when it captured nothing; a capturing one failed with "unknown
+    // variable 'k'", because closures are lifted from `let` position.
+    // Bind it to a hidden `let` just before the statement. Creating a
+    // lambda has no side effect and copies its captures, and no expression
+    // can assign a variable mid-statement, so the move is invisible.
+    fn hoist_lambdas(e: &mut Expr, out: &mut Vec<Stmt>) {
+        fn take(a: &mut Expr, out: &mut Vec<Stmt>) {
+            let n = MATCH_SCRUTINEE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("__intent_lam_{}", n);
+            let span = a.span;
+            let lam = std::mem::replace(a, Expr { kind: ExprKind::Var(name.clone()), span });
+            out.push(Stmt::Let { name, annotation: None, expr: lam, span });
+        }
+        match &mut e.kind {
+            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } | ExprKind::IndirectCall { args, .. } => {
+                for a in args.iter_mut() {
+                    if matches!(a.kind, ExprKind::AnonFn { .. }) {
+                        take(a, out);
+                    } else {
+                        hoist_lambdas(a, out);
+                    }
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                hoist_lambdas(left, out);
+                hoist_lambdas(right, out);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => hoist_lambdas(expr, out),
+            _ => {}
+        }
+        if let ExprKind::MethodCall { receiver, .. } = &mut e.kind {
+            hoist_lambdas(receiver, out);
+        }
+    }
     let old = std::mem::take(body);
     for mut stmt in old {
         let mut pre: Vec<Stmt> = Vec::new();
         match &mut stmt {
-            Stmt::Let { expr, .. } | Stmt::Return { expr, .. } | Stmt::Assign { expr, .. } => hoist_value(expr, &mut pre),
+            Stmt::Let { expr, .. } | Stmt::Return { expr, .. } | Stmt::Assign { expr, .. } => {
+                hoist_lambdas(expr, &mut pre);
+                hoist_value(expr, &mut pre)
+            }
             Stmt::Print { items, .. } | Stmt::EPrint { items, .. } => {
                 for it in items.iter_mut() {
                     if let PrintItem::Expr(e, _) = it {
+                        hoist_lambdas(e, &mut pre);
                         hoist_value(e, &mut pre);
                     }
                 }
@@ -3626,7 +4164,14 @@ fn lift_closures_in_block(
                         // `[ref x]` captures are fine too: the env field
                         // is a `ref`, and a local closure cannot outlive x.
                         let all_copy = capture_names_only.iter().all(|c| ref_captures_clone.contains(c) || env.get(c).map(|t| t.is_copy()).unwrap_or(false));
-                        let stays_local = all_copy
+                        // A one-word capture travels inside the closure
+                        // value itself (word env), so it needs no local.
+                        let word_env = capture_names_only.len() == 1
+                            && env.get(&capture_names_only[0]).map(|t| {
+                                let ft = if ref_captures_clone.contains(&capture_names_only[0]) { crate::ast::Type::Ref(Box::new(t.clone())) } else { t.clone() };
+                                crate::ast::closure_env_word(&ft)
+                            }).unwrap_or(false);
+                        let stays_local = !word_env && all_copy
                             && LIFT_FNS.with(|m| closure_binding_stays_local(&bind_name, &block_snapshot[stmt_idx + 1..], &m.borrow()));
                         let magic_call = if stays_local {
                             let env_local = format!("__intent_envval_{}", closure_id);
@@ -25992,20 +26537,11 @@ fn check_shift(
         _ => None,
     };
 
-    if op == BinaryOp::Shl && result_type.is_signed_integer() {
-        if let Some(TypedConst::Int(value)) = lhs.constant() {
-            if *value < 0 {
-                diagnostics.push(
-                    Diagnostic::new(
-                        lhs.expr.span,
-                        "left shift of a negative signed value is not allowed",
-                    )
-                    .with_elaboration(
-                        crate::diagnostic_elaborations::const_expr_overflow(),
-                    ),
-                );
-            }
-        }
+    // 2026-12-26: no "left shift of a negative signed value" error here --
+    // at run time `-1 << 1` is -2 (two's complement), and folding the same
+    // expression must give the same answer. (`const` items have their own,
+    // stricter evaluator: `literal_const_value`.)
+    if false {
     }
 
     let constant = match (lhs.constant().cloned(), shift_count) {
@@ -27367,6 +27903,35 @@ fn check_call(
                 None,
                 span,
             );
+        }
+        // 2026-12-26: `~x` (the parser's spelling): x ^ all-ones of x's type.
+        "__intent_bitnot" => {
+            let x = check_expr(&args[0], env, signatures, diagnostics);
+            let ty = x.ty().clone();
+            if !ty.is_integer() {
+                diagnostics.push(Diagnostic::new(
+                    args[0].span,
+                    format!("`~` needs an integer, got {}", ty),
+                ));
+                return CheckedExpr::fallback(Type::I64, span);
+            }
+            let ones: i128 = if ty.is_signed_integer() { -1 } else { (1i128 << ty.bits().unwrap_or(64)) - 1 };
+            let constant = match x.constant() {
+                Some(TypedConst::Int(v)) => {
+                    let r = v ^ ones;
+                    Some(TypedConst::Int(if ty.is_signed_integer() { r } else { r & ones }))
+                }
+                _ => None,
+            };
+            let mask = TypedExpr { kind: TypedExprKind::Int(ones), ty: ty.clone(), constant: Some(TypedConst::Int(ones)), span, binding_decl_span: None };
+            let mut c = CheckedExpr::new(
+                TypedExprKind::Binary { op: BinaryOp::BitXor, left: Box::new(x.expr), right: Box::new(mask), checked: false },
+                ty,
+                constant,
+                span,
+            );
+            c.flexible_integer = x.flexible_integer;
+            return c;
         }
         "copy_within" => {
             if args.len() != 4 {
@@ -39359,6 +39924,22 @@ fn explicit_cast(
         }
     }
 
+    // 2026-12-26: `b as <int>` is 1 or 0. Lowered as an if-expression so
+    // the backends need nothing new.
+    if *checked.ty() == Type::Bool && target.is_integer() {
+        let one = TypedExpr { kind: TypedExprKind::Int(1), ty: target.clone(), constant: Some(TypedConst::Int(1)), span, binding_decl_span: None };
+        let zero = TypedExpr { kind: TypedExprKind::Int(0), ty: target.clone(), constant: Some(TypedConst::Int(0)), span, binding_decl_span: None };
+        let constant = match checked.constant() {
+            Some(TypedConst::Bool(b)) => Some(TypedConst::Int(if *b { 1 } else { 0 })),
+            _ => None,
+        };
+        return CheckedExpr::new(
+            TypedExprKind::IfExpr { cond: Box::new(checked.expr), then_value: Box::new(one), else_value: Box::new(zero) },
+            target.clone(),
+            constant,
+            span,
+        );
+    }
     if !checked.ty().is_numeric() || !target.is_numeric() {
         let (from_ty_str, to_ty_str) = (checked.ty().to_string(), target.to_string());
         diagnostics.push(Diagnostic::new(
@@ -39419,7 +40000,7 @@ fn coerce_checked(
         }
     }
     if target.is_integer() && checked.ty().is_integer() {
-        if let TypedExprKind::IfExpr { .. } = &checked.expr.kind {
+        if let TypedExprKind::IfExpr { .. } | TypedExprKind::Binary { op: BinaryOp::Shl | BinaryOp::Shr, .. } = &checked.expr.kind {
             let mut e = checked.expr.clone();
             if retarget_int_literal_tree(&mut e, target) {
                 let mut c = checked;
@@ -39929,6 +40510,17 @@ fn retarget_int_literal_tree(e: &mut TypedExpr, target: &Type) -> bool {
             e.ty = target.clone();
             true
         }
+        // `return 1 << k;` from a `-> u32` fn: a shift takes its LEFT
+        // operand's type, so a literal left side retypes the whole shift
+        // (the amount keeps its own type). Only when the result is not a
+        // folded constant -- a constant shift is handled as a literal.
+        TypedExprKind::Binary { op: BinaryOp::Shl | BinaryOp::Shr, left, .. } if e.constant.is_none() => {
+            if !retarget_int_literal_tree(left, target) {
+                return false;
+            }
+            e.ty = target.clone();
+            true
+        }
         _ => false,
     }
 }
@@ -40084,31 +40676,31 @@ fn eval_shift(
     span: Span,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<TypedConst> {
-    let shifted = match op {
-        BinaryOp::Shl => value.checked_shl(count),
-        BinaryOp::Shr => value.checked_shr(count),
-        _ => unreachable!("not a shift operator"),
-    };
-
-    let Some(shifted) = shifted else {
+    // 2026-12-26: fold the way the shift executes at run time. `<<` keeps
+    // the low bits of the type (bits shifted off the top are dropped, as in
+    // the generated C and LLVM); `>>` is arithmetic for signed types and
+    // logical for unsigned. This used to reject `(9 as i8) << 4` ("does not
+    // fit in i8") while the same shift on a variable gave -112. The shift
+    // COUNT is still checked by the caller (an out-of-range count always
+    // traps, so it stays a compile error).
+    let bits = result_type.bits().unwrap_or(64) as u32;
+    if count >= bits {
         diagnostics.push(Diagnostic::new(
             span,
             "shift overflows in constant expression",
         ).with_elaboration(crate::diagnostic_elaborations::const_expr_overflow()));
         return None;
-    };
-
-    if !value_fits_type(shifted, result_type) {
-        diagnostics.push(Diagnostic::new(
-            span,
-            format!(
-                "shift result value {} does not fit in {}",
-                shifted, result_type
-            ),
-        ).with_elaboration(crate::diagnostic_elaborations::const_expr_overflow()));
-        return None;
     }
-
+    let mask: i128 = (1i128 << bits) - 1;
+    let shifted = match op {
+        BinaryOp::Shl => {
+            let raw = (value << count) & mask;
+            if result_type.is_signed_integer() && raw >= (1i128 << (bits - 1)) { raw - (1i128 << bits) } else { raw }
+        }
+        BinaryOp::Shr => value >> count,
+        _ => unreachable!("not a shift operator"),
+    };
+    let _ = value_fits_type;
     Some(TypedConst::Int(shifted))
 }
 
@@ -41879,6 +42471,7 @@ fn verify_pure_body(
                         | "rand_choice"
                         | "rand_normal"
                         | "seed_rng"
+                        | "f64_uniform_random"
                 ) {
                     // RNG family — non-deterministic by design. A
                     // pure fn must be a mathematical function from
@@ -43769,10 +44362,38 @@ fn try_elide_bounds_in_typed_expr(
                         },
                         span: expr.span,
                     };
-                    if matches!(
-                        prove_with_calls(&goal, smt_facts, env, signatures),
-                        Verdict::Proven
-                    ) {
+                    // The same runtime guard also catches signed
+                    // `MIN / -1` (and `MIN % -1`), so for a signed
+                    // divisor the check may be dropped only when
+                    // `right != -1` is proven too (2026-12-26: a
+                    // `if b == 0 { return ...; }` guard used to elide
+                    // the whole check, so `MIN / -1` wrapped on C and
+                    // raised SIGFPE on LLVM).
+                    let not_minus_one_ok = if right.ty.is_signed_integer() {
+                        let g = Expr {
+                            kind: ExprKind::Binary {
+                                op: BinaryOp::Ne,
+                                left: Box::new(typed_to_expr(right)),
+                                right: Box::new(Expr {
+                                    kind: ExprKind::Int(-1),
+                                    span: expr.span,
+                                }),
+                            },
+                            span: expr.span,
+                        };
+                        matches!(
+                            prove_with_calls(&g, smt_facts, env, signatures),
+                            Verdict::Proven
+                        )
+                    } else {
+                        true
+                    };
+                    if not_minus_one_ok
+                        && matches!(
+                            prove_with_calls(&goal, smt_facts, env, signatures),
+                            Verdict::Proven
+                        )
+                    {
                         *checked = false;
                     }
                 }

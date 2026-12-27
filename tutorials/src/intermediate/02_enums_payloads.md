@@ -62,10 +62,13 @@ Output:
 - **`enum Name { V1(T1), V2(T2), V3 }`** declares a tagged union.
   Each variant can be either a tag (no payload) or a tag+payload.
   The payload type goes in parentheses after the variant name.
-- **v1 restriction**: a single payload type *per variant* only --
-  multi-payload tuples (`Ok(i64, Str)`) aren't supported. Wrap
-  multi-field variants in a struct instead, and put the struct
-  type in the payload.
+- **Several fields per variant** (since 2026-12-26): `enum Sh { Sq(i64),
+  Re(i64, i64) }`, built as `Sh.Re(2, 5)` and matched as
+  `Sh.Re(w, h) then w * h` (also in `if let Sh.Re(w, h) = s`, and with
+  guards: `Sh.Re(w, h) if w == h then ..`). In v1 the fields must be plain
+  values -- numbers, `bool`, `Str`, references, or arrays/tuples of those.
+  For an owned field (`OwnedStr`, `Box`, `Vec`) keep one payload, e.g. a
+  `Box` of a struct; the compiler says so if you try.
 - **Construction**: `Result.Ok(42)` -- note the dot, not the
   double-colon. This is one of the small surface-syntax diffs
   from Rust.

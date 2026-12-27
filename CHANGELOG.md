@@ -13,6 +13,23 @@
 
 ### Added
 
+- A user function may reuse a built-in's name (`fn find(..)`, `fn count(..)`):
+  it shadows the built-in for plain calls; method syntax (`v.find(x)`) still
+  means the built-in. It was rejected ("is a built-in name").
+- Multi-field enum variants with plain-value fields: `enum Sh { Re(i64,
+  i64) }`, `Sh.Re(2, 5)`, `Sh.Re(w, h) then ..` (match, guards, `if let`,
+  `while let`).
+- A capturing closure can be passed directly as a call argument
+  (`apply(fn(x: i64) -> i64 { return x + k; }, 5)`).
+- `~x` (bitwise NOT) for every integer type; `x ^ -1` did not type-check
+  for unsigned types.
+- `b as <integer>` (1 or 0).
+- Character literals `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`,
+  `'"'`: an integer literal holding the ASCII byte. Loop labels (`'outer:`)
+  are unchanged.
+- Freestanding builds (`INTENT_TARGET_EMBEDDED=1`) get a built-in
+  overlap-safe `memmove` when the program uses `copy_within` /
+  `str_copy_to` and does not define one.
 - `str_copy_to(dst: mut ref [u8], off: u64, s: Str) -> u64`: copies a
   `Str` into a byte buffer with one length scan and one bounds check
   (traps if it does not fit); returns the byte count.
@@ -50,6 +67,57 @@
 
 ### Fixed
 
+- Signed division after a zero guard (`if b == 0 { return f; } return a / b;`)
+  dropped the whole runtime check once the divisor was proven nonzero, so
+  `i64::MIN / -1` wrapped on C and crashed with SIGFPE on LLVM. The check is
+  now elided only when `b != -1` is proven too (`requires b > 0` still
+  elides it).
+- Integer math built-ins found wrong by the edge-value audit
+  (tools/combo_fuzz/builtin_audit.py, with a Python reference) now share one
+  implementation written in vāṇī (src/math_prelude.vani) instead of separate
+  C and LLVM copies:
+  - `i64_isqrt(MAX)` returned a negative number.
+  - `i64_cube_root(MIN)` returned 0.
+  - These looped forever near `i64::MAX`: `i64_log10_ceil`,
+    `i64_next_prime` (it is also wrong on C), `i64_prev_prime`, and the
+    divisor helpers.
+  - `i64_pow_mod` was wrong on LLVM for a modulus above 2^32.
+  - `i64_gcd` trapped whenever an argument was `MIN`. It now traps only
+    when the result itself, 2^63, does not fit.
+  - `i64_safe_div(MIN, -1, d)` wrapped on C and crashed on LLVM. It now
+    traps.
+
+  Primality is a deterministic Miller–Rabin test. `i64_divisor_count`,
+  `_sum`, `i64_totient` and `i64_radical` factor with Pollard rho, so any
+  64-bit input takes milliseconds.
+- `i64_clamp` with `lo > hi` now returns `lo` on LLVM, as it does on C.
+- `i64_set_bit` / `clear_bit` / `toggle_bit` / `test_bit` with an index
+  outside 0..63 are a no-op or return false. Before, LLVM produced poison
+  and C had undefined shifts.
+- Guarded match arms on the same variant with differently named bindings
+  (`E.A(v) if v > 3 then .., E.A(w) then w * 10`) generated invalid C/LLVM
+  (`w` undeclared); the bindings are now unified.
+- Constant shifts in function bodies fold the way they run: `(9 as i8) <<
+  4` is -112 and `-1 << 1` is -2, as on variables (they were rejected with
+  "does not fit" / "left shift of a negative value"). `const` items keep
+  their stricter rules.
+- `return 1 << k;` from a `-> u32` (etc.) function: the literal takes the
+  return type instead of failing with "got i64".
+- Tree-C backend: an out-of-range shift amount aborted on an `assert`
+  (exit 134, buffered output lost); it now traps like the other backends.
+- `str_repeat` with a huge count: the LLVM backend's `len * n` wrapped,
+  allocated a tiny buffer and wrote past it. It now traps ("integer
+  overflow"), and C exits 3 instead of aborting.
+- Runtime allocations are checked: a failed malloc/realloc in a runtime
+  helper prints "out of memory" and exits 3 on both backends. LLVM used the
+  NULL result (null-pointer writes); C called a bare abort().
+- Float negation on LLVM is `fneg`: `-x` for x = 0.0 gave +0.0 (`fsub
+  0.0, x`), so `-0.0` printed `0` there and `-0` on C.
+- A closure whose only capture is one number, bool or reference carries it
+  inside the closure value itself: no environment block, so an escaping
+  closure (returned from a factory) no longer leaks one.
+- A two-field variant pattern (`L.Cons(v, rest)`) explains that variants
+  hold one field in v1 instead of "expected ')'".
 - `t.a[i] = v;` (one element of an array or Vec field, also through a
   `mut ref` parameter) parses and works; it was a parse error.
 - C backend: a tuple holding a Vec (`fn f() -> (Vec<i64>, OwnedStr)`)

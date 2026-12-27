@@ -375,7 +375,7 @@ fn main() -> i64 {
 | `i64_next_power_of_2(x: i64) -> i64` | smallest power of two `>= x` |
 | `i64_is_perfect_square(x: i64) -> bool` | true if `x` is a perfect square |
 | `i64_count_digits(x: i64) -> i64` | decimal digit count |
-| `i64_divisor_count(n: i64) -> i64` | how many divisors `n` has |
+| `i64_divisor_count(n: i64) -> i64` | how many divisors `n` has (0 for `n <= 0`; fast for any 64-bit `n`) |
 | `i64_divisor_sum(n: i64) -> i64` | sum of `n`'s divisors (including 1 and n) |
 | `i64_min_value()` / `i64_max_value()` | the `i64` range's endpoints |
 | `f64_max_finite()` | the largest finite `f64` |
@@ -414,6 +414,11 @@ fn main() -> i64 {
 | `f64_is_subnormal(x: f64) -> bool` | true if `x` is a subnormal ("denormal") float |
 | `f64_sign_bit(x: f64) -> bool` | the sign bit, even for `-0.0` (which `x < 0.0` misses) |
 | `f64_copysign(magnitude, sign: f64) -> f64` | `magnitude` with `sign`'s sign bit |
+
+A NaN's sign bit is not specified: it depends on the operation that made
+the NaN and can differ between backends, so `f64_sign_bit` and
+`f64_copysign` of a NaN are not portable. Test with `f64_is_nan` first.
+`print` and `f64_to_str` always show a NaN as `nan`.
 | `f64_next_up(x: f64) -> f64` / `f64_next_down(x: f64) -> f64` | the next representable `f64` above/below `x` (one ULP) |
 
 ---
@@ -542,7 +547,7 @@ fn main() -> i64 {
 | Builtin | Description |
 |---------|-------------|
 | `f64_safe_div(a, b, fallback: f64) -> f64` | `a/b`, or `fallback` if `b == 0.0` |
-| `i64_safe_div(a, b, fallback: i64) -> i64` | same, for integers |
+| `i64_safe_div(a, b, fallback: i64) -> i64` | same, for integers; `i64::MIN / -1` still traps (the quotient does not fit) |
 | `f64_safe_sqrt(x: f64) -> f64` | `sqrt(x)`, or `0.0` if `x < 0.0` |
 | `f64_safe_log(x, fallback: f64) -> f64` | `log(x)`, or `fallback` if `x <= 0.0` |
 

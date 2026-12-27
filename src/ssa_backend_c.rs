@@ -229,6 +229,9 @@ fn preamble(out: &mut String) {
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
+    // 2026-12-26: shared runtime helpers (Vec bundles from backend_c) report
+    // a failed allocation through intent_oom (message + exit 3).
+    out.push_str("static void intent_oom(void) __attribute__((noreturn, unused));\nstatic void intent_oom(void) { fprintf(stderr, \"out of memory\\n\"); fflush(stdout); exit(3); }\n/* NaN prints as nan whatever its sign bit (2026-12-27). */\nstatic inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n");
     out.push_str("#include <string.h>\n\n");
     out.push_str(crate::backend_c::PRINT_LOCK_C);
     out.push_str(&crate::backend_c::slice_typedefs());
@@ -2020,7 +2023,7 @@ fn emit_instr(
                     _ => format!("%{}lld", flags),
                 };
                 let cast = match aty {
-                    Type::F32 | Type::F64 => "(double)",
+                    Type::F32 | Type::F64 => "intent_fcanon",
                     Type::Str | Type::OwnedStr => "",
                     Type::U8 | Type::U16 | Type::U32 | Type::U64 => "(unsigned long long)",
                     _ => "(long long)",

@@ -3582,24 +3582,23 @@ fn emit_instr(
                     // instruction rejects float operands as
                     // "integer constant must have integer
                     // type").
-                    let op_name = if instr.ty.is_float() {
-                        "fsub"
+                    // 2026-12-26: float negation is `fneg` -- `fsub 0.0, x`
+                    // gives +0.0 for x = 0.0 (C's `-x` gives -0.0).
+                    if instr.ty.is_float() {
+                        out.push_str(&format!(
+                            "  %v_{} = fneg {} {}\n",
+                            instr.result.0,
+                            ty_str,
+                            operand_str(x)
+                        ));
                     } else {
-                        "sub"
-                    };
-                    let zero = if instr.ty.is_float() {
-                        "0.0"
-                    } else {
-                        "0"
-                    };
-                    out.push_str(&format!(
-                        "  %v_{} = {} {} {}, {}\n",
-                        instr.result.0,
-                        op_name,
-                        ty_str,
-                        zero,
-                        operand_str(x)
-                    ));
+                        out.push_str(&format!(
+                            "  %v_{} = sub {} 0, {}\n",
+                            instr.result.0,
+                            ty_str,
+                            operand_str(x)
+                        ));
+                    }
                 }
                 UnaryOp::Not => {
                     // Boolean negate via xor with 1.
@@ -3922,6 +3921,22 @@ fn emit_instr(
                     "  {} = getelementptr [{} x i8], [{} x i8]* @.str.{}, i64 0, i64 0\n",
                     fmt_ptr, bytes_len, bytes_len, n
                 ));
+                // 2026-12-27: a NaN prints as "nan" whatever its sign bit,
+                // like the tree backends (backend_llvm::llvm_canon_nan).
+                let arg_expr = if conv_ty == "double" {
+                    let r = instr.result.0;
+                    out.push_str(&format!(
+                        "  %v_{r}.nb = bitcast double {a} to i64\n  \
+                         %v_{r}.nm = and i64 %v_{r}.nb, 9223372036854775807\n  \
+                         %v_{r}.na = bitcast i64 %v_{r}.nm to double\n  \
+                         %v_{r}.nu = fcmp uno double {a}, 0.0\n  \
+                         %v_{r}.nc = select i1 %v_{r}.nu, double %v_{r}.na, double {a}\n",
+                        a = arg_expr
+                    ));
+                    format!("%v_{}.nc", r)
+                } else {
+                    arg_expr
+                };
                 out.push_str(&format!(
                     "  call i32 (i8*, ...) @printf(i8* {}, {} {})\n",
                     fmt_ptr, conv_ty, arg_expr

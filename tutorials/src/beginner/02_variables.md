@@ -163,18 +163,19 @@ spelled out at the call site.
 
 ## Bitwise operators
 
-Integer types support these bitwise operators. There's no unary
-`~` (bitwise-NOT) operator -- get the same result with `n ^ -1`
-(XOR against all-ones flips every bit, which *is* what a
-two's-complement bitwise-NOT does):
+Integer types support these bitwise operators, including unary `~`
+(bitwise NOT, which flips every bit of the value in its own type: `~`
+of a `u8` holding 0 is `255`, of an `i64` holding 0 is `-1`). `~` arrived on
+2026-12-26; older code writes `n ^ -1`, which only type-checks for
+signed types.
 
 | Operator | Meaning | Example |
 |---|---|---|
 | `&` | bitwise AND | `12 & 10` -> `8` |
 | `\|` | bitwise OR | `12 \| 10` -> `14` |
 | `^` | bitwise XOR | `12 ^ 10` -> `6` |
-| `^ -1` | bitwise NOT (complement) | `0 ^ -1` -> `-1` |
-| `<<` | left shift | `1 << 3` -> `8` |
+| `~` | bitwise NOT (complement) | `~5` -> `-6`; for `a: u8 = 15`, `~a` -> `240` |
+| `<<` | left shift (bits shifted off the top are dropped; a shift by the type's width or more traps) | `1 << 3` -> `8` |
 | `>>` | right shift | `16 >> 2` -> `4` |
 
 ```vani

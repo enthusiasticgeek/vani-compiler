@@ -94,6 +94,35 @@ This is float-only -- there's no integer equivalent (`1e3` as an
 writing the decimal form out longhand would be error-prone (counting
 zeros in `0.000000025` versus reading `2.5e-8`).
 
+## Character literals
+
+`'A'` is the number 65: a character literal is an integer literal holding
+the character's ASCII byte, so it can initialise any integer type it fits.
+The escapes `'\n'` (10), `'\t'` (9), `'\r'` (13), `'\0'` (0), `'\\'`
+(92), `'\''` (39) and `'"'` (34) work too. Only ASCII is accepted; for
+other characters use the byte values from a string with `str_byte_at`.
+
+```vani
+intent "character literals are numbers";
+
+fn main() -> i64 {
+  let c: u8 = 'A';
+  print c;              // 65
+  print 'z' as i64;     // 122
+  print '\n' as i64;    // 10
+  return 0;
+}
+```
+
+A loop label (`'outer: for ...`) is not a character literal: a label is
+never followed directly by a closing `'`.
+
+## Booleans as numbers
+
+`b as u8` (or any integer type) is `1` for `true` and `0` for `false`:
+`let ones: i64 = (a > 0) as i64 + (b > 0) as i64;` counts how many are
+positive.
+
 ## Try it yourself
 
 Write a small program that declares the same value four ways (decimal,

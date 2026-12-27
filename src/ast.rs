@@ -267,6 +267,19 @@ pub fn impls_for_iface(iface: &str) -> Vec<String> {
     IFACE_IMPLS_LIST.with(|cell| cell.borrow().get(iface).cloned().unwrap_or_default())
 }
 
+/// 2026-12-26: a closure whose only capture is one of these is "word env":
+/// the captured value travels inside the closure value's own 64-bit `env`
+/// field (packed by the constructor, unpacked by the trampoline), so no
+/// environment block is allocated at all -- nothing to free even when the
+/// closure escapes (`fn mk(k: i64) -> Closure(..) { .. return f; }`).
+pub(crate) fn closure_env_word(t: &Type) -> bool {
+    matches!(
+        t,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+            | Type::Bool | Type::F32 | Type::F64 | Type::Str | Type::Ref(_) | Type::RefMut(_)
+    )
+}
+
 thread_local! {
     /// Type names whose `implement Drop for T` declares
     /// `fn drop(self: mut ref T) -> i64` (epic C). The

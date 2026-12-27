@@ -11,6 +11,8 @@ pub struct Token {
 pub enum TokenKind {
     Ident(String),
     Int(i128),
+    /// `~` -- bitwise NOT (2026-12-26).
+    Tilde,
     Float(f64),
     Str(String),
     Fn,
@@ -6775,6 +6777,8 @@ impl<'a> Lexer<'a> {
                 b'|' if self.match_byte(b'|') => self.push(TokenKind::OrOr, start),
                 b'|' => self.push(TokenKind::Pipe, start),
                 b'^' => self.push(TokenKind::Caret, start),
+                // 2026-12-26: bitwise NOT.
+                b'~' => self.push(TokenKind::Tilde, start),
                 b'.' if self.match_byte(b'.') => self.push(TokenKind::DotDot, start),
                 b'.' => self.push(TokenKind::Dot, start),
                 // Closure #286: `#` for attribute syntax,
@@ -7437,6 +7441,35 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_label(&mut self, start: usize) -> Result<(), Diagnostic> {
+        // 2026-12-26: a character literal `'A'` / `'\n'` / `'\\'` / `'\''`
+        // is an integer literal (its byte value, ASCII only). A loop label
+        // `'outer` is never followed directly by a closing `'`.
+        let bytes = self.source.as_bytes();
+        let p = self.pos;
+        let char_lit = match (bytes.get(p), bytes.get(p + 1), bytes.get(p + 2)) {
+            (Some(b'\\'), Some(e), Some(b'\'')) => {
+                let v = match e {
+                    b'n' => Some(10),
+                    b't' => Some(9),
+                    b'r' => Some(13),
+                    b'0' => Some(0),
+                    b'\\' => Some(92),
+                    b'\'' => Some(39),
+                    b'"' => Some(34),
+                    _ => None,
+                };
+                v.map(|v| (v, 3))
+            }
+            (Some(c), Some(b'\''), _) if *c != b'\'' && *c < 0x80 && *c >= 0x20 => Some((*c as i128, 2)),
+            _ => None,
+        };
+        if let Some((value, len)) = char_lit {
+            for _ in 0..len {
+                self.advance();
+            }
+            self.push(TokenKind::Int(value), start);
+            return Ok(());
+        }
         let name_start = self.pos;
         if !matches!(self.peek(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')) {
             return Err(Diagnostic::new(

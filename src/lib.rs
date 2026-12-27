@@ -4014,11 +4014,17 @@ mod tests {
             enum Outcome { Ok(i64, i64), Err }
             fn main() -> i64 { return 0; }
         "#;
-        let errors = compile(source)
-            .expect_err("multi-payload variant should fail with WIP diagnostic");
+        // 2026-12-26: plain-value multi-field variants are supported
+        // (desugared to a hidden struct payload); an owned field still gates.
+        compile(source).expect("plain-value multi-field variant compiles");
+        let owned = r#"
+            enum L { Cons(i64, Box<L>), Nil }
+            fn main() -> i64 { return 0; }
+        "#;
+        let errors = compile(owned).expect_err("owned field in a multi-field variant still gates");
         assert!(
-            errors.iter().any(|e| e.message.contains("T1.3 phase 2b")),
-            "expected T1.3-phase-2b diagnostic, got: {:?}",
+            errors.iter().any(|e| e.message.contains("multi-field variant")),
+            "expected the multi-field diagnostic, got: {:?}",
             errors
         );
     }
@@ -6707,18 +6713,12 @@ mod tests {
 
     #[test]
     fn cast_bool_to_int_rejected() {
-        // bool ↔ int casts are rejected — different semantic
-        // domains. Forces explicit if/else conversion.
+        // (name kept) bool -> int casts were rejected before 2026-12-26.
         let source = r#"
             fn main() -> i64 { let b: bool = true; return b as i64; }
         "#;
-        let errors = compile(source)
-            .expect_err("bool→int cast is rejected");
-        assert!(
-            errors.iter().any(|e| e.message.contains("cannot cast bool")),
-            "expected bool-cast diagnostic, got: {:?}",
-            errors
-        );
+        // 2026-12-26: `b as <int>` is 1 / 0 (lowered as an if-expression).
+        compile(source).expect("bool -> int cast is allowed");
     }
 
     #[test]
@@ -14500,14 +14500,9 @@ mod tests {
             }
         "#;
 
-        let errors = compile(source).expect_err("redefining 'vec' should fail");
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.message.contains("built-in name")),
-            "expected built-in-name diagnostic, got: {:?}",
-            errors
-        );
+        // 2026-12-26: a user function may shadow a built-in name (it is
+        // renamed `__user_<name>` and plain calls are pointed at it).
+        compile(source).expect("a user fn may reuse a built-in's name");
     }
 
     #[test]
@@ -26223,11 +26218,11 @@ fn main() -> i64 {
         "#;
         let ll = compile_to_llvm(source).expect("LLVM");
         assert!(
-            ll.contains("define i64 @intent_i64_pow_mod(i64 %a, i64 %b, i64 %m)"),
+            ll.contains("define i64 @fn___vani_i64_pow_mod("),
             "LLVM must define the @intent_i64_pow_mod helper"
         );
         assert!(
-            ll.contains("call i64 @intent_i64_pow_mod(i64"),
+            ll.contains("call i64 @fn___vani_i64_pow_mod("),
             "LLVM must call the @intent_i64_pow_mod helper"
         );
     }
@@ -26256,11 +26251,11 @@ fn main() -> i64 {
         "#;
         let ll = compile_to_llvm(source).expect("LLVM");
         assert!(
-            ll.contains("define i64 @intent_i64_log10_ceil(i64 %n)"),
+            ll.contains("define i64 @fn___vani_i64_log10_ceil("),
             "LLVM must define the @intent_i64_log10_ceil helper"
         );
         assert!(
-            ll.contains("call i64 @intent_i64_log10_ceil(i64"),
+            ll.contains("call i64 @fn___vani_i64_log10_ceil("),
             "LLVM must call the @intent_i64_log10_ceil helper"
         );
     }
@@ -26289,11 +26284,11 @@ fn main() -> i64 {
         "#;
         let ll = compile_to_llvm(source).expect("LLVM");
         assert!(
-            ll.contains("define i64 @intent_i64_log10_floor(i64 %n)"),
+            ll.contains("define i64 @fn___vani_i64_log10_floor("),
             "LLVM must define the @intent_i64_log10_floor helper"
         );
         assert!(
-            ll.contains("call i64 @intent_i64_log10_floor(i64"),
+            ll.contains("call i64 @fn___vani_i64_log10_floor("),
             "LLVM must call the @intent_i64_log10_floor helper"
         );
     }
@@ -26649,11 +26644,11 @@ fn main() -> i64 {
         "#;
         let ll = compile_to_llvm(source).expect("isqrt LLVM");
         assert!(
-            ll.contains("define i64 @intent_i64_isqrt(i64 %n)"),
+            ll.contains("define i64 @fn___vani_i64_isqrt("),
             "LLVM must define the @intent_i64_isqrt helper"
         );
         assert!(
-            ll.contains("call i64 @intent_i64_isqrt(i64"),
+            ll.contains("call i64 @fn___vani_i64_isqrt("),
             "LLVM must call the @intent_i64_isqrt helper"
         );
     }
@@ -26687,15 +26682,12 @@ fn main() -> i64 {
             }
         "#;
         let ll = compile_to_llvm(source).expect("min/max LLVM");
+        // 2026-12-27: f64_min / f64_max come from the vāṇī math prelude
+        // (one definition for both backends: NaN ignored, -0 < +0).
         assert!(
-            ll.contains("declare double @llvm.minnum.f64(double, double)")
-                && ll.contains("declare double @llvm.maxnum.f64(double, double)"),
-            "LLVM preamble must declare IEEE-754 min/max intrinsics"
-        );
-        assert!(
-            ll.contains("call double @llvm.minnum.f64(double")
-                && ll.contains("call double @llvm.maxnum.f64(double"),
-            "LLVM output must call both intrinsics"
+            ll.contains("define double @fn___vani_f64_min(")
+                && ll.contains("define double @fn___vani_f64_max("),
+            "LLVM output must define both prelude helpers"
         );
     }
 
@@ -27760,14 +27752,15 @@ fn main() -> i64 {
             }
         "#;
         let c = compile_to_c(source).expect("f64 rounding C");
-        assert!(c.contains("llround(") && c.contains("(int64_t)"),
-            "C output must call llround + truncating cast");
+        // 2026-12-27: both come from the vāṇī math prelude and convert with
+        // a checked `as i64` (out of range or NaN traps; was UB).
+        assert!(c.contains("fn___vani_f64_round(") && c.contains("fn___vani_f64_trunc_to_i64("),
+            "C output must call the prelude helpers");
         let ll = compile_to_llvm(source).expect("f64 rounding LLVM");
         assert!(
-            ll.contains("declare i64 @llround(double)")
-                && ll.contains("call i64 @llround(double")
-                && ll.contains("fptosi double"),
-            "LLVM output must declare+call @llround and use fptosi for trunc"
+            ll.contains("define i64 @fn___vani_f64_round(")
+                && ll.contains("define i64 @fn___vani_f64_trunc_to_i64("),
+            "LLVM output must define the prelude helpers"
         );
     }
 

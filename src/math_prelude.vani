@@ -1,0 +1,377 @@
+// vāṇī integer math built-ins written in vāṇī (2026-12-26).
+//
+// The C and LLVM backends each had a hand-written copy of these, and the
+// edge-value audit (tools/combo_fuzz/builtin_audit.py) found them wrong at
+// the top of the i64 range: i64_isqrt(MAX) was negative, i64_cube_root(MIN)
+// was 0, i64_log10_ceil(MAX) and the divisor / prime helpers looped
+// forever (`i * i <= n` overflows near 2^63), i64_pow_mod was wrong for a
+// modulus above 2^32 on LLVM, and the copies disagreed. This one copy is
+// compiled into a program that uses any of them (calls are pointed at the
+// `__vani_` names), with vāṇī's checked arithmetic: a result that does not
+// fit i64 traps instead of wrapping. Sentinels for zero / negative inputs
+// are the documented ones the backends already returned.
+
+// (a * b) % m for 0 <= a, b < m, computed in u64 by doubling: no product
+// ever exceeds 2 * m < 2^64.
+fn __vani_mulmod(a: u64, b: u64, m: u64) -> u64 {
+  let r: u64 = 0;
+  let x: u64 = a % m;
+  let y: u64 = b;
+  while y > 0 {
+    if (y & 1) == 1 {
+      r = r + x;
+      if r >= m { r = r - m; }
+    }
+    x = x + x;
+    if x >= m { x = x - m; }
+    y = y >> 1;
+  }
+  return r;
+}
+
+fn __vani_powmod_u(b: u64, e: u64, m: u64) -> u64 {
+  let r: u64 = 1 % m;
+  let x: u64 = b % m;
+  let k: u64 = e;
+  while k > 0 {
+    if (k & 1) == 1 { r = __vani_mulmod(r, x, m); }
+    x = __vani_mulmod(x, x, m);
+    k = k >> 1;
+  }
+  return r;
+}
+
+fn __vani_i64_pow_mod(base: i64, exp: i64, m: i64) -> i64 {
+  if m <= 1 || exp < 0 { return 0; }
+  let b: i64 = base % m;
+  if b < 0 { b = b + m; }
+  return __vani_powmod_u(b as u64, exp as u64, m as u64) as i64;
+}
+
+// Deterministic Miller-Rabin for every 64-bit value (bases 2..37).
+fn __vani_i64_is_prime(n: i64) -> bool {
+  if n < 2 { return false; }
+  let small: [i64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+  for i from 0 to 12 {
+    if n == small[i] { return true; }
+    if n % small[i] == 0 { return false; }
+  }
+  let m: u64 = n as u64;
+  let d: u64 = m - 1;
+  let s: i64 = 0;
+  while (d & 1) == 0 { d = d >> 1; s = s + 1; }
+  for i from 0 to 12 {
+    let x: u64 = __vani_powmod_u(small[i] as u64, d, m);
+    if x != 1 && x != m - 1 {
+      let composite: bool = true;
+      let r: i64 = 1;
+      while r < s {
+        x = __vani_mulmod(x, x, m);
+        if x == m - 1 { composite = false; r = s; } else { r = r + 1; }
+      }
+      if composite { return false; }
+    }
+  }
+  return true;
+}
+
+// Smallest prime >= n (2 for n <= 2). Traps past the largest 64-bit prime.
+fn __vani_i64_next_prime(n: i64) -> i64 {
+  if n <= 2 { return 2; }
+  let c: i64 = n;
+  if c % 2 == 0 { c = c + 1; }
+  while !__vani_i64_is_prime(c) { c = c + 2; }
+  return c;
+}
+
+// Largest prime <= n (0 for n < 2).
+fn __vani_i64_prev_prime(n: i64) -> i64 {
+  if n < 2 { return 0; }
+  if n == 2 { return 2; }
+  let c: i64 = n;
+  if c % 2 == 0 { c = c - 1; }
+  while !__vani_i64_is_prime(c) { c = c - 2; }
+  return c;
+}
+
+// floor(sqrt(n)) by binary search; `mid <= n / mid` cannot overflow.
+fn __vani_i64_isqrt(n: i64) -> i64 {
+  if n < 0 { return 0; }
+  if n < 2 { return n; }
+  let lo: i64 = 1;
+  let hi: i64 = 3037000499;
+  if hi > n { hi = n; }
+  while lo < hi {
+    let mid: i64 = lo + (hi - lo + 1) / 2;
+    if mid <= n / mid { lo = mid; } else { hi = mid - 1; }
+  }
+  return lo;
+}
+
+fn __vani_i64_isqrt_ceil(n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  let r: i64 = __vani_i64_isqrt(n);
+  if r * r == n { return r; }
+  return r + 1;
+}
+
+fn __vani_i64_is_perfect_square(n: i64) -> bool {
+  if n < 0 { return false; }
+  let r: i64 = __vani_i64_isqrt(n);
+  return r * r == n;
+}
+
+// Integer cube root, truncated toward zero (i64::MIN -> -2097152).
+fn __vani_i64_cube_root(n: i64) -> i64 {
+  let neg: bool = n < 0;
+  let m: u64 = if neg { ((0 - (n + 1)) as u64) + 1 } else { n as u64 };
+  let lo: u64 = 0;
+  let hi: u64 = 2097152;
+  while lo < hi {
+    let mid: u64 = lo + (hi - lo + 1) / 2;
+    if mid * mid * mid <= m { lo = mid; } else { hi = mid - 1; }
+  }
+  if neg { return 0 - (lo as i64); }
+  return lo as i64;
+}
+
+fn __vani_digits_u(x: u64) -> i64 {
+  let c: i64 = 1;
+  let v: u64 = x;
+  while v >= 10 { v = v / 10; c = c + 1; }
+  return c;
+}
+
+// floor(log10 n); 0 for n <= 0.
+fn __vani_i64_log10_floor(n: i64) -> i64 {
+  if n <= 0 { return 0; }
+  return __vani_digits_u(n as u64) - 1;
+}
+
+// ceil(log10 n) = digit count of n - 1; 0 for n <= 1.
+fn __vani_i64_log10_ceil(n: i64) -> i64 {
+  if n <= 1 { return 0; }
+  return __vani_digits_u((n - 1) as u64);
+}
+
+// Divisor count / sum, totient, radical share one factorizer: trial
+// division by p <= 1000, then Miller-Rabin + Pollard rho on what is left,
+// so a value with two large prime factors (9223372036854775806 =
+// 2*3*715827883*2147483647) takes milliseconds instead of the ~10^9
+// steps plain trial division needs. 0 for n <= 0; a result that does not
+// fit i64 traps (divisor_sum only: the others never exceed n).
+
+fn __vani_gcd_u(a: u64, b: u64) -> u64 {
+  let x: u64 = a;
+  let y: u64 = b;
+  while y != 0 { let t: u64 = x % y; x = y; y = t; }
+  return x;
+}
+
+// A nontrivial factor of an odd composite n < 2^63 (Pollard rho, Floyd).
+fn __vani_rho(n: u64) -> u64 {
+  if n % 2 == 0 { return 2; }
+  let c: u64 = 1;
+  let found: u64 = 0;
+  while found == 0 {
+    let x: u64 = 2;
+    let y: u64 = 2;
+    let d: u64 = 1;
+    while d == 1 {
+      x = (__vani_mulmod(x, x, n) + c) % n;
+      y = (__vani_mulmod(y, y, n) + c) % n;
+      y = (__vani_mulmod(y, y, n) + c) % n;
+      let diff: u64 = if x > y { x - y } else { y - x };
+      d = __vani_gcd_u(diff, n);
+    }
+    if d != n { found = d; } else { c = c + 1; }
+  }
+  return found;
+}
+
+// which: 0 divisor count, 1 divisor sum, 2 totient, 3 radical.
+fn __vani_arith(n: i64, which: i64) -> i64 {
+  if n <= 0 { return 0; }
+  let ps: [u64; 64] = [0; 64];
+  let es: [i64; 64] = [0; 64];
+  let k: i64 = 0;
+  let m: u64 = n as u64;
+  let p: u64 = 2;
+  while p <= 1000 && p <= m / p {
+    if m % p == 0 {
+      let e: i64 = 0;
+      while m % p == 0 { m = m / p; e = e + 1; }
+      ps[k] = p; es[k] = e; k = k + 1;
+    }
+    if p == 2 { p = 3; } else { p = p + 2; }
+  }
+  let st: [u64; 64] = [0; 64];
+  let sp: i64 = 0;
+  if m > 1 { st[0] = m; sp = 1; }
+  while sp > 0 {
+    sp = sp - 1;
+    let v: u64 = st[sp];
+    if v > 1 {
+      if __vani_i64_is_prime(v as i64) {
+        let j: i64 = 0;
+        let placed: bool = false;
+        while j < k {
+          if ps[j] == v { es[j] = es[j] + 1; placed = true; j = k; } else { j = j + 1; }
+        }
+        if !placed { ps[k] = v; es[k] = 1; k = k + 1; }
+      } else {
+        let d: u64 = __vani_rho(v);
+        st[sp] = d;
+        st[sp + 1] = v / d;
+        sp = sp + 2;
+      }
+    }
+  }
+  let r: i64 = 1;
+  if which == 2 { r = n; }
+  for i from 0 to k {
+    let q: i64 = ps[i] as i64;
+    if which == 0 { r = r * (es[i] + 1); }
+    if which == 1 {
+      let term: i64 = 1;
+      let pk: i64 = 1;
+      for t from 0 to es[i] { pk = pk * q; term = term + pk; }
+      r = r * term;
+    }
+    if which == 2 { r = r / q * (q - 1); }
+    if which == 3 { r = r * q; }
+  }
+  return r;
+}
+
+fn __vani_i64_divisor_count(n: i64) -> i64 { return __vani_arith(n, 0); }
+fn __vani_i64_divisor_sum(n: i64) -> i64 { return __vani_arith(n, 1); }
+fn __vani_i64_totient(n: i64) -> i64 { return __vani_arith(n, 2); }
+fn __vani_i64_radical(n: i64) -> i64 { return __vani_arith(n, 3); }
+
+// x with a*x == 1 (mod m), in [0, m); 0 when m <= 1 or no inverse exists.
+fn __vani_i64_mod_inverse(a: i64, m: i64) -> i64 {
+  if m <= 1 { return 0; }
+  let g: i64 = m;
+  let x: i64 = 0;
+  let og: i64 = a % m;
+  if og < 0 { og = og + m; }
+  let ox: i64 = 1;
+  while og != 0 {
+    let q: i64 = g / og;
+    let t: i64 = g - q * og;
+    g = og;
+    og = t;
+    t = x - q * ox;
+    x = ox;
+    ox = t;
+  }
+  if g != 1 { return 0; }
+  if x < 0 { x = x + m; }
+  return x;
+}
+
+// gcd(|a|, |b|) computed in u64 so i64::MIN works; traps only when the
+// answer itself (2^63) does not fit.
+fn __vani_i64_gcd(a: i64, b: i64) -> i64 {
+  let x: u64 = if a < 0 { ((0 - (a + 1)) as u64) + 1 } else { a as u64 };
+  let y: u64 = if b < 0 { ((0 - (b + 1)) as u64) + 1 } else { b as u64 };
+  while y != 0 { let t: u64 = x % y; x = y; y = t; }
+  // 2^63 (gcd of MIN with 0 or MIN) does not fit: MAX + 1 traps.
+  if x > (9223372036854775807 as u64) { return ((x - 1) as i64) + 1; }
+  return x as i64;
+}
+
+// a / b truncated, or `fallback` when b == 0; i64::MIN / -1 traps.
+fn __vani_i64_safe_div(a: i64, b: i64, fallback: i64) -> i64 {
+  if b == 0 { return fallback; }
+  return a / b;
+}
+
+// ---- f64 helpers (2026-12-27) ----
+// The C and LLVM copies disagreed (builtin_audit.py): f64_min(0.0, -0.0)
+// was 0 on LLVM and -0 on C; f64_clamp with lo > hi returned hi on LLVM
+// and lo on C; f64_chebyshev dropped a NaN argument on LLVM;
+// f64_harmonic_mean overflowed to inf on C for (1e308, 0.5) (the answer
+// is ~1); f64_quadratic_root returned 0 on LLVM where C returned NaN;
+// f64_pow_int looped |k| times (f64_pow_int(x, i64::MAX) never ended);
+// f64_round / f64_trunc_to_i64 of 1e308 or NaN were undefined (C cast,
+// LLVM fptosi poison) and now trap like `x as i64`.
+
+// IEEE minNum: a NaN argument is ignored; -0.0 counts as below +0.0.
+fn __vani_f64_min(a: f64, b: f64) -> f64 {
+  if a != a { return b; }
+  if b != b { return a; }
+  if a < b { return a; }
+  if b < a { return b; }
+  if f64_sign_bit(a) { return a; }
+  return b;
+}
+
+fn __vani_f64_max(a: f64, b: f64) -> f64 {
+  if a != a { return b; }
+  if b != b { return a; }
+  if a > b { return a; }
+  if b > a { return b; }
+  if f64_sign_bit(a) { return b; }
+  return a;
+}
+
+fn __vani_f64_min_3(a: f64, b: f64, c: f64) -> f64 { return __vani_f64_min(__vani_f64_min(a, b), c); }
+fn __vani_f64_max_3(a: f64, b: f64, c: f64) -> f64 { return __vani_f64_max(__vani_f64_max(a, b), c); }
+
+// x below lo -> lo, above hi -> hi (lo wins when lo > hi); NaN x stays NaN.
+fn __vani_f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+  if x < lo { return lo; }
+  if x > hi { return hi; }
+  return x;
+}
+
+// max(|a|, |b|); NaN if either is NaN.
+fn __vani_f64_chebyshev(a: f64, b: f64) -> f64 {
+  let x: f64 = abs(a);
+  let y: f64 = abs(b);
+  if x != x || y != y { return x + y; }
+  if x > y { return x; }
+  return y;
+}
+
+// 2ab / (a + b) without overflowing in 2ab or a + b; 0 when a + b == 0.
+fn __vani_f64_harmonic_mean(a: f64, b: f64) -> f64 {
+  let s: f64 = a / 2.0 + b / 2.0;
+  if s == 0.0 { return 0.0; }
+  return a * (b / s);
+}
+
+// (-b + sqrt(b^2 - 4ac)) / 2a; NaN when a == 0 or the discriminant < 0.
+fn __vani_f64_quadratic_root(a: f64, b: f64, c: f64) -> f64 {
+  let disc: f64 = b * b - 4.0 * a * c;
+  if a == 0.0 || disc < 0.0 { return f64_nan(); }
+  return (0.0 - b + sqrt(disc)) / (2.0 * a);
+}
+
+// base^k by squaring (64 steps at most); k < 0 -> 1 / base^|k|.
+fn __vani_f64_pow_int(base: f64, k: i64) -> f64 {
+  let n: u64 = if k < 0 { ((0 - (k + 1)) as u64) + 1 } else { k as u64 };
+  let r: f64 = 1.0;
+  let x: f64 = base;
+  while n > 0 {
+    if (n & 1) == 1 { r = r * x; }
+    x = x * x;
+    n = n >> 1;
+  }
+  if k < 0 { return 1.0 / r; }
+  return r;
+}
+
+// Truncate toward zero; traps when x is NaN or outside i64 (as `x as i64`).
+fn __vani_f64_trunc_to_i64(x: f64) -> i64 { return x as i64; }
+
+// Round half away from zero; traps like f64_trunc_to_i64.
+fn __vani_f64_round(x: f64) -> i64 {
+  let t: i64 = x as i64;
+  let frac: f64 = x - (t as f64);
+  if frac >= 0.5 { return t + 1; }
+  if frac <= 0.0 - 0.5 { return t - 1; }
+  return t;
+}

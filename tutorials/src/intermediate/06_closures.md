@@ -119,6 +119,26 @@ max = 5
 - **Statement-style body only**: `fn(x) -> i64 { return x + x; }`,
   not `fn(x) => x + x`. The expression-body sugar is deferred.
 
+### Passing a closure straight to a function
+
+A capturing closure can be written right in the call; it does not need
+a `let` first:
+
+```vani
+fn apply(f: Closure(i64) -> i64, x: i64) -> i64 { return f(x); }
+
+fn main() -> i64 {
+  let k: i64 = 10;
+  print apply(fn(x: i64) -> i64 { return x + k; }, 5);   // 15
+  return 0;
+}
+```
+
+(Before 2026-12-26 this failed with "unknown variable 'k'" unless the
+closure was bound with `let` first.) The built-in Vec helpers
+(`vec_map`, `vec_filter`, ...) still take plain functions only, not
+capturing closures.
+
 ### Calling an owning-capture closure twice
 
 <img class="manas" src="../images/mascot/manas_mascot_error.png" title="this code does not compile!"/>

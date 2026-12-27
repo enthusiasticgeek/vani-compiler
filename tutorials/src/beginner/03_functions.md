@@ -97,6 +97,11 @@ hello from a helper
   See `bounded_score` in `examples/language/english/basics.vani`
   for a contract-style example, and Sec.9 for the SMT-friendly form
   with a `requires` clause.
+- **Your names win over built-in ones.** vāṇī has many built-in
+  functions (`find`, `count`, `insert`, `reverse`, ...). If you define a
+  function with one of those names, your plain calls `find(..)` go to
+  yours. Method syntax (`v.find(x)`) still reaches the built-in. (Before
+  2026-12-26 such a definition was rejected.)
 
 ## Challenge
 

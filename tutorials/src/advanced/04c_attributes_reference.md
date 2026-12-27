@@ -348,7 +348,7 @@ undefined reference):
 
 | Builtin | Needs |
 |---|---|
-| `copy_within`, `str_copy_to` | `memmove` (overlap-safe). On 32-bit ARM, LLVM may also emit `__aeabi_memmove`, `__aeabi_memmove4`, `__aeabi_memmove8`. |
+| `copy_within`, `str_copy_to` | `memmove` (overlap-safe). Since 2026-12-26 a freestanding build (`INTENT_TARGET_EMBEDDED=1`) that does not define it gets a simple built-in byte-copy version, so defining your own is optional -- do it when you want a faster word-at-a-time copy. On 32-bit ARM, LLVM may also emit `__aeabi_memmove`, `__aeabi_memmove4`, `__aeabi_memmove8` for its own block copies; those still come from your runtime. |
 | `str_byte_at`, `str_copy_to`, `str_len_bytes` | nothing extra: they use the compiler's own internal `strlen` |
 
 DhruvaOS defines these in `kernel/core/runtime.vani`.

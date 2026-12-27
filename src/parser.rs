@@ -4433,7 +4433,16 @@ impl Parser {
         if self.check(|k| matches!(k, TokenKind::LParen)) {
             self.bump();
             let binding_tok = self.expect_ident()?;
-            let binding = ident_text(binding_tok);
+            let mut binding = ident_text(binding_tok);
+            // 2026-12-26: multi-field variant (`if let Sh.Re(w, h) = s`), see
+            // the match-pattern parser.
+            if self.check(|k| matches!(k, TokenKind::Comma)) {
+                let mut names = vec![binding.clone()];
+                while self.match_token(|k| matches!(k, TokenKind::Comma)).is_some() {
+                    names.push(ident_text(self.expect_ident()?));
+                }
+                binding = format!("__intent_mp:{}", names.join(","));
+            }
             let close = self.expect_keyword("')' (pattern binding close)", |k| matches!(k, TokenKind::RParen))?;
             pat_span = pat_start.merge(close.span);
             Ok((Pattern::VariantWithBinding { enum_name: first_text, variant, binding }, pat_span))
@@ -5550,6 +5559,17 @@ impl Parser {
                         self.bump();
                         let binding_tok = self.expect_ident()?;
                         let binding = ident_text(binding_tok);
+                        // 2026-12-26: `V(a, b, ..)` for a multi-field variant.
+                        // Encoded as one binding `__intent_mp:a,b`; the
+                        // checker's `desugar_multi_payload` pass expands it.
+                        let mut binding = binding;
+                        if self.check(|k| matches!(k, TokenKind::Comma)) {
+                            let mut names = vec![binding.clone()];
+                            while self.match_token(|k| matches!(k, TokenKind::Comma)).is_some() {
+                                names.push(ident_text(self.expect_ident()?));
+                            }
+                            binding = format!("__intent_mp:{}", names.join(","));
+                        }
                         let close = self.expect_keyword("')' (variant payload binding close)", |k| matches!(k, TokenKind::RParen))?;
                         pat_span = pat_start.merge(close.span);
                         (Pattern::VariantWithBinding { enum_name: first_text, variant, binding }, pat_span)
@@ -5638,7 +5658,18 @@ impl Parser {
                             self.bump();
                             let binding_tok = self.expect_ident()?;
                             let binding = ident_text(binding_tok);
-                            let close = self.expect_keyword("')' (variant payload binding close)", |k| matches!(k, TokenKind::RParen))?;
+                            // 2026-12-26: `V(a, b, ..)` for a multi-field variant.
+                        // Encoded as one binding `__intent_mp:a,b`; the
+                        // checker's `desugar_multi_payload` pass expands it.
+                        let mut binding = binding;
+                        if self.check(|k| matches!(k, TokenKind::Comma)) {
+                            let mut names = vec![binding.clone()];
+                            while self.match_token(|k| matches!(k, TokenKind::Comma)).is_some() {
+                                names.push(ident_text(self.expect_ident()?));
+                            }
+                            binding = format!("__intent_mp:{}", names.join(","));
+                        }
+                        let close = self.expect_keyword("')' (variant payload binding close)", |k| matches!(k, TokenKind::RParen))?;
                             alt_pat_span = alt_start.merge(close.span);
                             (Pattern::VariantWithBinding { enum_name: first_text, variant, binding }, alt_pat_span)
                         } else {
@@ -5982,6 +6013,21 @@ impl Parser {
             return Ok(Expr {
                 kind: ExprKind::Ref {
                     inner: Box::new(inner),
+                },
+                span,
+            });
+        }
+        // 2026-12-26: `~x` -- bitwise NOT, lowered by the checker to
+        // `x ^ <all ones of x's type>` (works for unsigned types, where the
+        // old `x ^ -1` workaround did not type-check).
+        if let Some(token) = self.match_token(|kind| matches!(kind, TokenKind::Tilde)) {
+            let inner = self.parse_unary_expr()?;
+            let span = token.span.merge(inner.span);
+            return Ok(Expr {
+                kind: ExprKind::Call {
+                    name: "__intent_bitnot".to_string(),
+                    name_span: token.span,
+                    args: vec![inner],
                 },
                 span,
             });
