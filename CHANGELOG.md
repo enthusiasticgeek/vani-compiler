@@ -79,6 +79,9 @@
 
 ### Fixed
 
+- `str_reverse` reversed bytes, splitting multi-byte UTF-8 characters (`"aé"` came out as invalid text); it reverses by character now.
+- The manual's error-handling example used `try` on a `Result`, which is not implemented (only Option-shaped enums); it now shows the `match` forms and says so.
+
 - LLVM: two `for x in ..` loops (or a `for x` over a parameter `x`) in one function emitted `%x.addr` twice ("multiple definition of local value"); a loop variable or a `let` inside a `while` / `if` body stayed visible after the block, so `return x` could read the inner value.
 - LLVM: a field access through a `Box<Struct>` binding (e.g. `len(b.v)` on an `if let` payload) emitted an invalid GEP.
 - Moving an owned field out of an `if let` / `match` binding (`let w = b.name;`) freed it twice on the C backend (the matched value still owns it); it is now a compile error suggesting a copy.

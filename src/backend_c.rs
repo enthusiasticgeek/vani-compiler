@@ -10943,7 +10943,16 @@ pub(crate) fn emit_intent_str_reverse_c(out: &mut String) {
          \x20 size_t sl = s ? strlen(s) : 0;\n\
          \x20 char* out = (char*)malloc(sl + 1);\n\
          \x20 if (!out) intent_oom();\n\
-         \x20 for (size_t i = 0; i < sl; i++) out[i] = s[sl - 1 - i];\n\
+         \x20 /* reverse by UTF-8 character, not byte: byte reversal split\n\
+          *  multi-byte characters into invalid UTF-8 (2026-12-27) */\n\
+         \x20 size_t i = 0;\n\
+         \x20 while (i < sl) {\n\
+         \x20   unsigned char c = (unsigned char)s[i];\n\
+         \x20   size_t k = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;\n\
+         \x20   if (i + k > sl) k = sl - i;\n\
+         \x20   memcpy(out + (sl - i - k), s + i, k);\n\
+         \x20   i += k;\n\
+         \x20 }\n\
          \x20 out[sl] = 0;\n\
          \x20 return out;\n\
          }\n\n",

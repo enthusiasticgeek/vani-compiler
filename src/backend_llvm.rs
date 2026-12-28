@@ -27444,23 +27444,34 @@ pub(crate) fn emit_intent_str_reverse_definition(out: &mut String) {
     out.push_str("  %sr_sl = call i64 @intent_strlen64(i8* %s)\n");
     out.push_str("  %sr_alloc_n = add i64 %sr_sl, 1\n");
     out.push_str("  %sr_out = call i8* @malloc(i64 %sr_alloc_n)\n");
-    out.push_str("  %sr_i_p = alloca i64\n");
-    out.push_str("  store i64 0, i64* %sr_i_p\n");
+    // Reverse by UTF-8 character (a lead byte's sequence length), not by
+    // byte: byte reversal split multi-byte characters (2026-12-27).
+    out.push_str("  br label %srv_pre\n");
+    out.push_str("srv_pre:\n");
     out.push_str("  br label %srv_head\n");
     out.push_str("srv_head:\n");
-    out.push_str("  %sr_i = load i64, i64* %sr_i_p\n");
+    out.push_str("  %sr_i = phi i64 [ 0, %srv_pre ], [ %sr_i_next, %srv_body ]\n");
     out.push_str("  %sr_done = icmp uge i64 %sr_i, %sr_sl\n");
     out.push_str("  br i1 %sr_done, label %srv_fin, label %srv_body\n");
     out.push_str("srv_body:\n");
-    // src_idx = sl - 1 - i
-    out.push_str("  %sr_minus1 = sub i64 %sr_sl, 1\n");
-    out.push_str("  %sr_src_idx = sub i64 %sr_minus1, %sr_i\n");
-    out.push_str("  %sr_src_p = getelementptr i8, i8* %s, i64 %sr_src_idx\n");
+    out.push_str("  %sr_src_p = getelementptr i8, i8* %s, i64 %sr_i\n");
     out.push_str("  %sr_byte = load i8, i8* %sr_src_p\n");
-    out.push_str("  %sr_dst_p = getelementptr i8, i8* %sr_out, i64 %sr_i\n");
-    out.push_str("  store i8 %sr_byte, i8* %sr_dst_p\n");
-    out.push_str("  %sr_i_next = add i64 %sr_i, 1\n");
-    out.push_str("  store i64 %sr_i_next, i64* %sr_i_p\n");
+    out.push_str("  %sr_c = zext i8 %sr_byte to i32\n");
+    out.push_str("  %sr_a1 = icmp ult i32 %sr_c, 128\n");
+    out.push_str("  %sr_m2 = and i32 %sr_c, 224\n  %sr_a2 = icmp eq i32 %sr_m2, 192\n");
+    out.push_str("  %sr_m3 = and i32 %sr_c, 240\n  %sr_a3 = icmp eq i32 %sr_m3, 224\n");
+    out.push_str("  %sr_m4 = and i32 %sr_c, 248\n  %sr_a4 = icmp eq i32 %sr_m4, 240\n");
+    out.push_str("  %sr_k4 = select i1 %sr_a4, i64 4, i64 1\n");
+    out.push_str("  %sr_k3 = select i1 %sr_a3, i64 3, i64 %sr_k4\n");
+    out.push_str("  %sr_k2 = select i1 %sr_a2, i64 2, i64 %sr_k3\n");
+    out.push_str("  %sr_k1 = select i1 %sr_a1, i64 1, i64 %sr_k2\n");
+    out.push_str("  %sr_rem = sub i64 %sr_sl, %sr_i\n");
+    out.push_str("  %sr_over = icmp ugt i64 %sr_k1, %sr_rem\n");
+    out.push_str("  %sr_k = select i1 %sr_over, i64 %sr_rem, i64 %sr_k1\n");
+    out.push_str("  %sr_d0 = sub i64 %sr_rem, %sr_k\n");
+    out.push_str("  %sr_dst_p = getelementptr i8, i8* %sr_out, i64 %sr_d0\n");
+    out.push_str("  %_sr_cp = call i8* @memcpy(i8* %sr_dst_p, i8* %sr_src_p, i64 %sr_k)\n");
+    out.push_str("  %sr_i_next = add i64 %sr_i, %sr_k\n");
     out.push_str("  br label %srv_head\n");
     out.push_str("srv_fin:\n");
     out.push_str("  %sr_nul_p = getelementptr i8, i8* %sr_out, i64 %sr_sl\n");

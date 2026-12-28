@@ -57,6 +57,20 @@ Last updated: 2026-07-31
 
 ---
 
+## Language gaps found in the 2026-12-27 audit (planned next)
+
+- [ ] `try` / `?` on `Result<T, E>` (Err also carries a payload). Today only
+  Option-shaped enums desugar; Result needs `return Result.Err(e)` with
+  the payload forwarded, and the "only let/print between try and return"
+  restriction lifted (desugar to statement-level `if let` instead).
+- [ ] Recursive enums (`enum Tree { Leaf(i64), Node(Box<Tree>) }`): the
+  enum's own name is not yet a valid payload type, and `box()` of an enum
+  is rejected. Workaround today: arena indices.
+- [ ] Multi-field enum variants with owned fields (`Named(OwnedStr,
+  Vec<i64>)`): needs owned-field views through a `Box` (field-borrow and
+  field-assign through `Box<Struct>` are v1 errors). Workaround: one
+  `Box` of a struct as the payload.
+
 ## Medium (4–8 h each)
 
 - [x] **10. Condense `STATUS.md` / `TODO.md`** — Both are 500 KB+. Extract

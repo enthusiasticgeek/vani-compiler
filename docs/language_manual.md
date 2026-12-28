@@ -497,15 +497,24 @@ A string literal cannot span multiple lines.
 ```vani
 fn parse(s: Str) -> Result<i64, Str> { … }
 
-// try propagates Err upward
-let n: i64 = try parse("42");
-
-// explicit match
+// match as a statement (block arms) or as an expression
 match parse("x") {
     Result.Ok(v)  then { print v; }
     Result.Err(e) then { eprint e; }
 }
+let n: i64 = match parse("42") { Result.Ok(v) then v, Result.Err(e) then 0 };
+
+// try propagates the empty case upward -- Option-shaped enums only
+// for now (one payloaded + one payload-less variant):
+fn first_plus_one(xs: ref Vec<i64>) -> Option<i64> {
+    let v: i64 = try vec_first(xs);
+    return Option.Some(v + 1);
+}
 ```
+
+`try` on a `Result<T, E>` (whose `Err` also carries a payload) is not
+implemented yet; propagate an `Err` with a `match` as above. See the
+tutorial "Result and try primer".
 
 ---
 

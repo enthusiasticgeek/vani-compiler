@@ -17272,3 +17272,14 @@ fn float_printing_is_shortest_round_trip_on_both_backends() {
         assert_eq!(code, Some(0), "stderr: {err}");
     }
 }
+
+// 2026-12-27: str_reverse reversed bytes, splitting multi-byte UTF-8
+// characters into invalid text; it now reverses by character.
+#[test]
+fn str_reverse_keeps_utf8_characters_intact() {
+    let src = "fn main() -> i64 {\n  print str_reverse(\"abc\"), str_reverse(\"aé\"), str_reverse(\"x😀y\");\n  print str_reverse(str_reverse(\"héllo 😀\"));\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("str-reverse-utf8", src) {
+        assert_eq!(out, "cba éa y😀x\nhéllo 😀\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}
