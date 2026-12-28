@@ -994,6 +994,7 @@ fn check_impl(
     // in the next closure under Level 3).
     lambda_lift_program(&mut program);
     __prof_mark!("lambda_lift_program");
+    adapt_bool_sort_by_comparators(&mut program);
 
     // BUG-155 (2026-08-09): record, for every function, which local
     // variable (if any) its body returns directly as a bare `Var`
@@ -3631,10 +3632,106 @@ const MATH_PRELUDE_BUILTINS: &[&str] = &[
     "f64_round",
 ];
 
+/// `sort_by(mut ref xs, less)` with a `fn(T, T) -> bool` "less than"
+/// comparator: generate a three-way adapter
+/// `fn __sort_by_less_<f>(a: T, b: T) -> i64` (-1 / 1 / 0 from two calls
+/// of `less`) and point the call at it, so every backend keeps its one
+/// `fn(T, T) -> i64` sort helper. A bool comparator used to be rejected
+/// ("must be `fn(i64, i64) -> i64`"), the most common comparator shape in
+/// other languages (2026-12-27). Runs after lambda lifting, so an inline
+/// `fn(a: i64, b: i64) -> bool { ... }` is covered too.
+fn adapt_bool_sort_by_comparators(program: &mut Program) {
+    let less: std::collections::HashMap<String, Type> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            f.type_params.is_empty()
+                && f.params.len() == 2
+                && f.params[0].ty == f.params[1].ty
+                && f.return_type == Type::Bool
+                && !f.name.contains("::")
+        })
+        .map(|f| (f.name.clone(), f.params[0].ty.clone()))
+        .collect();
+    if less.is_empty() {
+        return;
+    }
+    let mut wanted: std::collections::BTreeMap<String, Type> = std::collections::BTreeMap::new();
+    // Rewrite one body. An inline `fn(a, b) -> bool { .. }` argument is
+    // hoisted to `let __intent_lam_N = __anon_fn_M;` before this pass, so
+    // follow local `let x = <bool fn>` aliases too.
+    let mut rewrite = |body: &mut Vec<crate::ast::Stmt>, wanted: &mut std::collections::BTreeMap<String, Type>| {
+        let mut alias: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        {
+            let mut fe = |_e: &mut crate::ast::Expr| {};
+            let mut fs = |st: &mut crate::ast::Stmt| {
+                if let crate::ast::Stmt::Let { name, expr, .. } = st {
+                    if let ExprKind::Var(t) = &expr.kind {
+                        if less.contains_key(t.as_str()) {
+                            alias.insert(name.clone(), t.clone());
+                        }
+                    }
+                }
+            };
+            walk_body_mut(body, &mut fe, &mut fs);
+        }
+        let mut fe = |e: &mut crate::ast::Expr| {
+            if let ExprKind::Call { name, args, .. } = &mut e.kind {
+                if name == "sort_by" && args.len() == 2 {
+                    if let ExprKind::Var(f) = &mut args[1].kind {
+                        let target = alias.get(f.as_str()).cloned().unwrap_or_else(|| f.clone());
+                        if let Some(t) = less.get(target.as_str()) {
+                            wanted.insert(target.clone(), t.clone());
+                            *f = format!("__sort_by_less_{}", target);
+                        }
+                    }
+                }
+            }
+        };
+        let mut fs = |_s: &mut crate::ast::Stmt| {};
+        walk_body_mut(body, &mut fe, &mut fs);
+    };
+    for f in program.functions.iter_mut() {
+        rewrite(&mut f.body, &mut wanted);
+    }
+    for mb in program.methods_blocks.iter_mut() {
+        for m in mb.methods.iter_mut() {
+            rewrite(&mut m.body, &mut wanted);
+        }
+    }
+    for im in program.impls.iter_mut() {
+        for m in im.methods.iter_mut() {
+            rewrite(&mut m.body, &mut wanted);
+        }
+    }
+    for (f, t) in wanted {
+        let src = format!(
+            "fn __sort_by_less_{f}(a: {t}, b: {t}) -> i64 {{ if {f}(a, b) {{ return -1; }} if {f}(b, a) {{ return 1; }} return 0; }}\n",
+            f = f,
+            t = t
+        );
+        let tokens = crate::lexer::lex(&src)
+            .unwrap_or_else(|e| panic!("sort_by adapter does not lex: {:?}", e));
+        let (adapter, diags) = crate::parser::parse(tokens);
+        assert!(diags.is_empty(), "sort_by adapter does not parse: {:?} ({})", diags, src);
+        program.functions.extend(adapter.functions);
+    }
+}
+
 fn inject_math_prelude(program: &mut Program) {
     let mut used = false;
+    // vec_map / vec_filter / vec_fold may be routed to the closure-taking
+    // prelude helpers at check time (when the argument is a capturing
+    // closure), so include those helpers whenever the HOFs appear.
+    let mut uses_closure_hof = false;
     {
         let mut fe = |e: &mut crate::ast::Expr| {
+            if let ExprKind::Call { name, .. } = &e.kind {
+                if matches!(name.as_str(), "vec_map" | "vec_filter" | "vec_fold") {
+                    uses_closure_hof = true;
+                    used = true;
+                }
+            }
             if let ExprKind::Call { name, .. } = &mut e.kind {
                 // (a user fn with a built-in's name was already renamed to
                 // `__user_<name>`, so a bare name here is the built-in)
@@ -3685,6 +3782,13 @@ fn inject_math_prelude(program: &mut Program) {
         walk_body_mut(body, &mut fe, &mut fs);
     };
     let mut work: Vec<String> = Vec::new();
+    if uses_closure_hof {
+        for h in ["vec_map", "vec_filter", "vec_fold"] {
+            for t in ["i64", "f64"] {
+                work.push(format!("__vani_{}_c_{}", h, t));
+            }
+        }
+    }
     for f in program.functions.iter_mut() {
         calls(&mut f.body, &mut work);
     }
@@ -3841,6 +3945,17 @@ fn hoist_match_temporaries(body: &mut Vec<crate::ast::Stmt>) {
     for mut stmt in old {
         let mut pre: Vec<Stmt> = Vec::new();
         match &mut stmt {
+            // `return fn(..) { .. captures .. };` -- a capturing lambda
+            // returned directly was typed as a plain fn (captures
+            // unresolved); bind it to a hidden `let` first like an
+            // argument, which is the form that already lifts (2026-12-27).
+            Stmt::Return { expr, .. } if matches!(expr.kind, ExprKind::AnonFn { .. }) => {
+                let n = MATCH_SCRUTINEE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let name = format!("__intent_lam_{}", n);
+                let span = expr.span;
+                let lam = std::mem::replace(expr, Expr { kind: ExprKind::Var(name.clone()), span });
+                pre.push(Stmt::Let { name, annotation: None, expr: lam, span });
+            }
             Stmt::Let { expr, .. } | Stmt::Return { expr, .. } | Stmt::Assign { expr, .. } => {
                 hoist_lambdas(expr, &mut pre);
                 hoist_value(expr, &mut pre)
@@ -32039,6 +32154,47 @@ fn check_vec_map_fold_builtin(
         _ => element_type.clone(),
     };
     let mut typed_args = vec![xs.expr];
+    // A capturing closure (`Closure(..)`, not a plain `fn(..)`): the
+    // runtime helpers take a fn pointer, so call the prelude version that
+    // takes a closure (`__vani_vec_map_c_i64`, ...). It used to be
+    // rejected ("mapper must be `fn(i64) -> i64`", 2026-12-27).
+    let closure_shape: Option<(Vec<Type>, Type)> = match name {
+        "vec_map" => Some((vec![element_type.clone()], element_type.clone())),
+        "vec_filter" => Some((vec![element_type.clone()], Type::Bool)),
+        "vec_fold" => Some((vec![element_type.clone(), element_type.clone()], element_type.clone())),
+        _ => None,
+    };
+    let f_idx = if name == "vec_fold" { 2 } else { 1 };
+    if let Some((want_params, want_ret)) = &closure_shape {
+        if args.len() > f_idx {
+            // Probe the argument's type on a scratch copy of the
+            // environment (no moves, no diagnostics), then check it for
+            // real only on the path that uses it.
+            let probe = check_expr(&args[f_idx], &mut env.clone(), signatures, &mut Vec::new());
+            if let Type::Closure(ps, r) = probe.ty().clone() {
+                if &ps == want_params && *r == *want_ret {
+                    let helper = format!(
+                        "__vani_{}_c_{}",
+                        name,
+                        if matches!(element_type, Type::F64) { "f64" } else { "i64" }
+                    );
+                    if name == "vec_fold" {
+                        let init_raw = check_expr(&args[1], env, signatures, diagnostics);
+                        let init = coerce_checked(init_raw, &element_type, args[1].span, "vec_fold initial accumulator", diagnostics);
+                        typed_args.push(init.expr);
+                    }
+                    let f = check_expr(&args[f_idx], env, signatures, diagnostics);
+                    typed_args.push(f.expr);
+                    return CheckedExpr::new(
+                        TypedExprKind::Call { name: helper, name_span: span, args: typed_args },
+                        ret_ty,
+                        None,
+                        span,
+                    );
+                }
+            }
+        }
+    }
     match name {
         "vec_map" => {
             let f = check_expr(&args[1], env, signatures, diagnostics);
@@ -38367,14 +38523,38 @@ fn check_hashmap_builtin(
         "hashmap_insert" | "hashmap_get" | "hashmap_contains_key" | "hashmap_remove"
     ) {
         let k_raw = check_expr(&args[1], env, signatures, diagnostics);
-        let k = coerce_checked(
-            k_raw,
-            &k_ty,
-            args[1].span,
-            "hashmap key",
-            diagnostics,
-        );
-        typed_args.push(k.expr);
+        // A `Str` key for a `HashMap<OwnedStr, V>`: lookups borrow the
+        // key (`const char*`), so pass it as is; insert stores it, so
+        // store an owned copy (`key + ""`). Every string-keyed call used
+        // to need a manual `"a" + ""` (2026-12-27).
+        if k_is_owned_str && matches!(k_raw.ty(), Type::Str) {
+            if name == "hashmap_insert" {
+                let copy = crate::ast::Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::Add,
+                        left: Box::new(args[1].clone()),
+                        right: Box::new(crate::ast::Expr {
+                            kind: ExprKind::Str(String::new()),
+                            span: args[1].span,
+                        }),
+                    },
+                    span: args[1].span,
+                };
+                let k = check_expr(&copy, env, signatures, diagnostics);
+                typed_args.push(k.expr);
+            } else {
+                typed_args.push(k_raw.expr);
+            }
+        } else {
+            let k = coerce_checked(
+                k_raw,
+                &k_ty,
+                args[1].span,
+                "hashmap key",
+                diagnostics,
+            );
+            typed_args.push(k.expr);
+        }
     }
     if name == "hashmap_insert" {
         let v_raw = check_expr(&args[2], env, signatures, diagnostics);

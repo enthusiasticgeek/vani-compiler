@@ -2599,8 +2599,27 @@ fn json_check_outputs_structured_diagnostics_on_failure() {
 
 fn write_tmp_vani(stem: &str, code: &str) -> std::path::PathBuf {
     use std::fs;
-    let dir = std::env::temp_dir().join(format!(
-        "intentc-elab-{}-{}-{}",
+    // All under one parent, and the first call of a run sweeps out dirs
+    // older than an hour: most callers never removed theirs, and tens of
+    // thousands piled up in /tmp (a tmpfs) across runs (2026-12-27).
+    let parent = std::env::temp_dir().join("intentc-elab");
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        if let Ok(rd) = fs::read_dir(&parent) {
+            for e in rd.flatten() {
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t.elapsed().map(|d| d.as_secs() > 3600).unwrap_or(false))
+                    .unwrap_or(false);
+                if old {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+    });
+    let dir = parent.join(format!(
+        "{}-{}-{}",
         stem,
         std::process::id(),
         std::time::SystemTime::now()
@@ -16834,7 +16853,7 @@ fn run_both_backends(tag: &str, src: &str) -> Vec<(String, Option<i32>, String)>
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("p.vani");
     std::fs::write(&path, src).unwrap();
-    ["--backend=llvm", "--backend=c"]
+    let res = ["--backend=llvm", "--backend=c"]
         .iter()
         .map(|b| {
             let o = Command::new(binary).args(["run", path.to_str().unwrap(), b]).output().unwrap();
@@ -16844,7 +16863,9 @@ fn run_both_backends(tag: &str, src: &str) -> Vec<(String, Option<i32>, String)>
                 String::from_utf8_lossy(&o.stderr).into_owned(),
             )
         })
-        .collect()
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    res
 }
 
 // 2026-12-26: a direct closure call passed the CURRENT values of its

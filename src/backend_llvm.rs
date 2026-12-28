@@ -3426,6 +3426,9 @@ fn emit_function(
         let ty = llvm_type_string(&param.ty);
         let mangled_name = llvm_mangle_ident(&param.name);
         let addr = format!("%{}.addr", mangled_name);
+        // Reserve the name so a later `let`/`for` of the same name gets
+        // a fresh slot instead of a second `%name.addr`.
+        ctx.named_addrs.insert(addr.clone());
         out.push_str(&format!("  {} = alloca {}\n", addr, ty));
         out.push_str(&format!(
             "  store {} %arg_{}, {}* {}\n",
@@ -4129,9 +4132,11 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             ctx.current_block = then_lbl.clone();
             let then_terminated_before = ctx.terminated;
             ctx.terminated = false;
+            let outer_locals = ctx.locals.clone();
             for s in then_body {
                 emit_stmt(s, ctx, out);
             }
+            ctx.locals = outer_locals.clone();
             let then_terminated = ctx.terminated;
             if !then_terminated {
                 out.push_str(&format!("  br label %{}\n", cont_lbl));
@@ -4143,6 +4148,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             for s in else_body {
                 emit_stmt(s, ctx, out);
             }
+            ctx.locals = outer_locals;
             let else_terminated = ctx.terminated;
             if !else_terminated {
                 out.push_str(&format!("  br label %{}\n", cont_lbl));
@@ -5348,9 +5354,14 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             });
             let outer_terminated = ctx.terminated;
             ctx.terminated = false;
+            // A `let` in the body is scoped to it: restore the outer bindings
+            // afterwards, or `while .. { let x = ..; } return x;` read the
+            // inner slot instead of the outer `x` (2026-12-27).
+            let outer_locals = ctx.locals.clone();
             for s in body {
                 emit_stmt(s, ctx, out);
             }
+            ctx.locals = outer_locals;
             // If the body fell through (no terminator), branch back
             // to the header for the next iteration. If it ended in
             // a return / break / continue, the terminator is already
@@ -6152,8 +6163,16 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             out.push_str(&format!("  store i64 0, i64* {}\n", i_addr));
 
             // var alloca (so writes inside the body work the usual way).
-            let var_addr = format!("%{}.addr", llvm_mangle_ident(var));
+            // Fresh name when the loop variable's name was already used
+            // in this function: two `for x in ...` loops both emitted
+            // `%x.addr` ("multiple definition of local value", 2026-12-27).
+            let var_addr = let_slot_name(ctx, var);
             out.push_str(&format!("  {} = alloca {}\n", var_addr, elt_lty));
+            // The loop variable is scoped to the loop: remember any outer
+            // binding of the same name and restore it at the exit, or
+            // `for x in xs {..} return x;` read the loop's last element
+            // instead of the parameter `x` (2026-12-27).
+            let shadowed_binding = ctx.locals.get(var).cloned();
             ctx.locals
                 .insert(var.clone(), (element_ty.clone(), var_addr.clone()));
 
@@ -6219,6 +6238,10 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             ctx.terminated = outer_terminated;
             out.push_str(&format!("{}:\n", exit));
             ctx.current_block = exit.clone();
+            match shadowed_binding {
+                Some(b) => { ctx.locals.insert(var.clone(), b); }
+                None => { ctx.locals.remove(var); }
+            }
 
             // If we consumed an owned Vec, free its buffer here.
             // For non-Copy elements each slot was loaded into x and

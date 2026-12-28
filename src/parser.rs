@@ -2875,6 +2875,10 @@ impl Parser {
                 self.expect_keyword("','", |kind| matches!(kind, TokenKind::Comma))?;
                 let v = self.parse_type()?;
                 self.expect_close_angle()?;
+                // `HashMap<Str, V>`: a map owns its keys, so this is the
+                // `HashMap<OwnedStr, V>` map (Str keys are copied in on
+                // insert). It used to be rejected outright (2026-12-27).
+                let k = if k == Type::Str { Type::OwnedStr } else { k };
                 return Ok(Type::HashMap(Box::new(k), Box::new(v)));
             }
             if name == "BTreeSet" {

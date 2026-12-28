@@ -40,6 +40,11 @@ fn check(path: &PathBuf) -> (bool, String) {
         .args(["check", path.to_str().unwrap()])
         .output()
         .expect("vanic check must launch");
+    // Each temp source is checked once: remove its dir (tens of
+    // thousands piled up in /tmp across runs).
+    if let Some(d) = path.parent() {
+        let _ = fs::remove_dir_all(d);
+    }
     (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 

@@ -32,6 +32,9 @@ fn run(name: &str, body: &str) -> (i32, String, String) {
         .args(["run", src.to_str().unwrap(), "--backend=llvm"])
         .output()
         .expect("vanic run");
+    if let Some(d) = src.parent() {
+        let _ = std::fs::remove_dir_all(d);
+    }
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),

@@ -375,3 +375,37 @@ fn __vani_f64_round(x: f64) -> i64 {
   if frac <= 0.0 - 0.5 { return t - 1; }
   return t;
 }
+
+// vec_map / vec_filter / vec_fold with a capturing closure (2026-12-27).
+// The C and LLVM runtime helpers take a plain fn pointer; the checker
+// routes a `Closure(...)` argument here instead (same eager semantics).
+fn __vani_vec_map_c_i64(xs: ref Vec<i64>, f: Closure(i64) -> i64) -> Vec<i64> {
+  let r: Vec<i64> = vec_with_capacity(len(xs) as i64);
+  for x in ref xs { push(mut ref r, f(x)); }
+  return r;
+}
+fn __vani_vec_map_c_f64(xs: ref Vec<f64>, f: Closure(f64) -> f64) -> Vec<f64> {
+  let r: Vec<f64> = vec_with_capacity(len(xs) as i64);
+  for x in ref xs { push(mut ref r, f(x)); }
+  return r;
+}
+fn __vani_vec_filter_c_i64(xs: ref Vec<i64>, f: Closure(i64) -> bool) -> Vec<i64> {
+  let r: Vec<i64> = vec_with_capacity(0);
+  for x in ref xs { if f(x) { push(mut ref r, x); } }
+  return r;
+}
+fn __vani_vec_filter_c_f64(xs: ref Vec<f64>, f: Closure(f64) -> bool) -> Vec<f64> {
+  let r: Vec<f64> = vec_with_capacity(0);
+  for x in ref xs { if f(x) { push(mut ref r, x); } }
+  return r;
+}
+fn __vani_vec_fold_c_i64(xs: ref Vec<i64>, init: i64, f: Closure(i64, i64) -> i64) -> i64 {
+  let acc: i64 = init;
+  for x in ref xs { acc = f(acc, x); }
+  return acc;
+}
+fn __vani_vec_fold_c_f64(xs: ref Vec<f64>, init: f64, f: Closure(f64, f64) -> f64) -> f64 {
+  let acc: f64 = init;
+  for x in ref xs { acc = f(acc, x); }
+  return acc;
+}

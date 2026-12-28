@@ -177,7 +177,10 @@ def lit(v, t):
         return f"({v} as u64)" if False else str(v)
     if v < 0:
         return f"((-{-v}) as {t})" if v != -(1 << 63) else "(-9223372036854775807 - 1)"
-    return f"({v} as {t})" if t != "i64" else str(v)
+    # Always typed: a bare i64 literal is an exact "flexible" integer, so
+    # `4611686018427387903 << 2` is (by design) a compile error rather than
+    # the wrapped runtime value the oracle expects.
+    return f"({v} as {t})"
 
 
 def render(e, mode, names):
