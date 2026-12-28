@@ -199,32 +199,35 @@ fn pipeline(x: i64) -> Option<i64> {
 This compiles and runs correctly today, both `try` and `?`,
 both backends.
 
-**`Result<T, E>` is where it's still unimplemented**, because
-`Result`'s `Err(E)` variant is ALSO payloaded (unlike `Option`'s
-payload-less `None`) -- `try`/`?` require exactly one payloaded
-+ one payload-less variant, and `Result<T, E>` has two payloaded
-variants:
+**`try` works on `Result<T, E>` too.** When the call returns
+`Result.Err(e)`, the function returns `Result.Err(e)` right away, with
+the same error value; when it returns `Result.Ok(v)`, `v` is the value
+of the `try`:
 
 ```vani
-// Rejected today -- Result has 2 payloaded variants, try/? need 1+1:
-fn pipeline(s: Str) -> Result<i64, ParseError> {
-  let n: i64 = try parse_num(s);   // if Err, return it
-  let v: i64 = validate(n)?;       // postfix form -- same meaning
-  return Result.Ok(v * 2);
+fn parse_pos(s: Str) -> Result<i64, Str> {
+  let v: i64 = option_unwrap_or(parse_int(s), -1);
+  if v < 0 { return Result.Err("not a positive number"); }
+  return Result.Ok(v);
+}
+
+fn sum2(a: Str, b: Str) -> Result<i64, Str> {
+  let x: i64 = try parse_pos(a);   // Err -> return it
+  let y: i64 = try parse_pos(b);
+  return Result.Ok(x + y);
+}
+
+fn main() -> i64 {
+  match sum2("3", "4") { Result.Ok(v) then { print v; } Result.Err(e) then { print e; } }
+  match sum2("3", "x") { Result.Ok(v) then { print v; } Result.Err(e) then { print e; } }
+  return 0;
 }
 ```
 
-<img class="manas" src="../images/mascot/manas_mascot_error.png" title="this code does not compile!"/>
-
-```
-`try` requires the enum 'Result' to have exactly one payloaded
-variant and one payload-less variant; got 2 payloaded and 0
-payload-less.
-`try EXPR` is reserved as a keyword but the desugar to
-match-with-early-return is still in progress (T2.6 Phase 2).
-Write the pattern manually: `match opt { Opt.Some(v) then v,
-Opt.None then return Opt.None };`
-```
+prints `7` and `not a positive number`. Any enum shaped like `Result`
+(exactly two variants, both with a payload; the first is the success
+case) works the same way. The error types must match: a `try` on a
+`Result<i64, Str>` inside a function returning `Result<i64, Str>`.
 
 There's a second restriction even for the working `Option<T>`
 case, worth knowing before you rely on it: **between the

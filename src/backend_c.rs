@@ -542,6 +542,18 @@ pub fn emit_c(program: &TypedProgram) -> String {
             _ => false,
         }
     }
+    // 2026-12-27: a Vec<i64> bundle includes the Option-returning helpers
+    // (`__position`, `__max_by`, ...), which need `Enum_Option__i64`'s full
+    // typedef. A struct with a Vec<i64> field emits its bundle here, before
+    // any enum typedef, so a program with such a struct that also used
+    // Option failed to compile ("unknown type name 'Enum_Option__i64'").
+    // Option<i64> depends on nothing: emit it first.
+    let option_i64_early = !struct_field_vec_elements.is_empty()
+        && program.enums.iter().any(|d| d.name == "Option__i64" && !enum_has_mixed_payloads(d)
+            && matches!(enum_common_payload_ty(d), Some(Type::I64)));
+    if option_i64_early {
+        body.push_str("typedef struct Enum_Option__i64 { int32_t tag; int64_t payload; } Enum_Option__i64;\n");
+    }
     let mut emitted_vec_bundles: BTreeSet<String> = BTreeSet::new();
     for element in &struct_field_vec_elements {
         if vec_element_has_user_struct(element) {
@@ -678,6 +690,9 @@ pub fn emit_c(program: &TypedProgram) -> String {
     // ARC8_V3_PLAN.md if hit).
     let mut enum_typedefs_pre_emitted: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    if option_i64_early {
+        enum_typedefs_pre_emitted.insert("Option__i64".to_string());
+    }
     // 2026-06-09: forward-declare every user struct's typedef-name
     // BEFORE emitting payloaded enums OR struct bodies. C's anon-
     // tagged `typedef struct { ... } Name;` can't be forward-
@@ -694,6 +709,15 @@ pub fn emit_c(program: &TypedProgram) -> String {
     for decl in &program.structs {
         let name = struct_c_name(&decl.name);
         body.push_str(&format!("typedef struct {n} {n};\n", n = name));
+    }
+    // 2026-12-27: same for payloaded enums (their typedefs now carry a
+    // tag), so a recursive enum's `Box<Self>` payload (`Enum_Tree*`)
+    // names the type before its body ("unknown type name 'Enum_Tree'").
+    for decl in &program.enums {
+        if decl.payload_types.iter().any(|p| p.is_some()) {
+            let name = enum_c_name(&decl.name);
+            body.push_str(&format!("typedef struct {n} {n};\n", n = name));
+        }
     }
     if !program.structs.is_empty() {
         body.push('\n');
@@ -804,8 +828,11 @@ pub fn emit_c(program: &TypedProgram) -> String {
                 // Defer to the post-struct-typedef pass below.
                 continue;
             }
+            if enum_typedefs_pre_emitted.contains(&decl.name) {
+                continue;
+            }
             if enum_has_mixed_payloads(decl) {
-                body.push_str("typedef struct { int32_t tag; union {\n");
+                body.push_str(&format!("typedef struct {} {{ int32_t tag; union {{\n", enum_c_name(&decl.name)));
                 for (variant, pty) in decl.variants.iter().zip(decl.payload_types.iter()) {
                     let Some(payload_ty) = pty.as_ref() else { continue; };
                     let member = enum_variant_member(variant);
@@ -826,7 +853,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
                 _ => format!("{} payload", c_type_name(&payload_ty)),
             };
             body.push_str(&format!(
-                "typedef struct {{ int32_t tag; {}; }} {};\n",
+                "typedef struct {1} {{ int32_t tag; {0}; }} {1};\n",
                 payload_decl,
                 enum_c_name(&decl.name)
             ));
@@ -1090,7 +1117,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
                 // the enum as emitted prevents the post-emit
                 // pass from re-emitting it.
                 if enum_has_mixed_payloads(decl) {
-                    body.push_str("typedef struct { int32_t tag; union {\n");
+                    body.push_str(&format!("typedef struct {} {{ int32_t tag; union {{\n", enum_c_name(&decl.name)));
                     for (variant, pty) in decl.variants.iter().zip(decl.payload_types.iter()) {
                         let Some(payload_ty) = pty.as_ref() else {
                             continue;
@@ -1109,7 +1136,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
                         _ => format!("{} payload", c_type_name(&payload_ty)),
                     };
                     body.push_str(&format!(
-                        "typedef struct {{ int32_t tag; {}; }} {};\n",
+                        "typedef struct {1} {{ int32_t tag; {0}; }} {1};\n",
                         payload_decl,
                         enum_c_name(&decl.name)
                     ));
@@ -1408,7 +1435,8 @@ pub fn emit_c(program: &TypedProgram) -> String {
         // `{ tag; T payload; }` layout for back-compat.
         if enum_has_mixed_payloads(decl) {
             body.push_str(&format!(
-                "typedef struct {{ int32_t tag; union {{\n",
+                "typedef struct {} {{ int32_t tag; union {{\n",
+                enum_c_name(&decl.name)
             ));
             for (variant, pty) in decl.variants.iter().zip(decl.payload_types.iter()) {
                 let Some(payload_ty) = pty.as_ref() else {
@@ -1448,7 +1476,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
             _ => format!("{} payload", c_type_name(&payload_ty)),
         };
         body.push_str(&format!(
-            "typedef struct {{ int32_t tag; {}; }} {};\n",
+            "typedef struct {1} {{ int32_t tag; {0}; }} {1};\n",
             payload_decl,
             enum_c_name(&decl.name)
         ));
@@ -1484,6 +1512,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
     // by name -- and before any function body that might drop one
     // gets emitted below.
     emit_box_recursive_deep_drop_helpers(program, &mut body);
+    emit_enum_box_drop_helpers(program, &mut body);
     // The REMAINING Channel<T,N>/Mutex<T>/RwLock<T> bundles -- ones
     // whose element type needs a full struct/enum/tuple body (e.g.
     // `Channel<UserStruct, N>`) -- land here, AFTER every user
@@ -16093,7 +16122,27 @@ fn emit_for_iter(
 /// `Vec<T>` payloads and silently leaking every `Box<T>`-payload
 /// variant of a mixed-payload enum -- confirmed via a systematic
 /// ASan/LeakSanitizer sweep of the example corpus, not a hypothetical.
+thread_local! {
+    /// 2026-12-27: set while emitting `__enum_box_drop_<E>`'s body: a
+    /// `Box<E>` payload of that same enum is pushed onto the helper's
+    /// worklist instead of recursing (deep trees can't blow the stack).
+    static ENUM_BOX_DROP_SELF: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
 fn box_payload_free_expr(payload_path: &str, inner: &Type) -> String {
+    if let Type::Enum(en) = inner {
+        // Box<Enum> (recursive enums): drop the boxed enum's own
+        // payload, then free the box -- via the generated worklist
+        // helper (2026-12-27; it used to free only the box, leaking
+        // every nested node).
+        let is_self = ENUM_BOX_DROP_SELF.with(|c| c.borrow().as_deref() == Some(en.as_str()));
+        let ec = enum_c_name(en);
+        return if is_self {
+            format!("__enum_box_drop_push_{ec}(&__st, &__sp, &__cap, {path})", ec = ec, path = payload_path)
+        } else {
+            format!("__enum_box_drop_{ec}({path})", ec = ec, path = payload_path)
+        };
+    }
     match inner {
         // Box<dyn Iface>: fat-pointer struct; free the
         // owning .data field (the concrete heap slot).
@@ -16276,6 +16325,53 @@ fn emit_enum_value_drop(path: &str, enum_name: &str, out: &mut String) {
 /// an arbitrarily long chain (a long linked list, say) can't blow
 /// the stack the way a naive `free(node->next); free(node);`
 /// recursive C function would.
+/// 2026-12-27: `__enum_box_drop_<E>(E* p)` for every enum E that some
+/// payload holds as `Box<E>`: drops the boxed value's payload and frees
+/// the box, iteratively over a heap worklist (a `Box<E>` payload of E
+/// itself is pushed, not recursed into).
+fn emit_enum_box_drop_helpers(program: &TypedProgram, body: &mut String) {
+    let mut boxed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for decl in &program.enums {
+        for p in decl.payload_types.iter().flatten() {
+            if let Type::Box(inner) = p {
+                if let Type::Enum(n) = &**inner {
+                    boxed.insert(n.clone());
+                }
+            }
+        }
+    }
+    if boxed.is_empty() {
+        return;
+    }
+    for n in &boxed {
+        let ec = enum_c_name(n);
+        body.push_str(&format!("static void __enum_box_drop_{ec}({ec}* __p0);\n", ec = ec));
+    }
+    for n in &boxed {
+        let ec = enum_c_name(n);
+        let mut drop_code = String::new();
+        ENUM_BOX_DROP_SELF.with(|c| *c.borrow_mut() = Some(n.clone()));
+        emit_enum_value_drop("(*__p)", n, &mut drop_code);
+        ENUM_BOX_DROP_SELF.with(|c| *c.borrow_mut() = None);
+        body.push_str(&format!(
+            "static void __enum_box_drop_push_{ec}({ec}*** __stp, size_t* __spp, size_t* __capp, {ec}* __q) {{\n\
+             \x20 if (*__spp == *__capp) {{ *__capp = *__capp ? *__capp * 2 : 16; *__stp = ({ec}**)realloc(*__stp, *__capp * sizeof({ec}*)); if (!*__stp) abort(); }}\n\
+             \x20 (*__stp)[(*__spp)++] = __q;\n}}\n\
+             static void __enum_box_drop_{ec}({ec}* __p0) {{\n\
+             \x20 {ec}** __st = 0; size_t __sp = 0, __cap = 0;\n\
+             \x20 __enum_box_drop_push_{ec}(&__st, &__sp, &__cap, __p0);\n\
+             \x20 while (__sp) {{\n\
+             \x20   {ec}* __p = __st[--__sp];\n\
+             {drop}\
+             \x20   free(__p);\n\
+             \x20 }}\n\
+             \x20 free(__st);\n}}\n",
+            ec = ec,
+            drop = drop_code.replace("__enum_box_drop_push_", "__enum_box_drop_push_").replace("(&__st, &__sp, &__cap,", "(&__st, &__sp, &__cap,")
+        ));
+    }
+}
+
 fn emit_box_recursive_deep_drop_helpers(program: &TypedProgram, body: &mut String) {
     for decl in &program.structs {
         if !crate::ast::struct_is_box_recursive(&decl.name) {
@@ -17260,7 +17356,8 @@ fn emit_expr(expr: &TypedExpr) -> String {
                 Type::Ref(inner) | Type::RefMut(inner) => inner,
                 _ => unreachable!("RefField/RefMutField must have ref type"),
             };
-            let sep = if object_ty.is_any_ref() { "->" } else { "." };
+            // A Box<Struct> binding is a `Struct*` too (2026-12-27).
+            let sep = if object_ty.is_any_ref() || matches!(object_ty, Type::Box(_)) { "->" } else { "." };
             // Closure #210: when the object is borrowed via
             // `ref T` (read-only borrow), the C parameter is
             // `const T*`, so `&v_t->field` would be
@@ -18538,6 +18635,17 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // Box<T>. Argument is a `ref Box<T>` which lowers to
         // `T**` in C; the read is `(*(*ref))` — first deref the
         // ref, then deref the Box pointer.
+        // 2026-12-27: `ref Box<T>` -> `ref T` (T** -> T*): borrow the
+        // boxed value, e.g. walking a recursive enum.
+        // A Box<S> value already is the `S*` a `ref S` needs.
+        "__box_as_ref" if args.len() == 1 => {
+            let arg = emit_expr(&args[0]);
+            return format!("({})", arg);
+        }
+        "__box_deref_ref" if args.len() == 1 => {
+            let arg = emit_expr(&args[0]);
+            return format!("(*({}))", arg);
+        }
         "__box_get" if args.len() == 1 => {
             let arg = emit_expr(&args[0]);
             return format!("(*(*({})))", arg);

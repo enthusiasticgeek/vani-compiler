@@ -117,17 +117,53 @@ These are listed in [`docs/v1_limitations.md`](https://github.com/enthusiasticge
   doesn't work. You always go through `match`.
 - **No nested patterns**: `Some(Some(v))` patterns aren't
   supported; flatten with two `match` levels.
-- **`Box<T>` works fine in general** -- including a self-
-  referential *struct* (`struct Node { next: Option<Box<Node>> }`
-  compiles and runs correctly). What's **not** supported is boxing
-  an *enum*: `box(some_enum_value)` is rejected ("box() v1
-  supports Copy + sized element types... got `Tree`"), and an enum
-  variant can't take a non-Copy struct payload either (a struct
-  containing `Box<T>` fields isn't an admitted enum payload type).
-  So a recursive **enum** specifically (`Tree.Node(Box<Tree>,
-  Box<Tree>)`) needs a workaround using arena indices -- recursive
-  *structs* don't. The Composite design pattern example shows the
-  tagged-struct workaround for the enum case.
+- **Recursive enums work through `Box`**: `enum Tree { Leaf(i64),
+  Node(Box<Tree>) }`. Build with `box(...)`, and walk with a `ref`: a
+  `ref Box<Tree>` payload binding passes where a `ref Tree` is wanted, so
+  the recursion reads naturally. Dropping the tree frees every node, one
+  node at a time, so even a very deep chain is fine:
+
+```vani
+enum Tree { Leaf(i64), Node(Box<Tree>) }
+
+fn depth(t: ref Tree) -> i64 {
+  return match t { Tree.Leaf(v) then v, Tree.Node(b) then 1 + depth(b) };
+}
+
+fn build(n: i64) -> Tree {
+  if n == 0 { return Tree.Leaf(100); }
+  return Tree.Node(box(build(n - 1)));
+}
+
+fn main() -> i64 {
+  let t: Tree = build(1000);
+  print depth(ref t);
+  return 0;
+}
+```
+
+  prints `1100`.
+- **Variants with several owned fields work**: `enum Shape {
+  Named(OwnedStr, Vec<i64>), Pt(i64, i64), Empty }`. In a pattern,
+  `Copy` fields bind by value, an `OwnedStr` field binds as a `Str` view
+  and other owned fields (a `Vec`, a `Box`) bind as a `ref` -- the enum
+  value keeps owning them, so `Shape.Named(n, v) then len(v)` borrows:
+
+```vani
+enum Shape { Named(OwnedStr, Vec<i64>), Pt(i64, i64), Empty }
+
+fn size(s: ref Shape) -> i64 {
+  return match s { Shape.Named(n, v) then len(v) as i64, Shape.Pt(x, y) then x + y, Shape.Empty then 0 };
+}
+
+fn main() -> i64 {
+  let a: Shape = Shape.Named("box" + "", vec(1, 2, 3));
+  print size(ref a), size(ref Shape.Pt(3, 4));
+  return 0;
+}
+```
+
+  prints `3 7`.
 
 ### Seeing the `let`-destructure rejection
 

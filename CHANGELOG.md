@@ -13,6 +13,11 @@
 
 ### Added
 
+- `try` / `?` on a `Result<T, E>`: `let v = try f();` gives the `Ok` value or returns `Result.Err(e)` with the same error (any enum with exactly two payloaded variants: the first is the success case).
+- Recursive enums through `Box`: `enum Tree { Leaf(i64), Node(Box<Tree>) }` with `box(enum_value)`; a `ref Box<T>` passes where a `ref T` is wanted, so `fn depth(t: ref Tree)` recurses with `depth(b)` on the payload. Dropping frees the whole structure iteratively (a million-node chain is fine) on both backends.
+- Multi-field enum variants with owned fields (`Named(OwnedStr, Vec<i64>)`): stored as a boxed hidden struct; a pattern binds Copy fields by value, an `OwnedStr` field as a `Str` view and other owned fields as a `ref` borrow.
+- `ref` of a temporary as a call argument (`size(ref Shape.Pt(3, 4))`): bound to a hidden local first.
+
 - A user function may reuse a built-in's name (`fn find(..)`, `fn count(..)`):
   it shadows the built-in for plain calls; method syntax (`v.find(x)`) still
   means the built-in. It was rejected ("is a built-in name").
@@ -78,6 +83,13 @@
 - A function can `return fn(..) -> R { .. }` that captures its parameters (as `Closure(..) -> R`).
 
 ### Fixed
+
+- C backend: a program with a struct holding a `Vec<i64>` field that also used `Option` failed to compile ("unknown type name 'Enum_Option__i64'"); the Option typedef is now emitted before those Vec bundles.
+
+- LLVM: building a mixed-payload enum inside a loop allocated a stack temporary per iteration (a 1M-iteration loop overflowed the stack); the temporary is now in the entry block.
+- `let n: Str = obj.owned_field;` freed the field at scope end on the C backend (double free); a field read is a borrow.
+- LLVM: a `ref`-typed `let` inside a block expression (a match arm) stored the pointer in a slot and then read the slot as the pointee.
+- `ref b.field` / `mut ref b.field` on a `Box<Struct>` binding is now accepted (borrow through the box).
 
 - `str_reverse` reversed bytes, splitting multi-byte UTF-8 characters (`"aé"` came out as invalid text); it reverses by character now.
 - The manual's error-handling example used `try` on a `Result`, which is not implemented (only Option-shaped enums); it now shows the `match` forms and says so.

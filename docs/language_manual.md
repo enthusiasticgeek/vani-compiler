@@ -504,17 +504,17 @@ match parse("x") {
 }
 let n: i64 = match parse("42") { Result.Ok(v) then v, Result.Err(e) then 0 };
 
-// try propagates the empty case upward -- Option-shaped enums only
-// for now (one payloaded + one payload-less variant):
+// try returns early with the failure (None, or Err(e) with the same e):
 fn first_plus_one(xs: ref Vec<i64>) -> Option<i64> {
     let v: i64 = try vec_first(xs);
     return Option.Some(v + 1);
 }
+fn sum2(a: Str, b: Str) -> Result<i64, Str> {
+    let x: i64 = try parse(a);
+    let y: i64 = try parse(b);
+    return Result.Ok(x + y);
+}
 ```
-
-`try` on a `Result<T, E>` (whose `Err` also carries a payload) is not
-implemented yet; propagate an `Err` with a `match` as above. See the
-tutorial "Result and try primer".
 
 ---
 

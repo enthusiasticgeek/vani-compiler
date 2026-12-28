@@ -3508,6 +3508,19 @@ fn emit_function(
     }
 }
 
+/// 2026-12-27: emit a temporary `alloca` -- into the entry-block preamble
+/// while inside a loop, so a per-iteration temporary (an enum built in a
+/// loop body, an array literal, a spill slot) doesn't grow the stack on
+/// every iteration (a 1M-iteration loop building a mixed-payload enum
+/// overflowed the 8 MB stack).
+fn emit_temp_alloca(ctx: &mut FnCtx, out: &mut String, addr: &str, ty: &str) {
+    if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
+        ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", addr, ty));
+    } else {
+        out.push_str(&format!("  {} = alloca {}\n", addr, ty));
+    }
+}
+
 /// The alloca name for a `let`-bound aggregate: `%<name>.addr` the first
 /// time, a fresh `%tN.<name>.addr` when that name was already declared.
 fn let_slot_name(ctx: &mut FnCtx, name: &str) -> String {
@@ -4682,6 +4695,14 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                                     ),
                                     vec_struct_name(element),
                                 ),
+                                // 2026-12-27: Box<Enum> (a recursive enum's
+                                // `Node(Box<Tree>)`): the chain-drop helper.
+                                Type::Box(inner) if matches!(**inner, Type::Enum(_)) => {
+                                    let Type::Enum(en) = &**inner else { unreachable!() };
+                                    let m = llvm_mangle_ident(en);
+                                    register_enum_box_drop(en);
+                                    (format!("@__enum_box_drop_{}", m), format!("%Enum_{}*", m))
+                                }
                                 _ => continue,
                             };
                             let cmp = ctx.fresh_tmp();
@@ -4870,6 +4891,22 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                                             out.push_str(&format!(
                                                 "  call void @free(i8* {})\n",
                                                 as_i8
+                                            ));
+                                        }
+                                        // 2026-12-27: Box<Self> (a recursive enum
+                                        // like `Node(Box<Tree>)`): free the whole
+                                        // chain with an iterative helper; it used
+                                        // to free only this box, leaking every
+                                        // nested node.
+                                        Type::Enum(en) if matches!(
+                                            LLVM_ENUM_PAYLOAD_REGISTRY.with(|r| r.borrow().get(en).cloned()),
+                                            Some(Type::Box(ref b)) if matches!(**b, Type::Enum(ref e2) if e2 == en)
+                                        ) => {
+                                            let m = llvm_mangle_ident(en);
+                                            register_enum_box_drop(en);
+                                            out.push_str(&format!(
+                                                "  call void @__enum_box_drop_{m}(%Enum_{m}* {p})\n",
+                                                m = m, p = payload
                                             ));
                                         }
                                         // Box<T> scalar/struct: payload is T*;
@@ -14222,6 +14259,22 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 ));
                 return typed_ptr;
             }
+            if name == "__box_as_ref" {
+                // Box<S> (S*) is already the `ref S` pointer.
+                return emit_expr(&args[0], ctx, out);
+            }
+            if name == "__box_deref_ref" {
+                // `ref Box<T>` (T**) -> `ref T` (T*): one load.
+                let inner_ty = expr.ty.deref().clone();
+                let llvm_inner = llvm_type_string(&inner_ty);
+                let ref_ptr = emit_expr(&args[0], ctx, out);
+                let box_ptr = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  {} = load {}*, {}** {}\n",
+                    box_ptr, llvm_inner, llvm_inner, ref_ptr
+                ));
+                return box_ptr;
+            }
             if name == "__box_get" {
                 // The arg is a `ref Box<T>` which lowers to T**.
                 // First load the T* (the Box's heap pointer),
@@ -19646,6 +19699,16 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     "checker: field-borrow on undeclared binding '{}'",
                     object
                 ));
+            // A Box<Struct> binding's slot holds the heap pointer: load
+            // it, then GEP into the boxed struct (2026-12-27).
+            let (obj_ty, obj_addr) = if let Type::Box(inner) = obj_ty.deref() {
+                let ity = llvm_type_string(inner);
+                let loaded = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = load {}*, {}** {}\n", loaded, ity, ity, obj_addr));
+                ((**inner).clone(), loaded)
+            } else {
+                (obj_ty, obj_addr)
+            };
             let struct_ty_str = llvm_type_string(obj_ty.deref());
             let p = ctx.fresh_tmp();
             out.push_str(&format!(
@@ -19904,9 +19967,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
             });
             if is_mixed {
                 let addr = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = alloca {}\n", addr, struct_ty
-                ));
+                emit_temp_alloca(ctx, out, &addr, &struct_ty);
                 let tag_ptr = ctx.fresh_tmp();
                 out.push_str(&format!(
                     "  {} = getelementptr {}, {}* {}, i32 0, i32 0\n",
@@ -20012,9 +20073,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let buf_size = llvm_enum_payload_buffer_size_by_name(enum_name);
                 let buf_ty = format!("[{} x i8]", buf_size);
                 let addr = ctx.fresh_tmp();
-                out.push_str(&format!(
-                    "  {} = alloca {}\n", addr, struct_ty
-                ));
+                emit_temp_alloca(ctx, out, &addr, &struct_ty);
                 let tag_ptr = ctx.fresh_tmp();
                 out.push_str(&format!(
                     "  {} = getelementptr {}, {}* {}, i32 0, i32 0\n",
@@ -20474,6 +20533,14 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 .collect();
             for s in stmts {
                 match s {
+                    TypedStmt::Let { name, ty, expr: rhs } if ty.is_any_ref() => {
+                        // A `ref` local is the pointer itself (see the Var
+                        // read path): register the value, not a slot holding
+                        // it -- a field read through it loaded the pointer
+                        // bits as the struct (2026-12-27).
+                        let value = emit_expr(rhs, ctx, out);
+                        ctx.locals.insert(name.clone(), (ty.clone(), value));
+                    }
                     TypedStmt::Let { name, ty, expr: rhs } => {
                         let value = emit_expr(rhs, ctx, out);
                         let lty = llvm_type_string(ty);
@@ -27689,7 +27756,102 @@ fn emit_alloc_bytes_ck(ctx: &mut FnCtx, out: &mut String, count: &str, elem_size
 /// when something in it calls them (so a module that does not use them is
 /// byte-for-byte unchanged), with their own message globals and, when the
 /// module lacks it (SSA path), the `__intent_trap` helper.
+thread_local! {
+    /// 2026-12-27: recursive enums whose `Box<Self>` payload needs the
+    /// iterative chain-drop helper (mangled name -> payload tags).
+    pub(crate) static LLVM_ENUM_BOX_DROPS: std::cell::RefCell<std::collections::BTreeMap<String, EnumBoxDropSpec>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+
+/// How `@__enum_box_drop_<m>` frees one node: the payload field's LLVM
+/// type, and per payloaded variant (tag, free fn, value type, is the
+/// `Box<Self>` edge to follow).
+#[derive(Clone)]
+pub(crate) struct EnumBoxDropSpec {
+    field_ty: String,
+    cases: Vec<(u32, String, String, bool)>,
+}
+
+/// Record that enum `en` (held as `Box<en>` in some payload) needs the
+/// iterative drop helper; builds its spec from the enum registries
+/// (single-payload `{ i32, T }` or mixed `{ i32, [N x i8] }` layout).
+fn register_enum_box_drop(en: &str) {
+    let m = llvm_mangle_ident(en);
+    let variants = LLVM_ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(en).cloned()).unwrap_or_default();
+    let payloads: Vec<&Type> = variants.iter().filter_map(|(_, p)| p.as_ref()).collect();
+    let mixed = payloads.len() >= 2 && payloads[1..].iter().any(|t| *t != payloads[0]);
+    let field_ty = if mixed {
+        format!("[{} x i8]", llvm_enum_payload_buffer_size_by_name(en))
+    } else {
+        payloads.first().map(|t| llvm_type_string(t)).unwrap_or_else(|| "i64".to_string())
+    };
+    let mut cases = Vec::new();
+    for (tag, (_v, p)) in variants.iter().enumerate() {
+        let Some(p) = p else { continue };
+        match p {
+            Type::Box(b) if matches!(&**b, Type::Enum(e) if e == en) => {
+                cases.push((tag as u32, String::new(), format!("%Enum_{}*", m), true));
+            }
+            Type::OwnedStr => cases.push((tag as u32, "@free".to_string(), "i8*".to_string(), false)),
+            Type::Vec(el) => cases.push((
+                tag as u32,
+                format!("@intent_vec_{}__free", vec_struct_tag(el)),
+                vec_struct_name(el),
+                false,
+            )),
+            _ => {}
+        }
+    }
+    LLVM_ENUM_BOX_DROPS.with(|r| {
+        r.borrow_mut().insert(m, EnumBoxDropSpec { field_ty, cases });
+    });
+}
+
 pub(crate) fn with_ck_helpers(mut out: String) -> String {
+    let drops = LLVM_ENUM_BOX_DROPS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    for (m, spec) in drops {
+        if out.contains(&format!("define internal void @__enum_box_drop_{}(", m)) {
+            continue;
+        }
+        // Walk the Box<Self> chain iteratively: per node, free its other
+        // owning payload (OwnedStr / Vec), follow the Box<Self> edge, free
+        // the node itself.
+        let e = format!("%Enum_{}", m);
+        let mut f = format!(
+            "define internal void @__enum_box_drop_{m}({e}* %p0) {{\n\
+entry:\n  br label %loop\n\
+loop:\n  %p = phi {e}* [ %p0, %entry ], [ %next, %fin ]\n\
+  %isnull = icmp eq {e}* %p, null\n  br i1 %isnull, label %done, label %body\n\
+body:\n  %tagp = getelementptr {e}, {e}* %p, i32 0, i32 0\n  %tag = load i32, i32* %tagp\n\
+  %pp0 = getelementptr {e}, {e}* %p, i32 0, i32 1\n  br label %c0\n",
+            m = m, e = e
+        );
+        let mut incoming: Vec<String> = Vec::new();
+        for (i, (tag, free_fn, vty, is_self)) in spec.cases.iter().enumerate() {
+            f.push_str(&format!(
+                "c{i}:\n  %m{i} = icmp eq i32 %tag, {tag}\n  br i1 %m{i}, label %d{i}, label %c{n}\n\
+d{i}:\n  %vp{i} = bitcast {ft}* %pp0 to {vty}*\n  %v{i} = load {vty}, {vty}* %vp{i}\n",
+                i = i, tag = tag, n = i + 1, ft = spec.field_ty, vty = vty
+            ));
+            if *is_self {
+                incoming.push(format!("[ %v{}, %d{} ]", i, i));
+            } else {
+                f.push_str(&format!("  call void {}({} %v{})\n", free_fn, vty, i));
+                incoming.push(format!("[ null, %d{} ]", i));
+            }
+            f.push_str("  br label %fin\n");
+        }
+        let n = spec.cases.len();
+        f.push_str(&format!("c{n}:\n  br label %fin\n", n = n));
+        incoming.push(format!("[ null, %c{} ]", n));
+        f.push_str(&format!(
+            "fin:\n  %next = phi {e}* {inc}\n  %raw = bitcast {e}* %p to i8*\n  call void @free(i8* %raw)\n  br label %loop\n\
+done:\n  ret void\n}}\n",
+            e = e,
+            inc = incoming.join(", ")
+        ));
+        out.push_str(&f);
+    }
     // 2026-12-26: runtime helpers called malloc/realloc and used the
     // result unchecked, so running out of memory wrote through a null
     // pointer. Route every call through a wrapper that traps with
@@ -29447,7 +29609,7 @@ fn program_uses_box(program: &TypedProgram) -> bool {
     fn expr_uses(expr: &crate::ir::TypedExpr) -> bool {
         match &expr.kind {
             E::Call { name, args, .. } => {
-                if matches!(name.as_str(), "__box_new" | "__box_get") {
+                if matches!(name.as_str(), "__box_new" | "__box_get" | "__box_deref_ref" | "__box_as_ref") {
                     return true;
                 }
                 args.iter().any(expr_uses)

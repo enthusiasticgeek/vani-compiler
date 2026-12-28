@@ -847,7 +847,10 @@ fn type_references_unknown_name(
             // never legitimately appear in `struct_names` -- treat it
             // as always valid here, the same way `Type::Param` always
             // is.
-            if name == "Self" || struct_names.contains(name) { None } else { Some(name.clone()) }
+            // An enum named inside a type before enum resolution (e.g. the
+            // `Tree` in a recursive `Node(Box<Tree>)` payload) is also a
+            // bare `Struct(name)` here (2026-12-27).
+            if name == "Self" || struct_names.contains(name) || enum_names.contains(name) { None } else { Some(name.clone()) }
         }
         Type::Enum(name) => {
             if enum_names.contains(name) { None } else { Some(name.clone()) }
@@ -3416,6 +3419,7 @@ fn desugar_multi_payload(program: &mut Program) {
     use crate::ast::{Expr, Pattern, Stmt};
     let mut multi: std::collections::HashMap<(String, String), (String, usize)> = std::collections::HashMap::new();
     let mut new_structs = Vec::new();
+    let mut owned_fields: std::collections::HashMap<(String, String), Vec<crate::ast::Type>> = std::collections::HashMap::new();
     for e in program.enums.iter_mut() {
         if !e.type_params.is_empty() {
             continue;
@@ -3436,9 +3440,12 @@ fn desugar_multi_payload(program: &mut Program) {
                     _ => false,
                 }
             }
-            if !v.payload.iter().all(plain) {
-                continue;
-            }
+            // 2026-12-27: owned fields (OwnedStr, Vec, Box, ...) are admitted
+            // too: the hidden struct then travels in a Box (a Box<Struct>
+            // payload drops its owning fields), and the pattern binds Copy
+            // fields by value, an OwnedStr field as a `Str` view and other
+            // owned fields as a `ref` borrow.
+            let owned = !v.payload.iter().all(plain);
             let sname = format!("__{}_{}", e.name, v.name);
             let fields = v.payload.iter().enumerate().map(|(i, t)| crate::ast::StructField {
                 name: format!("_{}", i),
@@ -3454,24 +3461,59 @@ fn desugar_multi_payload(program: &mut Program) {
                 repr: None,
             });
             multi.insert((e.name.clone(), v.name.clone()), (sname.clone(), v.payload.len()));
-            v.payload = vec![crate::ast::Type::Struct(sname)];
+            if owned {
+                owned_fields.insert((e.name.clone(), v.name.clone()), v.payload.clone());
+                v.payload = vec![crate::ast::Type::Box(Box::new(crate::ast::Type::Struct(sname)))];
+            } else {
+                v.payload = vec![crate::ast::Type::Struct(sname)];
+            }
         }
     }
     program.structs.extend(new_structs);
     let counter = std::cell::Cell::new(0usize);
-    let unpack = |names: &[&str], tmp: &str, span: crate::span::Span| -> Vec<Stmt> {
-        names.iter().enumerate().map(|(i, n)| Stmt::Let {
-            name: n.to_string(),
-            annotation: None,
-            expr: Expr {
+    let unpack = |names: &[&str], tmp: &str, span: crate::span::Span, owned: Option<&Vec<crate::ast::Type>>| -> Vec<Stmt> {
+        // Owned variant: the payload is a Box (or a `ref Box` when the
+        // match is on a reference); view it as a `ref` to the struct first.
+        let mut pre: Vec<Stmt> = Vec::new();
+        let base = if owned.is_some() {
+            let v = format!("{}_v", tmp);
+            pre.push(Stmt::Let {
+                name: v.clone(),
+                annotation: None,
+                expr: Expr {
+                    kind: ExprKind::Call {
+                        name: "__box_view".to_string(),
+                        name_span: span,
+                        args: vec![Expr { kind: ExprKind::Var(tmp.to_string()), span }],
+                    },
+                    span,
+                },
+                span,
+            });
+            v
+        } else {
+            tmp.to_string()
+        };
+        let lets: Vec<Stmt> = names.iter().enumerate().map(|(i, n)| {
+            let field = Expr {
                 kind: ExprKind::FieldAccess {
-                    object: Box::new(Expr { kind: ExprKind::Var(tmp.to_string()), span }),
+                    object: Box::new(Expr { kind: ExprKind::Var(base.clone()), span }),
                     field: format!("_{}", i),
                 },
                 span,
-            },
-            span,
-        }).collect()
+            };
+            let fty = owned.and_then(|o| o.get(i));
+            let (annotation, expr) = match fty {
+                Some(crate::ast::Type::OwnedStr) => (Some(crate::ast::Type::Str), field),
+                Some(t) if !t.is_copy() && *t != crate::ast::Type::Str => {
+                    (None, Expr { kind: ExprKind::Ref { inner: Box::new(field) }, span })
+                }
+                _ => (None, field),
+            };
+            Stmt::Let { name: n.to_string(), annotation, expr, span }
+        }).collect();
+        pre.extend(lets);
+        pre
     };
     let fresh = || {
         let n = counter.get();
@@ -3488,10 +3530,18 @@ fn desugar_multi_payload(program: &mut Program) {
                             if args.len() == *n {
                                 let fields: Vec<(String, Expr)> = args.drain(..).enumerate()
                                     .map(|(i, a)| (format!("_{}", i), a)).collect();
-                                args.push(Expr {
+                                let lit = Expr {
                                     kind: ExprKind::StructLit { type_name: sname.clone(), type_name_span: span, fields },
                                     span,
-                                });
+                                };
+                                if owned_fields.contains_key(&(en.clone(), method.clone())) {
+                                    args.push(Expr {
+                                        kind: ExprKind::Call { name: "box".to_string(), name_span: span, args: vec![lit] },
+                                        span,
+                                    });
+                                } else {
+                                    args.push(lit);
+                                }
                             }
                         }
                     }
@@ -3507,7 +3557,7 @@ fn desugar_multi_payload(program: &mut Program) {
                                 let tmp = per_variant.entry((enum_name.clone(), variant.clone())).or_insert_with(&fresh).clone();
                                 *binding = tmp.clone();
                                 let names: Vec<&str> = list.split(',').collect();
-                                let stmts = unpack(&names, &tmp, arm.pattern_span);
+                                let stmts = unpack(&names, &tmp, arm.pattern_span, owned_fields.get(&(enum_name.clone(), variant.clone())));
                                 // A guard sees the bindings too.
                                 // (substituted in place: backends evaluate a guard
                                 // before the arm's statements run)
@@ -3542,12 +3592,13 @@ fn desugar_multi_payload(program: &mut Program) {
                 Stmt::WhileLet { pattern, pattern_span, body, .. } => (pattern, *pattern_span, body),
                 _ => return,
             };
-            if let Pattern::VariantWithBinding { binding, .. } = pattern {
+            if let Pattern::VariantWithBinding { binding, enum_name, variant } = pattern {
                 if let Some(list) = binding.strip_prefix("__intent_mp:").map(|l| l.to_string()) {
                     let tmp = fresh();
                     *binding = tmp.clone();
                     let names: Vec<&str> = list.split(',').collect();
-                    let mut stmts = unpack(&names, &tmp, span);
+                    let ofs = owned_fields.get(&(enum_name.clone(), variant.clone())).cloned();
+                    let mut stmts = unpack(&names, &tmp, span, ofs.as_ref());
                     stmts.append(body);
                     *body = stmts;
                 }
@@ -3925,6 +3976,16 @@ fn hoist_match_temporaries(body: &mut Vec<crate::ast::Stmt>) {
                 for a in args.iter_mut() {
                     if matches!(a.kind, ExprKind::AnonFn { .. }) {
                         take(a, out);
+                    } else if let ExprKind::Ref { inner } | ExprKind::RefMut { inner } = &mut a.kind {
+                        // 2026-12-27: `f(ref make_value())` -- borrow a
+                        // temporary: bind it to a hidden `let` first (it
+                        // lives, and is dropped, like a named local). It
+                        // used to be rejected ("'ref' can only borrow a
+                        // named variable or a struct field").
+                        if !matches!(inner.kind, ExprKind::Var(_) | ExprKind::FieldAccess { .. } | ExprKind::Index { .. }) {
+                            hoist_lambdas(inner, out);
+                            take(inner, out);
+                        }
                     } else {
                         hoist_lambdas(a, out);
                     }
@@ -7345,7 +7406,19 @@ fn resolve_enum_types_in_type(
         | Type::RefMut(inner)
         | Type::Atomic(inner)
         | Type::Mutex(inner)
-        | Type::Guard(inner) => resolve_enum_types_in_type(inner, enums),
+        | Type::Guard(inner)
+        // 2026-12-27: also through Box / slices, so a recursive enum's
+        // `Node(Box<Tree>)` payload is `Box<Enum Tree>`, not an
+        // unresolved `Box<Struct Tree>` ("must be assignable to
+        // Box<Tree>, got Box<Tree>").
+        | Type::Box(inner)
+        | Type::Slice(inner) => resolve_enum_types_in_type(inner, enums),
+        Type::Closure(params, ret) => {
+            for p in params {
+                resolve_enum_types_in_type(p, enums);
+            }
+            resolve_enum_types_in_type(ret, enums);
+        }
         Type::Array { element, .. } => resolve_enum_types_in_type(element, enums),
         Type::Channel(element, _) => resolve_enum_types_in_type(element, enums),
         Type::Tuple(elements) => {
@@ -9048,7 +9121,13 @@ fn try_rewrite_at_top(
         .iter()
         .filter(|v| v.payload.is_empty())
         .collect();
-    if payloaded.len() != 1 || payloadless.len() != 1 {
+    // 2026-12-27: a Result-shaped enum (exactly two variants, both
+    // payloaded): the first declared variant is the success case (`Ok`),
+    // the second the error case, whose payload is forwarded:
+    // `let v = try f();` -> `match f() { Ok(t) then .., Err(e) then
+    // return Result.Err(e) }`.
+    let result_shaped = enum_decl.variants.len() == 2 && payloaded.len() == 2;
+    if !result_shaped && (payloaded.len() != 1 || payloadless.len() != 1) {
         diagnostics.push(Diagnostic::new(
             first_try_span,
             format!(
@@ -9062,8 +9141,12 @@ fn try_rewrite_at_top(
         ).with_elaboration(crate::diagnostic_elaborations::try_desugar_restricted()));
         return;
     }
-    let some_variant = payloaded[0].name.clone();
-    let none_variant = payloadless[0].name.clone();
+    let (some_variant, none_variant) = if result_shaped {
+        (enum_decl.variants[0].name.clone(), enum_decl.variants[1].name.clone())
+    } else {
+        (payloaded[0].name.clone(), payloadless[0].name.clone())
+    };
+    TRY_ERR_HAS_PAYLOAD.with(|f| f.set(result_shaped));
     // Extract the trailing Return's expr; the recursive
     // rewriter operates on (stmts, tail_expr).
     let return_expr = match &body[last_idx] {
@@ -9094,6 +9177,12 @@ fn try_rewrite_at_top(
 /// of the remaining stmts + tail. Recurses on the inner stmts
 /// so multiple `try`s in the same body get nested matches
 /// (closure #218). Returns the (possibly-shortened) stmts that
+thread_local! {
+    /// Set by the try desugar for the function being rewritten: the
+    /// early-return variant carries a payload (Result's `Err(e)`).
+    static TRY_ERR_HAS_PAYLOAD: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
 /// preceded the first try plus the new tail expression.
 fn try_rewrite_block_stmts(
     mut stmts: Vec<Stmt>,
@@ -9158,15 +9247,34 @@ fn try_rewrite_block_stmts(
         },
         span: try_span,
     };
-    let none_arm_body = Expr {
-        kind: ExprKind::FieldAccess {
-            object: Box::new(Expr {
-                kind: ExprKind::Var(return_enum_name.to_string()),
-                span: try_span,
-            }),
-            field: none_variant.to_string(),
-        },
-        span: try_span,
+    let err_payload = TRY_ERR_HAS_PAYLOAD.with(|f| f.get());
+    let err_binding = format!("__try_err_{}", *counter);
+    *counter += 1;
+    let none_arm_body = if err_payload {
+        // Result: forward the error payload -- `Result.Err(e)`.
+        Expr {
+            kind: ExprKind::MethodCall {
+                receiver: Box::new(Expr {
+                    kind: ExprKind::Var(return_enum_name.to_string()),
+                    span: try_span,
+                }),
+                method: none_variant.to_string(),
+                method_span: try_span,
+                args: vec![Expr { kind: ExprKind::Var(err_binding.clone()), span: try_span }],
+            },
+            span: try_span,
+        }
+    } else {
+        Expr {
+            kind: ExprKind::FieldAccess {
+                object: Box::new(Expr {
+                    kind: ExprKind::Var(return_enum_name.to_string()),
+                    span: try_span,
+                }),
+                field: none_variant.to_string(),
+            },
+            span: try_span,
+        }
     };
     let match_expr = Expr {
         kind: ExprKind::Match {
@@ -9183,9 +9291,17 @@ fn try_rewrite_block_stmts(
                     body: some_arm_body,
                 },
                 MatchArm {
-                    pattern: Pattern::Variant {
-                        enum_name: return_enum_name.to_string(),
-                        variant: none_variant.to_string(),
+                    pattern: if err_payload {
+                        Pattern::VariantWithBinding {
+                            enum_name: return_enum_name.to_string(),
+                            variant: none_variant.to_string(),
+                            binding: err_binding,
+                        }
+                    } else {
+                        Pattern::Variant {
+                            enum_name: return_enum_name.to_string(),
+                            variant: none_variant.to_string(),
+                        }
                     },
                     pattern_span: try_span,
                     guard: None,
@@ -15359,6 +15475,11 @@ fn check_one_stmt(
                     if matches!(raw.ty(), Type::OwnedStr)
                         && matches!(annotation, Type::Str)
                         && !matches!(raw.expr.kind, TypedExprKind::Var(_))
+                        // a field read is a borrow of storage someone else
+                        // owns, not a fresh temporary: taking ownership
+                        // freed it twice (`let n: Str = obj.name;`,
+                        // 2026-12-27)
+                        && !matches!(raw.expr.kind, TypedExprKind::FieldAccess { .. })
                         && !function.name.starts_with("__poll_")
                     {
                         let synth = owned_str_coerce_synth_name();
@@ -25448,7 +25569,14 @@ fn check_ref_mut(
                 );
                 return CheckedExpr::fallback_integer(span);
             };
-            let Type::Struct(struct_name) = info.ty.deref() else {
+            // 2026-12-27: a `Box<Struct>` binding works too (borrow a
+            // field of the boxed struct) -- e.g. an `if let` payload.
+            let boxed_struct = match info.ty.deref() {
+                Type::Box(b) => match &**b { Type::Struct(n) => Some(n.clone()), _ => None },
+                _ => None,
+            };
+            let deref_ty = match &boxed_struct { Some(n) => Type::Struct(n.clone()), None => info.ty.deref().clone() };
+            let Type::Struct(struct_name) = &deref_ty else {
                 diagnostics.push(
                     Diagnostic::new(
                         object.span,
@@ -25658,7 +25786,14 @@ fn check_ref(
                 );
                 return CheckedExpr::fallback_integer(span);
             };
-            let Type::Struct(struct_name) = info.ty.deref() else {
+            // 2026-12-27: a `Box<Struct>` binding works too (borrow a
+            // field of the boxed struct) -- e.g. an `if let` payload.
+            let boxed_struct = match info.ty.deref() {
+                Type::Box(b) => match &**b { Type::Struct(n) => Some(n.clone()), _ => None },
+                _ => None,
+            };
+            let deref_ty = match &boxed_struct { Some(n) => Type::Struct(n.clone()), None => info.ty.deref().clone() };
+            let Type::Struct(struct_name) = &deref_ty else {
                 diagnostics.push(
                     Diagnostic::new(
                         object.span,
@@ -27379,6 +27514,25 @@ fn check_call(
         // moving). v1 only supports Copy inner types so this
         // is sound.
         "unbox" => return check_unbox_builtin(args, env, signatures, span, diagnostics),
+        // 2026-12-27: internal (multi-field owned enum variants): a `ref`
+        // view of a boxed struct from a `Box<S>` view or a `ref Box<S>`.
+        "__box_view" if args.len() == 1 => {
+            let a = check_expr(&args[0], env, signatures, diagnostics);
+            let (inner, op) = match a.ty().clone() {
+                Type::Box(i) => ((*i).clone(), "__box_as_ref"),
+                Type::Ref(b) | Type::RefMut(b) => match *b {
+                    Type::Box(i) => ((*i).clone(), "__box_deref_ref"),
+                    other => (other, "__box_as_ref"),
+                },
+                other => (other, "__box_as_ref"),
+            };
+            return CheckedExpr::new(
+                TypedExprKind::Call { name: op.to_string(), name_span: span, args: vec![a.expr] },
+                Type::Ref(Box::new(inner)),
+                None,
+                span,
+            );
+        }
         "vec" => return check_vec_builtin(args, env, signatures, span, diagnostics),
         "vec_with_capacity" => {
             // Fallback when called without a usable type annotation.
@@ -31229,6 +31383,9 @@ fn check_box_builtin(
         // consume_if_moved_var below so its own scope-exit Drop
         // doesn't double-free.
         Type::Vec(_) | Type::OwnedStr => true,
+        // 2026-12-27: Box<Enum> -- the recursive-enum shape
+        // (`enum Tree { Leaf(i64), Node(Box<Tree>) }`).
+        Type::Enum(_) => true,
         _ => false,
     };
     if !is_supported {
@@ -40197,6 +40354,27 @@ fn coerce_checked(
 ) -> CheckedExpr {
     if checked.ty() == target {
         return checked;
+    }
+    // 2026-12-27: `ref Box<T>` where `ref T` is wanted -- borrow the boxed
+    // value (one pointer load). This is how a recursive enum is walked:
+    // `fn depth(t: ref Tree) -> i64 { .. Tree.Node(b) then 1 + depth(b) }`
+    // where `b: ref Box<Tree>`.
+    if let (Type::Ref(want), Type::Ref(have)) = (target, checked.ty()) {
+        if let Type::Box(inner) = &**have {
+            if **inner == **want {
+                let sp = checked.expr.span;
+                return CheckedExpr::new(
+                    TypedExprKind::Call {
+                        name: "__box_deref_ref".to_string(),
+                        name_span: sp,
+                        args: vec![checked.expr],
+                    },
+                    target.clone(),
+                    None,
+                    sp,
+                );
+            }
+        }
     }
 
     // 2026-12-26: `let v: u8 = if b { 250 } else { 5 };` -- an integer

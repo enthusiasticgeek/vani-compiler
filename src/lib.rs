@@ -4021,12 +4021,8 @@ mod tests {
             enum L { Cons(i64, Box<L>), Nil }
             fn main() -> i64 { return 0; }
         "#;
-        let errors = compile(owned).expect_err("owned field in a multi-field variant still gates");
-        assert!(
-            errors.iter().any(|e| e.message.contains("multi-field variant")),
-            "expected the multi-field diagnostic, got: {:?}",
-            errors
-        );
+        // 2026-12-27: owned fields are supported too (a boxed hidden struct).
+        compile(owned).expect("owned field in a multi-field variant compiles");
     }
 
     #[test]
@@ -15330,14 +15326,9 @@ mod tests {
             }
         "#;
 
-        let errors = compile(source).expect_err("borrowing a call result should fail");
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.message.contains("can only borrow a named variable")),
-            "expected only-vars diagnostic, got: {:?}",
-            errors
-        );
+        // 2026-12-27: `ref <temporary>` as a call argument is bound to a
+        // hidden local first, so borrowing a call result now compiles.
+        compile(source).expect("borrowing a call result compiles");
     }
 
     #[test]

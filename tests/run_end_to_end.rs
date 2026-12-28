@@ -17283,3 +17283,28 @@ fn str_reverse_keeps_utf8_characters_intact() {
         assert_eq!(code, Some(0), "stderr: {err}");
     }
 }
+
+// 2026-12-27: `try` on a Result (forwards the Err payload), recursive enums
+// through Box (borrowed walk via `ref Box<T>` -> `ref T`, leak-free
+// iterative drop, deep chains), and multi-field variants with owned fields
+// (Copy fields bind by value, OwnedStr as Str, others as `ref`).
+#[test]
+fn try_result_recursive_enums_and_owned_multi_field_variants() {
+    let src = "fn parse_pos(s: Str) -> Result<i64, Str> {\n  let v: i64 = option_unwrap_or(parse_int(s), -1);\n  if v < 0 { return Result.Err(\"bad\"); }\n  return Result.Ok(v);\n}\nfn sum2(a: Str, b: Str) -> Result<i64, Str> {\n  let x: i64 = try parse_pos(a);\n  let y: i64 = try parse_pos(b);\n  if x > 100 { return Result.Err(\"big\"); }\n  return Result.Ok(x + y);\n}\nfn show(r: Result<i64, Str>) { match r { Result.Ok(v) then { print v; } Result.Err(e) then { print e; } } }\nenum Tree { Leaf(i64), Node(Box<Tree>) }\nfn depth(t: ref Tree) -> i64 { return match t { Tree.Leaf(v) then v, Tree.Node(b) then 1 + depth(b) }; }\nfn build(n: i64) -> Tree { if n == 0 { return Tree.Leaf(100); } return Tree.Node(box(build(n - 1))); }\nenum Lst { Nil, Item(OwnedStr), More(Box<Lst>) }\nfn chain(n: i64) -> Lst { let l: Lst = Lst.Item(\"leaf\" + \"\"); let i: i64 = 0; while i < n { l = Lst.More(box(l)); i = i + 1; } return l; }\nenum Shape { Named(OwnedStr, Vec<i64>), Pt(i64, i64), Empty }\nfn size(s: ref Shape) -> i64 { return match s { Shape.Named(n, v) then len(v) as i64, Shape.Pt(x, y) then x + y, Shape.Empty then 0 }; }\nfn main() -> i64 {\n  show(sum2(\"3\", \"4\")); show(sum2(\"3\", \"x\")); show(sum2(\"300\", \"1\"));\n  let t: Tree = build(1000);\n  print depth(ref t);\n  let d: Lst = chain(1000000);\n  let a: Shape = Shape.Named(\"box\" + \"\", vec(1, 2, 3));\n  print size(ref a);\n  if let Shape.Named(n, v) = a { print n, v[2]; }\n  print size(ref Shape.Pt(3, 4));\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("try-rec-owned", src) {
+        assert_eq!(out, "7\nbad\nbig\n1100\n3\nbox 3\n7\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: a struct with a Vec<i64> field emitted the Vec bundle (with
+// its Option-returning helpers) before `Enum_Option__i64`'s typedef, so any
+// such program that also used Option failed to compile on the C backend.
+#[test]
+fn struct_with_vec_field_and_option_compiles_on_c() {
+    let src = "struct S { v: Vec<i64> }\nfn main() -> i64 {\n  let s: S = S { v: vec(1, 2) };\n  print option_unwrap_or(parse_int(\"5\"), 0), len(s.v);\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("struct-vec-option", src) {
+        assert_eq!(out, "5 2\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}
