@@ -63,6 +63,13 @@ Last updated: 2026-07-31
 - [x] Recursive enums through `Box` (done 2026-12-27).
 - [x] Multi-field enum variants with owned fields (done 2026-12-27; field
   bindings are borrows: Str view / `ref`).
+- [x] LLVM: hoist every loop-body temporary `alloca` to the entry block (done 2026-12-28)
+  (array literals, spill slots, ...). A per-iteration alloca grows the
+  stack each iteration (a 1M-iteration loop building an enum overflowed;
+  all sites fixed). The earlier "hang" was the bulk rewrite turning the
+  helper's own fallback into a self-call; test: loop_body_temporaries_*.
+- [ ] Unicode case mapping for `str_to_upper` / `str_to_lower` (ASCII
+  only today, documented). Needs case tables + special cases (`ß` -> `SS`).
 
 ## Medium (4–8 h each)
 

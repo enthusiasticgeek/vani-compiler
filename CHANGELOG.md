@@ -84,6 +84,9 @@
 
 ### Fixed
 
+- LLVM: temporaries built inside a loop body (array literals passed by value, enum constructors, tuples, struct literals, spill slots) were `alloca`s at the use site, so every iteration grew the stack and a long loop segfaulted; they now live in the function's entry block.
+- `str_to_upper` / `str_to_lower` are documented as ASCII-only (non-ASCII letters pass through unchanged).
+
 - C backend: a program with a struct holding a `Vec<i64>` field that also used `Option` failed to compile ("unknown type name 'Enum_Option__i64'"); the Option typedef is now emitted before those Vec bundles.
 
 - LLVM: building a mixed-payload enum inside a loop allocated a stack temporary per iteration (a 1M-iteration loop overflowed the stack); the temporary is now in the entry block.

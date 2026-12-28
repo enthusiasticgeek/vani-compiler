@@ -17308,3 +17308,17 @@ fn struct_with_vec_field_and_option_compiles_on_c() {
         assert_eq!(code, Some(0), "stderr: {err}");
     }
 }
+
+
+// 2026-12-28: LLVM emitted per-expression temporaries (array literals passed
+// by value, enum constructors, tuples, struct literals) as an `alloca` at
+// the use site, so a loop grew the stack every iteration and a long loop
+// segfaulted (2M iterations here). They now live in the entry block.
+#[test]
+fn loop_body_temporaries_do_not_grow_the_stack() {
+    let src = "struct P { a: i64, b: [i64; 4] }\nenum E { A(i64), B(f64), C }\nfn sum4(x: [i64; 4]) -> i64 { return x[0] + x[3]; }\nfn tag(e: E) -> i64 { return match e { E.A(v) then v, E.B(f) then 2, E.C then 3 }; }\nfn main() -> i64 {\n  let i: i64 = 0;\n  let s: i64 = 0;\n  while i < 2000000 {\n    s = s + sum4([i, 1, 2, 3]);\n    s = s + tag(E.A(1)) + tag(E.B(0.5));\n    let t: (i64, i64) = (i, 2);\n    let p: P = P { a: 1, b: [1, 2, 3, 4] };\n    s = s + t.1 + p.b[3] - s / 2;\n    i = i + 1;\n  }\n  print i;\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("loop-temps-stack", src) {
+        assert_eq!(out, "2000000\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}

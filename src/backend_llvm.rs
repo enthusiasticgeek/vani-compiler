@@ -3783,7 +3783,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
                     ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
                 } else {
-                    out.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
+                    emit_temp_alloca(ctx, out, &addr, &s_ty);
                 }
                 out.push_str(&format!(
                     "  store {} {}, {}* {}\n",
@@ -3834,7 +3834,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 if !ctx.loops.is_empty() && !ctx.skip_alloca_hoisting {
                     ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", addr, agg));
                 } else {
-                    out.push_str(&format!("  {} = alloca {}\n", addr, agg));
+                    emit_temp_alloca(ctx, out, &addr, &agg);
                 }
                 // Use the string form so struct / tuple
                 // elements render their `%Struct_<Name>` /
@@ -3930,7 +3930,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             // where they appear in the function body. Skipped for outlined functions
             // (skip_alloca_hoisting=true) where the two-pass flush isn't available.
             if ctx.skip_alloca_hoisting {
-                out.push_str(&format!("  {} = alloca {}\n", addr, lty));
+                emit_temp_alloca(ctx, out, &addr, &lty);
             } else {
                 ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", addr, lty));
             }
@@ -5138,7 +5138,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                 if has_owning || has_user_drop {
                     let s_ty = format!("%Struct_{}", llvm_mangle_ident(struct_name));
                     let addr = format!("{}.{}.addr", ctx.fresh_tmp(), "_intent_discard");
-                    out.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
+                    emit_temp_alloca(ctx, out, &addr, &s_ty);
                     out.push_str(&format!(
                         "  store {} {}, {}* {}\n",
                         s_ty, value, s_ty, addr
@@ -5593,7 +5593,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             if !ctx.skip_alloca_hoisting {
                 ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
             } else {
-                out.push_str(&format!("  {} = alloca {}\n", i_addr, lty));
+                emit_temp_alloca(ctx, out, &i_addr, &lty);
             }
             out.push_str(&format!("  store {} {}, {}* {}\n", lty, start_v, lty, i_addr));
             // Save and restore the previous binding for `var` so
@@ -6204,7 +6204,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
             // in this function: two `for x in ...` loops both emitted
             // `%x.addr` ("multiple definition of local value", 2026-12-27).
             let var_addr = let_slot_name(ctx, var);
-            out.push_str(&format!("  {} = alloca {}\n", var_addr, elt_lty));
+            emit_temp_alloca(ctx, out, &var_addr, &elt_lty);
             // The loop variable is scoped to the loop: remember any outer
             // binding of the same name and restore it at the exit, or
             // `for x in xs {..} return x;` read the loop's last element
@@ -11845,7 +11845,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     } else {
                         let v = emit_expr(xs_arg, ctx, out);
                         let p = ctx.fresh_tmp();
-                        out.push_str(&format!("  {} = alloca {}\n", p, arr_ty));
+                        emit_temp_alloca(ctx, out, &p, &arr_ty);
                         out.push_str(&format!(
                             "  store {} {}, {}* {}\n",
                             arr_ty, v, arr_ty, p
@@ -12236,7 +12236,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                             tag_v, e_ty, slot_v
                         ));
                         let dest_slot = ctx.fresh_tmp();
-                        out.push_str(&format!("  {} = alloca {}\n", dest_slot, e_ty));
+                        emit_temp_alloca(ctx, out, &dest_slot, &e_ty);
                         out.push_str(&format!(
                             "  store {} {}, {}* {}\n",
                             e_ty, slot_v, e_ty, dest_slot
@@ -19001,7 +19001,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         if !ctx.skip_alloca_hoisting {
                             ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", t, agg));
                         } else {
-                            out.push_str(&format!("  {} = alloca {}\n", t, agg));
+                            emit_temp_alloca(ctx, out, &t, &agg);
                         }
                         t
                     }
@@ -19074,7 +19074,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 if let Some(lowered) = llvm_ffi_struct_lowered_ty(&expr.ty) {
                     let struct_ty = llvm_type_string(&expr.ty);
                     let spill = ctx.fresh_tmp();
-                    out.push_str(&format!("  {} = alloca {}\n", spill, lowered));
+                    emit_temp_alloca(ctx, out, &spill, &lowered);
                     out.push_str(&format!(
                         "  store {} {}, {}* {}\n",
                         lowered, dest, lowered, spill
@@ -19484,7 +19484,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 if !ctx.skip_alloca_hoisting {
                     ctx.alloca_preamble.push_str(&format!("  {} = alloca {}\n", slot, agg));
                 } else {
-                    out.push_str(&format!("  {} = alloca {}\n", slot, agg));
+                    emit_temp_alloca(ctx, out, &slot, &agg);
                 }
                 let direct = matches!(&array.kind, TypedExprKind::Call { name, .. } if is_sret_fn(name));
                 let saved = (ctx.sret_dest_override.take(), ctx.sret_consumed);
@@ -19647,7 +19647,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 let s_ty = vec_struct_name(element);
                 let v = emit_expr(array, ctx, out);
                 let spill = ctx.fresh_tmp();
-                out.push_str(&format!("  {} = alloca {}\n", spill, s_ty));
+                emit_temp_alloca(ctx, out, &spill, &s_ty);
                 out.push_str(&format!(
                     "  store {} {}, {}* {}\n",
                     s_ty, v, s_ty, spill
@@ -20365,7 +20365,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         // original source name for the `ctx.locals`
                         // lookup-table key below.
                         let addr = format!("{}.{}.addr", ctx.fresh_tmp(), llvm_mangle_ident(bname));
-                        out.push_str(&format!("  {} = alloca {}\n", addr, bty_ll));
+                        emit_temp_alloca(ctx, out, &addr, &bty_ll);
                         out.push_str(&format!(
                             "  store {} {}, {}* {}\n",
                             bty_ll, extracted, bty_ll, addr
@@ -20485,7 +20485,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                 _ => unreachable!("ArrayLit ty must be Array"),
             };
             let addr = ctx.fresh_tmp();
-            out.push_str(&format!("  {} = alloca {}\n", addr, array_ty));
+            emit_temp_alloca(ctx, out, &addr, &array_ty);
             for (i, e) in elements.iter().enumerate() {
                 let v = emit_expr(e, ctx, out);
                 let p = ctx.fresh_tmp();
@@ -20545,7 +20545,7 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                         let value = emit_expr(rhs, ctx, out);
                         let lty = llvm_type_string(ty);
                         let addr = format!("{}.{}.addr", ctx.fresh_tmp(), llvm_mangle_ident(name));
-                        out.push_str(&format!("  {} = alloca {}\n", addr, lty));
+                        emit_temp_alloca(ctx, out, &addr, &lty);
                         out.push_str(&format!(
                             "  store {} {}, {}* {}\n",
                             lty, value, lty, addr
@@ -20844,7 +20844,7 @@ fn emit_vec_bool_let_from_literal(
     out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 2\n", s2, s_ty, s1, cap));
 
     let addr = let_slot_name(ctx, name);
-    out.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
+    emit_temp_alloca(ctx, out, &addr, &s_ty);
     out.push_str(&format!("  store {} {}, {}* {}\n", s_ty, s2, s_ty, addr));
     ctx.locals.insert(
         name.to_string(),
@@ -20917,7 +20917,7 @@ fn emit_vec_bool_literal_value(args: &[TypedExpr], ctx: &mut FnCtx, out: &mut St
     out.push_str(&format!("  {} = insertvalue {} {}, i64 {}, 2\n", s2, s_ty, s1, cap));
 
     let scratch = ctx.fresh_tmp();
-    out.push_str(&format!("  {} = alloca {}\n", scratch, s_ty));
+    emit_temp_alloca(ctx, out, &scratch, &s_ty);
     out.push_str(&format!("  store {} {}, {}* {}\n", s_ty, s2, s_ty, scratch));
 
     for (i, e) in args.iter().enumerate() {
@@ -21078,7 +21078,7 @@ fn emit_vec_let_from_literal(
 
     // Alloca + store into the binding.
     let addr = let_slot_name(ctx, name);
-    out.push_str(&format!("  {} = alloca {}\n", addr, s_ty));
+    emit_temp_alloca(ctx, out, &addr, &s_ty);
     out.push_str(&format!("  store {} {}, {}* {}\n", s_ty, s2, s_ty, addr));
     ctx.locals.insert(
         name.to_string(),
@@ -50686,7 +50686,7 @@ fn emit_parallel_for_via_gomp(
 
     // -- Call site in the parent function (writes to `out`). --
     let ctx_alloca = ctx.fresh_tmp();
-    out.push_str(&format!("  {} = alloca {}\n", ctx_alloca, ctx_ty));
+    emit_temp_alloca(ctx, out, &ctx_alloca, &ctx_ty);
     let sp = ctx.fresh_tmp();
     out.push_str(&format!(
         "  {} = getelementptr {}, {}* {}, i32 0, i32 0\n",

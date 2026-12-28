@@ -455,8 +455,8 @@ vāṇī ships a rich set of string builtins.
 | `str_contains(s, sub)` | `Str, Str -> bool` | substring test |
 | `str_starts_with(s, pre)` | `Str, Str -> bool` | prefix test |
 | `str_ends_with(s, suf)` | `Str, Str -> bool` | suffix test |
-| `str_to_upper(s)` | `Str -> OwnedStr` | uppercase copy |
-| `str_to_lower(s)` | `Str -> OwnedStr` | lowercase copy |
+| `str_to_upper(s)` | `Str -> OwnedStr` | uppercase copy (ASCII letters only: `"straße é"` stays `"STRAßE é"`) |
+| `str_to_lower(s)` | `Str -> OwnedStr` | lowercase copy (ASCII letters only: `"ÉCOLE"` becomes `"École"`) |
 | `str_trim(s)` | `Str -> OwnedStr` | strip leading/trailing whitespace |
 | `str_replace(s, from, to)` | `Str, Str, Str -> OwnedStr` | replace all occurrences |
 | `str_split(s, sep)` | `Str, Str -> Vec<OwnedStr>` | split on separator |
