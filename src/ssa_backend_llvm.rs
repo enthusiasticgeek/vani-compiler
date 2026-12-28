@@ -6365,8 +6365,14 @@ fn emit_vec_call(
             // Pre-allocate a Vec<T> with capacity = args[0], len = 0.
             // No elements stored; subsequent push_mut calls will never
             // realloc until the capacity is exhausted.
-            let elt_bits =
-                crate::backend_llvm::vec_element_byte_size(element) as i64;
+            // Vec<bool> is packed into i64 words: a word per element
+            // (over-allocates; the 1-byte size made the first push write
+            // 8 bytes into a 1-byte buffer, 2026-12-28).
+            let is_bool = matches!(element, Type::Bool);
+            let elt_bits = if is_bool { 8 } else {
+                crate::backend_llvm::vec_element_byte_size(element) as i64
+            };
+            let elt_ty = if is_bool { "i64".to_string() } else { elt_ty.clone() };
             let n_op = operand_str(&args[0]);
             let raw = format!("%v_{}.raw", result.0);
             let bytes = format!("%v_{}.bytes", result.0);
@@ -6451,6 +6457,17 @@ fn emit_vec_call(
                     v
                 } else {
                     operand_str(a).to_string()
+                };
+                // a Vec<dyn> owns a heap copy of each element's data
+                let value_str = if let Type::Object(iface) = element {
+                    let o = format!("%v_{}.own{}", result.0, i);
+                    out.push_str(&format!(
+                        "  {o} = call {e} @intent_dyn_own_{i}({e} {v})\n",
+                        o = o, e = elt_ty, i = iface, v = value_str
+                    ));
+                    o
+                } else {
+                    value_str
                 };
                 out.push_str(&format!(
                     "  store {} {}, {}* {}\n",

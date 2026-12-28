@@ -514,6 +514,10 @@ pub fn emit_c(program: &TypedProgram) -> String {
     fn vec_element_has_user_struct(ty: &Type) -> bool {
         match ty {
             Type::Struct(_) => true,
+            // 2026-12-28: a payloaded enum is a struct typedef emitted
+            // later too (`struct R { ks: Vec<K> }` with `enum K { A, B(i64) }`
+            // failed: "unknown type name 'Enum_K'").
+            Type::Enum(_) => true,
             // Phase 1.2 (2026-06-07): `dyn Iface` fat-pointer
             // typedef is emitted by `emit_dyn_iface_typedefs`
             // BELOW the early Vec-bundle pass, so any
@@ -1719,6 +1723,20 @@ pub fn emit_c(program: &TypedProgram) -> String {
         }
         emit_vec_bundle(element, &mut body);
     }
+    // 2026-12-28: each type stored as `dyn Iface` gets a drop and a deep
+    // clone in its vtable, built on its Vec<T> bundle's `__free`/`__clone`
+    // (one-element Vec over the heap block). Make sure the bundle exists.
+    for iface in collect_used_dyn_ifaces(program) {
+        for tn in crate::ast::impls_for_iface(&iface) {
+            let t = Type::Struct(tn);
+            if t.is_copy() || element_types.contains(&t) || emitted_vec_bundles.contains(&element_tag(&t)) {
+                continue;
+            }
+            emit_vec_bundle(&t, &mut body);
+            element_types.push(t.clone());
+            emitted_vec_bundles.insert(element_tag(&t));
+        }
+    }
 
     // Closure #350: emit `intent_str_split` after the Vec
     // bundles so its `intent_vec_owned_str` return type is in
@@ -2163,7 +2181,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         // 2026-12-26: a failed allocation in a runtime helper reports and
         // exits 3 like every other trap (it was a bare abort(), exit 134;
         // the LLVM backend prints "out of memory" and exits 3).
-        out.push_str("static void intent_oom(void) __attribute__((noreturn, unused));\nstatic void intent_oom(void) { fprintf(stderr, \"out of memory\\n\"); fflush(stdout); exit(3); }\n/* NaN prints as nan whatever its sign bit (2026-12-27). */\nstatic inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n/* Shortest round-trip float text: fewest %.*g digits that read back as the same value (as a float when f32). 2026-12-27. */\nstatic __attribute__((unused)) void intent_fshort(char* b, double x, int f32) { x = intent_fcanon(x); int p = 1; while (p < 17) { snprintf(b, 40, \"%.*g\", p, x); double r = strtod(b, 0); if (f32 ? ((float)r == (float)x) : (r == x)) break; p++; } if (p == 17) snprintf(b, 40, \"%.17g\", x); double ax = x < 0 ? -x : x; if (ax >= 1.0 && ax < 1e21) { while (__builtin_strchr(b, 'e') && p < 21) { p++; snprintf(b, 40, \"%.*g\", p, x); } } }\n");
+        out.push_str("static void intent_oom(void) __attribute__((noreturn, unused));\nstatic void intent_oom(void) { fprintf(stderr, \"out of memory\\n\"); fflush(stdout); exit(3); }\n/* NaN prints as nan whatever its sign bit (2026-12-27). */\nstatic inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n/* Vec<dyn>: copy a fat pointer's data to the heap (2026-12-28). */\ntypedef struct { uint64_t size; void (*drop)(void*); void* (*clone)(const void*); } intent_dyn_hdr;\n#define INTENT_DYN_HDR(d) ((const intent_dyn_hdr*)(const void*)(d).vtable)\n#define INTENT_DYN_OWN(d) ({ __typeof__(d) __dd = (d); uint64_t __dz = INTENT_DYN_HDR(__dd)->size; void* __dp = malloc(__dz ? __dz : 1); if (!__dp) intent_oom(); memcpy(__dp, __dd.data, __dz); __dd.data = __dp; __dd; })\n#define INTENT_DYN_CLONE(d) ({ __typeof__(d) __dd = (d); __dd.data = INTENT_DYN_HDR(__dd)->clone(__dd.data); __dd; })\n#define INTENT_DYN_FREE(d) do { __typeof__(d) __dd = (d); INTENT_DYN_HDR(__dd)->drop(__dd.data); } while (0)\n/* Shortest round-trip float text: fewest %.*g digits that read back as the same value (as a float when f32). 2026-12-27. */\nstatic __attribute__((unused)) void intent_fshort(char* b, double x, int f32) { x = intent_fcanon(x); int p = 1; while (p < 17) { snprintf(b, 40, \"%.*g\", p, x); double r = strtod(b, 0); if (f32 ? ((float)r == (float)x) : (r == x)) break; p++; } if (p == 17) snprintf(b, 40, \"%.17g\", x); double ax = x < 0 ? -x : x; if (ax >= 1.0 && ax < 1e21) { while (__builtin_strchr(b, 'e') && p < 21) { p++; snprintf(b, 40, \"%.*g\", p, x); } } }\n");
         out.push_str(PRINT_LOCK_C);
         if uses_slices { out.push_str(&slice_typedefs()); }
         // Bug found 2026-08-04 by `tools/localfuzz`: a bare (no
@@ -12118,7 +12136,40 @@ pub(crate) fn emit_vec_bundle_typedef(element: &Type, out: &mut String) {
     ));
 }
 
+/// 2026-12-28: a `Vec<dyn Iface>` owns its elements: every store (push,
+/// insert, set, the `vec(...)` literal, clone) copies the element's data
+/// to the heap (`INTENT_DYN_OWN`, sized by the vtable's `__size`), and
+/// free releases each one. The fat pointers used to point at the
+/// caller's stack temporaries, so a Vec<dyn> returned from a function,
+/// or filled in a loop, read dead stack memory.
 pub(crate) fn emit_vec_bundle(element: &Type, out: &mut String) {
+    let start = out.len();
+    emit_vec_bundle_inner(element, out);
+    if !matches!(element, Type::Object(_)) {
+        return;
+    }
+    let sn = vec_c_struct(element);
+    let ct = c_element_storage(element);
+    let mut seg = out[start..].to_string();
+    for sig in [
+        format!("{sn}__push({sn} xs, {ct} v) {{", sn = sn, ct = ct),
+        format!("{sn}__push_mut({sn}* xs, {ct} v) {{", sn = sn, ct = ct),
+        format!("{sn}__push_unchecked({sn}* xs, {ct} v) {{", sn = sn, ct = ct),
+        format!("{sn}__insert({sn}* xs, uint64_t i, {ct} v) {{", sn = sn, ct = ct),
+        format!("{sn}__set_mut({sn}* xs, int64_t i, {ct} v) {{", sn = sn, ct = ct),
+    ] {
+        seg = seg.replace(&sig, &format!("{}\n    v = INTENT_DYN_OWN(v);", sig));
+    }
+    let from_copy = format!("if (n > 0) memcpy(v.data, init, n * sizeof({}));", ct);
+    seg = seg.replace(
+        &from_copy,
+        &format!("{}\n    for (uint64_t k = 0; k < n; ++k) v.data[k] = INTENT_DYN_OWN(v.data[k]);", from_copy),
+    );
+    out.truncate(start);
+    out.push_str(&seg);
+}
+
+fn emit_vec_bundle_inner(element: &Type, out: &mut String) {
     if *element == Type::Bool {
         emit_vec_bool_bundle(out);
         return;
@@ -12145,7 +12196,8 @@ pub(crate) fn emit_vec_bundle_functions(element: &Type, out: &mut String) {
     // emitting `"/* vec */"` for any Vec-element, which the C
     // compiler then choked on.
     let c_element = c_element_storage(element);
-    let element_is_copy = element.is_copy();
+    // a Vec<dyn> owns each element's heap data (see emit_vec_bundle)
+    let element_is_copy = element.is_copy() && !matches!(element, Type::Object(_));
     // Fixed-size array elements need memcpy-based slot
     // writes (C forbids `arr1 = arr2` via `=`). Phase 2c.
     let element_is_array = matches!(element, Type::Array { .. });
@@ -13511,6 +13563,7 @@ pub(crate) fn emit_array_typedefs_for(
 /// cleanup shape in one place.
 pub(crate) fn c_element_drop_old(slot: &str, ty: &Type) -> String {
     match ty {
+        Type::Object(_) => format!("\n        INTENT_DYN_FREE({slot});", slot = slot),
         Type::Vec(inner) => format!(
             "\n        {helper}({slot});",
             helper = vec_helper(inner, "free"),
@@ -13671,6 +13724,7 @@ pub(crate) fn c_element_drop_old(slot: &str, ty: &Type) -> String {
 /// `__clone`. New for #7.
 pub(crate) fn c_element_deep_clone(slot: &str, ty: &Type) -> String {
     match ty {
+        Type::Object(_) => format!("INTENT_DYN_CLONE({})", slot),
         Type::Vec(inner) => format!(
             "{helper}({slot})",
             helper = vec_helper(inner, "clone"),
@@ -13834,6 +13888,15 @@ fn emit_prototype(function: &TypedFunction, out: &mut String) {
 }
 
 fn emit_function(function: &TypedFunction, out: &mut String) {
+    VALUE_STRUCT_LOCALS.with(|v| {
+        let mut v = v.borrow_mut();
+        v.clear();
+        for p in &function.params {
+            if matches!(p.ty, Type::Struct(_)) {
+                v.insert(p.name.clone());
+            }
+        }
+    });
     // Closure #269: `extern "C" fn name(...) -> R;` emits a
     // forward declaration of the bare C symbol (no `fn_`
     // prefix, no `static` storage class) and returns. The
@@ -14202,7 +14265,26 @@ fn expr_is_loop_var(expr: &TypedExpr, loop_var: &str) -> bool {
     }
 }
 
+/// A `({ __dyn_src_N = ..; fat_ptr })` block from the dyn-coerce hoist.
+fn is_dyn_src_block(e: &crate::ir::TypedExpr) -> bool {
+    matches!(&e.kind, TypedExprKind::Block { stmts, .. }
+        if !stmts.is_empty() && stmts.iter().all(|s| matches!(s, TypedStmt::Let { name, .. } if name.starts_with("__dyn_src_"))))
+}
+
+thread_local! {
+    /// 2026-12-28: locals/params of the current function that are struct
+    /// VALUES in C (not pointers): `for k in ref r.ks` on a local `r` must
+    /// emit `v_r.ks`, not `(*v_r).ks`.
+    static VALUE_STRUCT_LOCALS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
 fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
+    if let TypedStmt::Let { name, ty, .. } = stmt {
+        VALUE_STRUCT_LOCALS.with(|v| {
+            if matches!(ty, Type::Struct(_)) { v.borrow_mut().insert(name.clone()); } else { v.borrow_mut().remove(name); }
+        });
+    }
     match stmt {
         TypedStmt::Let { name, ty, expr } => {
             // Closure #276 + Arc 5 polish: when the Let RHS is
@@ -15011,6 +15093,35 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                 // drop.
             }
         },
+        // 2026-12-28: `push(mut ref v, Struct { .. })` into a Vec<dyn I>: the
+        // dyn-coerce hoist wraps the temporary in a `({ T __dyn_src = ..;
+        // fat; })` argument, whose storage ends before the callee runs (so
+        // the callee read dead stack). Emit those hoisted lets as
+        // statements first, like the `let` path does, then the call.
+        TypedStmt::Discard { expr } if matches!(&expr.kind, TypedExprKind::Call { args, .. }
+            if args.iter().any(is_dyn_src_block)) =>
+        {
+            if let TypedExprKind::Call { name, args, name_span } = &expr.kind {
+                let mut new_args = Vec::new();
+                for a in args {
+                    if is_dyn_src_block(a) {
+                        if let TypedExprKind::Block { stmts, tail } = &a.kind {
+                            for st in stmts {
+                                emit_stmt(st, out);
+                            }
+                            new_args.push((**tail).clone());
+                            continue;
+                        }
+                    }
+                    new_args.push(a.clone());
+                }
+                let call = crate::ir::TypedExpr {
+                    kind: TypedExprKind::Call { name: name.clone(), args: new_args, name_span: *name_span },
+                    ..expr.clone()
+                };
+                emit_stmt(&TypedStmt::Discard { expr: call }, out);
+            }
+        }
         TypedStmt::Discard { expr } => {
             // BUG-156 (2026-08-09): `f(args);` (a discarded call,
             // no `let` binding) to an affine closure never freed
@@ -16022,7 +16133,11 @@ fn emit_for_iter(
         let head = parts.next().unwrap();
         let head_local = local_name(head);
         let rest: Vec<&str> = parts.collect();
-        format!("(*{}).{}", head_local, rest.join("."))
+        if VALUE_STRUCT_LOCALS.with(|v| v.borrow().contains(head)) {
+            format!("{}.{}", head_local, rest.join("."))
+        } else {
+            format!("(*{}).{}", head_local, rest.join("."))
+        }
     } else {
         local_name(collection)
     };
@@ -16040,10 +16155,13 @@ fn emit_for_iter(
             } else {
                 coll_local.clone()
             };
-            (
-                format!("{}.len", prefix),
-                format!("{}.data[{}]", prefix, idx),
-            )
+            // 2026-12-28: Vec<bool> is bit-packed; read the bit, not a word
+            let access = if matches!(underlying, Type::Vec(e) if **e == Type::Bool) {
+                format!("intent_vec_bool__get({}, {})", prefix, idx)
+            } else {
+                format!("{}.data[{}]", prefix, idx)
+            };
+            (format!("{}.len", prefix), access)
         }
         _ => return, // checker rejects other cases
     };
@@ -16071,6 +16189,14 @@ fn emit_for_iter(
             ct = c_element_storage(element_ty),
             name = elem_local,
             access = elem_access,
+        ));
+    } else if matches!(element_ty, Type::FnPtr(..)) {
+        // 2026-12-28: a fn-pointer element needs its real declarator; the
+        // storage spelling is `void*`, which C refuses to call.
+        out.push_str(&format!(
+            "    {} = {};\n",
+            format_declarator(element_ty, &elem_local),
+            elem_access
         ));
     } else {
         out.push_str(&format!(
@@ -18638,6 +18764,11 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // 2026-12-27: `ref Box<T>` -> `ref T` (T** -> T*): borrow the
         // boxed value, e.g. walking a recursive enum.
         // A Box<S> value already is the `S*` a `ref S` needs.
+        // Read a value through a `ref T` (a T*): `if let` on a reference.
+        "__deref_ref" if args.len() == 1 => {
+            let arg = emit_expr(&args[0]);
+            return format!("(*({}))", arg);
+        }
         "__box_as_ref" if args.len() == 1 => {
             let arg = emit_expr(&args[0]);
             return format!("({})", arg);
@@ -24840,6 +24971,8 @@ fn emit_dyn_iface_vtable_bodies(
             continue;
         };
         out.push_str(&format!("struct intent_vtbl_{} {{\n", iface));
+        // layout must match `intent_dyn_hdr`: size, drop, deep clone
+        out.push_str("    uint64_t __size;\n    void (*__drop)(void*);\n    void* (*__clone)(const void*);\n");
         for (idx, (_name, params, ret)) in methods.iter().enumerate() {
             let ret_ty = c_type_name(ret);
             let arg_decls: Vec<String> = std::iter::once("void*".to_string())
@@ -24923,8 +25056,24 @@ fn emit_dyn_iface_vtables(out: &mut String, used: &std::collections::HashSet<Str
                 ));
                 out.push_str("}\n");
             }
+            let st = Type::Struct(type_name.clone());
+            if !st.is_copy() {
+                let vs = vec_c_struct(&st);
+                out.push_str(&format!(
+                    "static INTENT_UNUSED void intent_dyndrop_{iface}_{t}(void* p) {{ {vs} v; v.data = (Struct_{t}*)p; v.len = 1; v.capacity = 1; {fr}(v); }}\n\
+static INTENT_UNUSED void* intent_dynclone_{iface}_{t}(const void* p) {{ {vs} v; v.data = (Struct_{t}*)p; v.len = 1; v.capacity = 1; return (void*){cl}(v).data; }}\n",
+                    iface = iface, t = type_name, vs = vs,
+                    fr = vec_helper(&st, "free"), cl = vec_helper(&st, "clone"),
+                ));
+            } else {
+                out.push_str(&format!(
+                    "static INTENT_UNUSED void intent_dyndrop_{iface}_{t}(void* p) {{ free(p); }}\n\
+static INTENT_UNUSED void* intent_dynclone_{iface}_{t}(const void* p) {{ void* q = malloc(sizeof(Struct_{t}) ? sizeof(Struct_{t}) : 1); if (!q) intent_oom(); memcpy(q, p, sizeof(Struct_{t})); return q; }}\n",
+                    iface = iface, t = type_name,
+                ));
+            }
             out.push_str(&format!(
-                "static const intent_vtbl_{iface} intent_vtbl_{iface}_{type_name} = {{\n",
+                "static const intent_vtbl_{iface} intent_vtbl_{iface}_{type_name} = {{\n    .__size = sizeof(Struct_{type_name}),\n    .__drop = intent_dyndrop_{iface}_{type_name},\n    .__clone = intent_dynclone_{iface}_{type_name},\n",
                 iface = iface,
                 type_name = type_name,
             ));

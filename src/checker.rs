@@ -13136,6 +13136,35 @@ fn fresh_loop_val_name() -> String {
     format!("__loop_val_{}", LOOP_VAL_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+/// 2026-12-28: calling a by-value `self` method through a vtable passes a
+/// bitwise copy of the stored object, and the method drops that copy on
+/// return -- freeing heap memory (an `OwnedStr`, a `Vec`) the `dyn` value
+/// still owns, so a second call is a double free. Rust rejects the same
+/// call through `&dyn`. Reject the coercion; the fix is `self: ref Self`.
+fn reject_dyn_by_value_self_owner(
+    from_ty: &Type,
+    iface: &str,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if from_ty.is_copy() {
+        return;
+    }
+    let Some(methods) = crate::ast::iface_methods_for(iface) else { return };
+    for (name, params, _) in methods.iter() {
+        if matches!(params.first(), Some(Type::Struct(_)) | Some(Type::Enum(_))) {
+            diagnostics.push(Diagnostic::new(
+                span,
+                format!(
+                    "cannot use `{}` as `dyn {}`: method '{}' takes `self` by value, and `{}` owns heap memory, so each call through the interface would free it -- declare it as `self: ref Self` (or `mut ref Self`)",
+                    from_ty, iface, name, from_ty
+                ),
+            ));
+            return;
+        }
+    }
+}
+
 fn make_dyn_coerce(
     value: TypedExpr,
     iface_name: String,
@@ -19649,7 +19678,25 @@ fn check_iflet_stmt(
     use crate::ir::{TypedExpr, TypedExprKind, TypedMatchArm, TypedStmt as TS};
     verify_call_args_in_expr(scrutinee, smt_facts, env, signatures, diagnostics);
     let scrut_checked = check_expr(scrutinee, env, signatures, diagnostics);
-    let enum_name = match scrut_checked.ty() {
+    // 2026-12-28: a `ref Enum` / `mut ref Enum` scrutinee works too (so
+    // does a statement `match` on one, which desugars to `if let`): the
+    // match runs through the reference, like a `match` expression on it.
+    let scrut_is_ref = matches!(scrut_checked.ty(), Type::Ref(i) | Type::RefMut(i) if matches!(**i, Type::Enum(_)));
+    // Read the enum through the reference into the (non-owning) if-let
+    // temporary, so every payload kind binds exactly as for a value.
+    let scrut_checked = if scrut_is_ref {
+        let inner = scrut_checked.ty().deref().clone();
+        let sp = scrut_checked.expr.span;
+        CheckedExpr::new(
+            TypedExprKind::Call { name: "__deref_ref".to_string(), name_span: sp, args: vec![scrut_checked.expr] },
+            inner,
+            None,
+            sp,
+        )
+    } else {
+        scrut_checked
+    };
+    let enum_name = match scrut_checked.ty().deref() {
         Type::Enum(n) => n.clone(),
         other => {
             diagnostics.push(Diagnostic::new(
@@ -23884,7 +23931,14 @@ fn check_expr(
                     );
                     return CheckedExpr::fallback_integer(expr.span);
                 };
-                let checked_v = check_expr(&found.1, env, signatures, diagnostics);
+                // `Bus { alive: vec_with_capacity(0) }`: the field's
+                // declared Vec type decides the element type, as a typed
+                // `let` does (it defaulted to Vec<i64>: "must be
+                // assignable to Vec<bool>, got Vec<i64>", 2026-12-28).
+                let checked_v = match try_elaborate_vec_with_capacity(&found.1, fty, env, signatures, diagnostics) {
+                    Some(e) => e,
+                    None => check_expr(&found.1, env, signatures, diagnostics),
+                };
                 if reject_owned_str_escape_into_field(
                     checked_v.ty(),
                     fty,
@@ -31227,6 +31281,7 @@ fn try_elaborate_box_to_dyn(
     // allocation containing the concrete value).
     consume_if_moved_var(&args[0], &checked_inner, env, diagnostics);
     let target_obj = Type::Object(iface_name.clone());
+    reject_dyn_by_value_self_owner(&checked_inner.expr.ty, &iface_name, expr.span, diagnostics);
     let coerce = make_dyn_coerce(
         checked_inner.expr,
         iface_name,
@@ -31626,6 +31681,7 @@ fn check_vec_builtin(
                         let type_name = names[idx].clone();
                         let elem_ty = element.expr.ty.clone();
                         let elem_span = args[idx].span;
+                        reject_dyn_by_value_self_owner(&elem_ty, &iface_name, elem_span, diagnostics);
                         let source_expr = if matches!(
                             &element.expr.kind,
                             TypedExprKind::Var(_)
@@ -40300,6 +40356,7 @@ fn explicit_cast(
             // Sanity: the impl must exist. The implicit-coercion
             // path (coerce_checked) emits a helpful diagnostic
             // if it doesn't; we mirror that by calling through.
+            reject_dyn_by_value_self_owner(&checked.expr.ty, &iface_name, span, diagnostics);
             let coerce = make_dyn_coerce(
                 checked.expr,
                 iface_name.clone(),
@@ -40544,6 +40601,7 @@ fn coerce_checked(
                                 // sources into synthetic lets so
                                 // the fat pointer data slot points
                                 // to a stable lvalue.
+                                reject_dyn_by_value_self_owner(&elem.ty, &iface_name, elem.span, diagnostics);
                                 let source_expr = if matches!(
                                     &elem.kind,
                                     TypedExprKind::Var(_)
@@ -40716,6 +40774,7 @@ fn coerce_checked(
             // Closure #276: hoist non-Var sources through a
             // synthetic let so the data slot resolves to a
             // stable lvalue at codegen time.
+            reject_dyn_by_value_self_owner(&checked.expr.ty, &iface_name, span, diagnostics);
             let coerce = make_dyn_coerce(
                 checked.expr,
                 iface_name.clone(),

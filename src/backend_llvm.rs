@@ -1882,6 +1882,16 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
             collect_vec_elements_ty(fty, &mut seen, &mut vec_elements);
         }
     }
+    // 2026-12-28: each non-Copy type stored as `dyn Iface` needs its
+    // Vec<T> helpers: the vtable's drop/clone slots call them.
+    for iface in collect_used_dyn_ifaces_llvm(program) {
+        for tn in crate::ast::impls_for_iface(&iface) {
+            let t = Type::Struct(tn);
+            if !t.is_copy() {
+                collect_vec_elements_ty(&Type::Vec(Box::new(t)), &mut seen, &mut vec_elements);
+            }
+        }
+    }
     // BUG-201 (2026-08-17, found via localfuzz): Vec-element struct
     // typedefs (`%intent_vec_T = type { T*, i64, i64 }`) must be
     // emitted BEFORE any user struct/enum/closure-env type that embeds
@@ -6169,6 +6179,22 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                             "  {} = getelementptr {}, {}* {}, i64 0, i32 0\n",
                             data_p, s_ty, s_ty, coll_addr
                         ));
+                        if **element == Type::Bool {
+                            // 2026-12-28: Vec<bool> is bit-packed in i64 words.
+                            let data_v = ctx.fresh_tmp();
+                            out.push_str(&format!("  {} = load i64*, i64** {}\n", data_v, data_p));
+                            let elem_fn = move |i_str: &str, c: &mut FnCtx, o: &mut String| {
+                                let (w, p, wv, b, sh, r) = (c.fresh_tmp(), c.fresh_tmp(), c.fresh_tmp(), c.fresh_tmp(), c.fresh_tmp(), c.fresh_tmp());
+                                o.push_str(&format!("  {} = lshr i64 {}, 6\n", w, i_str));
+                                o.push_str(&format!("  {} = getelementptr i64, i64* {}, i64 {}\n", p, data_v, w));
+                                o.push_str(&format!("  {} = load i64, i64* {}\n", wv, p));
+                                o.push_str(&format!("  {} = and i64 {}, 63\n", b, i_str));
+                                o.push_str(&format!("  {} = lshr i64 {}, {}\n", sh, wv, b));
+                                o.push_str(&format!("  {} = trunc i64 {} to i1\n", r, sh));
+                                r
+                            };
+                            (len_v, Box::new(elem_fn) as Box<dyn Fn(&str, &mut FnCtx, &mut String) -> String>)
+                        } else {
                         let data_v = ctx.fresh_tmp();
                         out.push_str(&format!(
                             "  {} = load {}*, {}** {}\n",
@@ -6187,6 +6213,7 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                             v
                         };
                         (len_v, Box::new(elem_fn))
+                        }
                     }
                     other => unreachable!(
                         "checker: for-iter over non-Array/non-Vec type {:?}",
@@ -11579,7 +11606,16 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     buf, raw, elt_ty
                 ));
                 for (i, a) in args.iter().enumerate() {
-                    let v = emit_expr(a, ctx, out);
+                    let mut v = emit_expr(a, ctx, out);
+                    // a Vec<dyn> owns a heap copy of each element's data
+                    if let Type::Object(iface) = &**element {
+                        let owned = ctx.fresh_tmp();
+                        out.push_str(&format!(
+                            "  {o} = call {e} @intent_dyn_own_{i}({e} {v})\n",
+                            o = owned, e = elt_ty, i = iface, v = v
+                        ));
+                        v = owned;
+                    }
                     let p = ctx.fresh_tmp();
                     out.push_str(&format!(
                         "  {} = getelementptr {}, {}* {}, i64 {}\n",
@@ -11618,9 +11654,14 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     Type::Vec(element) => element,
                     _ => unreachable!("vec_with_capacity() must return Vec<_>"),
                 };
-                let elt_ty = vec_element_value_str(element);
+                // Vec<bool> is packed into i64 words (capacity counted in
+                // bits): allocate a word per element (over-allocates, like C)
+                // so the first push doesn't write 8 bytes into a 1-byte buffer
+                // (heap corruption -> crash, 2026-12-28).
+                let is_bool = matches!(**element, Type::Bool);
+                let elt_ty = if is_bool { "i64".to_string() } else { vec_element_value_str(element) };
                 let s_ty = vec_struct_name(element);
-                let sizeof_expr = vec_element_size_expr(element);
+                let sizeof_expr = if is_bool { "8".to_string() } else { vec_element_size_expr(element) };
                 let n_val = emit_expr(&args[0], ctx, out);
                 // cap = max(n, 1) to avoid zero-byte malloc
                 let cond = ctx.fresh_tmp();
@@ -14258,6 +14299,14 @@ fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
                     llvm_inner, value, llvm_inner, typed_ptr
                 ));
                 return typed_ptr;
+            }
+            if name == "__deref_ref" {
+                // `ref T` is a T*: load the T.
+                let ty = llvm_type_string(&expr.ty);
+                let p = emit_expr(&args[0], ctx, out);
+                let v = ctx.fresh_tmp();
+                out.push_str(&format!("  {} = load {}, {}* {}\n", v, ty, ty, p));
+                return v;
             }
             if name == "__box_as_ref" {
                 // Box<S> (S*) is already the `ref S` pointer.
@@ -21048,7 +21097,13 @@ fn emit_vec_let_from_literal(
 
     // Store each element.
     for (i, e) in args.iter().enumerate() {
-        let v = emit_expr(e, ctx, out);
+        let mut v = emit_expr(e, ctx, out);
+        // a Vec<dyn> owns a heap copy of each element's data
+        if let Type::Object(iface) = element {
+            let o = ctx.fresh_tmp();
+            out.push_str(&format!("  {o} = call {e} @intent_dyn_own_{i}({e} {v})\n", o = o, e = elt_ty, i = iface, v = v));
+            v = o;
+        }
         let p = ctx.fresh_tmp();
         out.push_str(&format!(
             "  {} = getelementptr {}, {}* {}, i64 {}\n",
@@ -29609,7 +29664,7 @@ fn program_uses_box(program: &TypedProgram) -> bool {
     fn expr_uses(expr: &crate::ir::TypedExpr) -> bool {
         match &expr.kind {
             E::Call { name, args, .. } => {
-                if matches!(name.as_str(), "__box_new" | "__box_get" | "__box_deref_ref" | "__box_as_ref") {
+                if matches!(name.as_str(), "__box_new" | "__box_get" | "__box_deref_ref" | "__box_as_ref" | "__deref_ref") {
                     return true;
                 }
                 args.iter().any(expr_uses)
@@ -43796,7 +43851,8 @@ fn emit_vec_bool_helpers_llvm(out: &mut String) {
          \x20 %cdbl = mul i64 %cap, 2\n\
          \x20 %cz   = icmp eq i64 %cap, 0\n\
          \x20 %nc   = select i1 %cz, i64 64, i64 %cdbl\n\
-         \x20 %nw   = udiv i64 %nc, 64\n\
+         \x20 %nc63 = add i64 %nc, 63\n\
+         \x20 %nw   = udiv i64 %nc63, 64\n\
          \x20 %nb   = mul i64 %nw, 8\n\
          \x20 %orp  = bitcast i64* %data to i8*\n\
          \x20 %nrp  = call i8* @realloc(i8* %orp, i64 %nb)\n\
@@ -43916,7 +43972,28 @@ fn emit_vec_bool_helpers_llvm(out: &mut String) {
     ));
 }
 
+/// 2026-12-28: a `Vec<dyn Iface>` owns its elements (see the C backend's
+/// emit_vec_bundle): every stored element gets a heap copy of its data
+/// (`@intent_dyn_own_<Iface>`), clone copies, free releases them.
 pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
+    let start = out.len();
+    emit_vec_helpers_inner(element, out);
+    let Type::Object(iface) = element else { return };
+    let d = format!("%intent_dyn_{}", iface);
+    let mut seg = out[start..].to_string();
+    // Entry of each storing helper: own the incoming %v.
+    for marker in [format!("{} %v) alwaysinline {{\n", d), format!("{} %v) {{\n", d)] {
+        let renamed = marker.replace(" %v)", " %v.in)");
+        seg = seg.replace(
+            &marker,
+            &format!("{}  %v = call {d} @intent_dyn_own_{i}({d} %v.in)\n", renamed, d = d, i = iface),
+        );
+    }
+    out.truncate(start);
+    out.push_str(&seg);
+}
+
+fn emit_vec_helpers_inner(element: &Type, out: &mut String) {
     if *element == Type::Bool {
         emit_vec_bool_helpers_llvm(out);
         return;
@@ -43938,7 +44015,8 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
     let set_name = format!("@intent_vec_{}__set", tag);
     let clone_name = format!("@intent_vec_{}__clone", tag);
     let free_name = format!("@intent_vec_{}__free", tag);
-    let element_is_copy = element.is_copy();
+    // a Vec<dyn> owns each element's heap data
+    let element_is_copy = element.is_copy() && !matches!(element, Type::Object(_));
 
     // ---- push(xs, v): grow if needed, store v at len, return new struct.
     // alwaysinline: push is called in tight loops (data generation); inlining
@@ -47437,6 +47515,14 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
             elt_ty, elt_ty
         ));
         let cloned_value: String = match element {
+            Type::Object(iface) => {
+                out.push_str(&format!(
+                    "  %cloned = call {e} @intent_dyn_clone_{i}({e} %src_v)\n",
+                    e = elt_ty,
+                    i = iface
+                ));
+                "%cloned".to_string()
+            }
             Type::Vec(inner) => {
                 let inner_clone =
                     format!("@intent_vec_{}__clone", vec_struct_tag(inner));
@@ -47687,6 +47773,12 @@ pub(crate) fn emit_vec_helpers(element: &Type, out: &mut String) {
                     "  call void @free(i8* {})\n",
                     v
                 ));
+            }
+            Type::Object(iface) => {
+                needs_loop = true;
+                let v = next_tmp(&mut tmp_counter);
+                body.push_str(&format!("  {} = load {}, {}* %elt_p\n", v, elt_ty, elt_ty));
+                body.push_str(&format!("  call void @intent_dyn_drop_{}({} {})\n", iface, elt_ty, v));
             }
             Type::Struct(name) => {
                 let fields = LLVM_STRUCT_FIELDS_REGISTRY
@@ -51513,6 +51605,13 @@ fn emit_dyn_iface_llvm_typedefs(out: &mut String, used: &std::collections::HashS
                 format!("{} ({})*", ret_ty, arg_tys.join(", "))
             })
             .collect();
+        // 2026-12-28: a trailing i64 holds the concrete type's size, so a
+        // Vec<dyn> can own a heap copy of each element (method slot
+        // indices are unchanged).
+        let mut slots = slots;
+        slots.push("i64".to_string()); // size
+        slots.push("void (i8*)*".to_string()); // drop: frees owned fields + block
+        slots.push("i8* (i8*)*".to_string()); // deep clone to a new heap block
         out.push_str(&format!(
             "%intent_vtbl_{} = type {{ {} }}\n",
             iface,
@@ -51522,6 +51621,39 @@ fn emit_dyn_iface_llvm_typedefs(out: &mut String, used: &std::collections::HashS
         out.push_str(&format!(
             "%intent_dyn_{iface} = type {{ %intent_vtbl_{iface}*, i8* }}\n",
             iface = iface
+        ));
+        // Copy a fat pointer's data to a fresh heap block (Vec<dyn> owns
+        // its elements).
+        out.push_str(&format!(
+            "define internal %intent_dyn_{iface} @intent_dyn_own_{iface}(%intent_dyn_{iface} %d) {{\n\
+  %vt = extractvalue %intent_dyn_{iface} %d, 0\n\
+  %szp = getelementptr %intent_vtbl_{iface}, %intent_vtbl_{iface}* %vt, i32 0, i32 {n}\n\
+  %sz = load i64, i64* %szp\n\
+  %old = extractvalue %intent_dyn_{iface} %d, 1\n\
+  %nz = icmp eq i64 %sz, 0\n  %asz = select i1 %nz, i64 1, i64 %sz\n\
+  %new = call i8* @malloc(i64 %asz)\n\
+  %_c = call i8* @memcpy(i8* %new, i8* %old, i64 %sz)\n\
+  %r = insertvalue %intent_dyn_{iface} %d, i8* %new, 1\n\
+  ret %intent_dyn_{iface} %r\n}}\n\
+define internal %intent_dyn_{iface} @intent_dyn_clone_{iface}(%intent_dyn_{iface} %d) {{\n\
+  %vt = extractvalue %intent_dyn_{iface} %d, 0\n\
+  %fp = getelementptr %intent_vtbl_{iface}, %intent_vtbl_{iface}* %vt, i32 0, i32 {c}\n\
+  %f = load i8* (i8*)*, i8* (i8*)** %fp\n\
+  %old = extractvalue %intent_dyn_{iface} %d, 1\n\
+  %new = call i8* %f(i8* %old)\n\
+  %r = insertvalue %intent_dyn_{iface} %d, i8* %new, 1\n\
+  ret %intent_dyn_{iface} %r\n}}\n\
+define internal void @intent_dyn_drop_{iface}(%intent_dyn_{iface} %d) {{\n\
+  %vt = extractvalue %intent_dyn_{iface} %d, 0\n\
+  %fp = getelementptr %intent_vtbl_{iface}, %intent_vtbl_{iface}* %vt, i32 0, i32 {dr}\n\
+  %f = load void (i8*)*, void (i8*)** %fp\n\
+  %old = extractvalue %intent_dyn_{iface} %d, 1\n\
+  call void %f(i8* %old)\n\
+  ret void\n}}\n",
+            iface = iface,
+            n = methods.len(),
+            dr = methods.len() + 1,
+            c = methods.len() + 2
         ));
     }
 }
@@ -51630,6 +51762,28 @@ fn emit_dyn_iface_llvm_vtables(out: &mut String, used: &std::collections::HashSe
                     )
                 })
                 .collect();
+            let mut init_parts = init_parts;
+            let st = format!("%Struct_{}", llvm_mangle_ident(&type_name));
+            init_parts.push(format!("i64 ptrtoint ({st}* getelementptr ({st}, {st}* null, i32 1) to i64)", st = st));
+            let sty = Type::Struct(type_name.clone());
+            let (dn, cn) = (format!("@intent_dyndrop_{}_{}", iface, type_name), format!("@intent_dynclone_{}_{}", iface, type_name));
+            if sty.is_copy() {
+                out.push_str(&format!(
+                    "define internal void {dn}(i8* %p) {{\n  call void @free(i8* %p)\n  ret void\n}}\n\
+define internal i8* {cn}(i8* %p) {{\n  %sz = ptrtoint {st}* getelementptr ({st}, {st}* null, i32 1) to i64\n  %nz = icmp eq i64 %sz, 0\n  %a = select i1 %nz, i64 1, i64 %sz\n  %q = call i8* @malloc(i64 %a)\n  %_c = call i8* @memcpy(i8* %q, i8* %p, i64 %sz)\n  ret i8* %q\n}}\n",
+                    dn = dn, cn = cn, st = st
+                ));
+            } else {
+                let vs = vec_struct_name(&sty);
+                let tag = vec_struct_tag(&sty);
+                out.push_str(&format!(
+                    "define internal void {dn}(i8* %p) {{\n  %tp = bitcast i8* %p to {st}*\n  %v0 = insertvalue {vs} undef, {st}* %tp, 0\n  %v1 = insertvalue {vs} %v0, i64 1, 1\n  %v2 = insertvalue {vs} %v1, i64 1, 2\n  call void @intent_vec_{tag}__free({vs} %v2)\n  ret void\n}}\n\
+define internal i8* {cn}(i8* %p) {{\n  %tp = bitcast i8* %p to {st}*\n  %v0 = insertvalue {vs} undef, {st}* %tp, 0\n  %v1 = insertvalue {vs} %v0, i64 1, 1\n  %v2 = insertvalue {vs} %v1, i64 1, 2\n  %c = call {vs} @intent_vec_{tag}__clone({vs} %v2)\n  %cd = extractvalue {vs} %c, 0\n  %r = bitcast {st}* %cd to i8*\n  ret i8* %r\n}}\n",
+                    dn = dn, cn = cn, st = st, vs = vs, tag = tag
+                ));
+            }
+            init_parts.push(format!("void (i8*)* {}", dn));
+            init_parts.push(format!("i8* (i8*)* {}", cn));
             out.push_str(&format!(
                 "@intent_vtbl_{iface}_{type_name} = constant %intent_vtbl_{iface} {{ {} }}\n",
                 init_parts.join(", "),

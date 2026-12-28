@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed (2026-12-28)
+
+- `Vec<dyn Iface>` now owns its elements: storing an element copies it to the
+  heap, `clone` deep-copies it and dropping the Vec frees each one, including
+  what it owns. Before, elements pointed at the caller's stack temporaries:
+  `push(mut ref v, S { .. })` read dead stack on C, and a `Vec<dyn>` returned
+  from a function or filled in a loop dangled on both backends.
+- C: `for f in ref fs` over a `Vec<fn(..) -> ..>` failed to compile (the loop
+  variable was declared `void*`).
+- `for b in ref v` over a `Vec<bool>` read whole 64-bit words instead of bits,
+  on both backends.
+- LLVM: growing a `Vec<bool>` from capacity 1 reallocated to 0 bytes.
+- `vec_with_capacity(..)` inside a struct literal took `Vec<i64>` instead of
+  the field's type.
+
 ### Changed (breaking)
 
 - Passing one buffer as `mut ref` and again in the same call (as another
@@ -10,8 +25,18 @@
   `Vec` and a warning for arrays and raw byte buffers (2026-12-24 to -25)
   while DhruvaOS migrated. Disjoint constant sub-slices of one buffer may
   still go to one call; `copy_within` covers in-place moves.
+- Coercing a type that owns heap memory (an `OwnedStr` or `Vec` field) to
+  `dyn Iface` is an error when the interface has a method taking `self` by
+  value. Each call through the vtable freed the object's fields, so a second
+  call was a double free. Declare the method `self: ref Self` instead.
 
 ### Added
+
+- Tutorial chapter advanced/14, "Coming from Rust or C++": a map of the
+  Rust/C++ features vāṇी replaces (lifetimes, `Rc`, `Weak`, inheritance,
+  exceptions), a USB plug-and-play Observer with generation-checked handles,
+  and measured costs of each replacement.
+- `if let` and `match` accept a `ref` to an enum (`fn f(e: ref E) { if let E.N(v) = e { .. } }`).
 
 - `try` / `?` on a `Result<T, E>`: `let v = try f();` gives the `Ok` value or returns `Result.Err(e)` with the same error (any enum with exactly two payloaded variants: the first is the success case).
 - Recursive enums through `Box`: `enum Tree { Leaf(i64), Node(Box<Tree>) }` with `box(enum_value)`; a `ref Box<T>` passes where a `ref T` is wanted, so `fn depth(t: ref Tree)` recurses with `depth(b)` on the payload. Dropping frees the whole structure iteratively (a million-node chain is fine) on both backends.
