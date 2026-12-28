@@ -9402,7 +9402,7 @@ fn monomorphize_generics_in_program(
                     Diagnostic::new(
                         clause.span,
                         format!(
-                            "generic function '{}' requires `{} is {}`, but no                              `implement {} for {}` is in scope. Add the impl or pick a type that satisfies the bound.",
+                            "generic function '{}' requires `{} is {}`, but no `implement {} for {}` is in scope. Add the impl or pick a type that satisfies the bound.",
                             fn_name,
                             clause.type_param,
                             clause.interface_name,
@@ -9963,6 +9963,10 @@ fn infer_concrete_type_for_call(
             ExprKind::Int(_) => Some(Type::I64),
             ExprKind::Float(_) => Some(Type::F64),
             ExprKind::Bool(_) => Some(Type::Bool),
+            // 2026-12-28: a struct literal names its type (`max_of(Speed {
+            // mbps: 12 }, ..)`); generic struct decls are already
+            // monomorphized to concrete names by this point.
+            ExprKind::StructLit { type_name, .. } => Some(Type::Struct(type_name.clone())),
             ExprKind::Var(name) => scope.get(name).cloned().or_else(|| {
                 diagnostics.push(Diagnostic::new(
                     span,

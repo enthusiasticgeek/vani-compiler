@@ -4,6 +4,11 @@
 
 ### Fixed (2026-12-28)
 
+- A generic call infers `T` from a struct-literal argument
+  (`max_of(Speed { mbps: 12 }, ..)`); it required a variable first.
+- Tutorial advanced/14 gains a side-by-side section: ten Rust/C++ snippets,
+  each rewritten in vāṇी with its tested output.
+
 - `Vec<dyn Iface>` now owns its elements: storing an element copies it to the
   heap, `clone` deep-copies it and dropping the Vec frees each one, including
   what it owns. Before, elements pointed at the caller's stack temporaries:
