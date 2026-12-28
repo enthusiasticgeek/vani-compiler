@@ -556,23 +556,21 @@ another call), not just to print it immediately.
 <img class="manas" src="../images/mascot/manas_mascot_caution.png" title="this code needs extra care"/>
 
 **Caveats for `print`ing an `f64` directly (and for `f64_to_str`)**:
-raw `print x;` on an `f64` goes through the exact same `%g`-based
-formatting as `f64_to_str` -- there's no separate code path, so
+raw `print x;` on an `f64` goes through the exact same formatting
+as `f64_to_str` -- there's no separate code path, so
 these caveats apply equally to plain `print` statements, not just
 explicit `f64_to_str` calls.
 
-- **6 significant digits by default, with real precision loss.**
-  `%g`'s default precision is 6 significant digits, not "however
-  many digits round-trip." `print 123456789.123456;` prints
-  `1.23457e+08` -- everything past the 6th significant digit is
-  gone, not just hidden from display. If you need the value back
-  losslessly, keep the `f64` around and only format for display;
-  don't parse the printed string back with `parse_float`.
-  (Confirmed directly on both backends against a current build --
-  a bare float literal passed straight to `print`, with no
-  intermediate `let`, used to crash the LLVM backend outright and
-  print the wrong value on the C backend, BUG-123, fixed
-  2026-08-06.)
+- **Shortest round-trip text by default.** `print x;` (and
+  `f64_to_str(x)`) shows the fewest digits that read back as exactly
+  the same value: `print 123456789.123456;` prints `123456789.123456`,
+  `print 0.1 + 0.2;` prints `0.30000000000000004` (the real stored
+  value, not a rounded `0.3`), and an `f32` prints as an f32
+  (`(1.0 as f32) / (3.0 as f32)` is `0.33333334`). So
+  `parse_float(f64_to_str(x))` gives `x` back. Very large or small
+  magnitudes still switch to scientific notation (`1e+21`, `1e-07`).
+  (Before 2026-12-27 this was C's `%g`: 6 significant digits, so the
+  same value printed `1.23457e+08`.)
 - **Verified backend-parity gap in scientific-notation exponent
   width on Windows.** Once a magnitude is large/small enough that
   `%g` switches to scientific notation, the C backend and the LLVM

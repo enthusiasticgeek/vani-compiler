@@ -6561,13 +6561,28 @@ fn emit_lvalue_addr(obj: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> Strin
             ),
         },
         TypedExprKind::FieldAccess { object: inner, field_index, .. } => {
-            let inner_addr = emit_lvalue_addr(inner, ctx, out);
+            let mut inner_addr = emit_lvalue_addr(inner, ctx, out);
             // For the GEP, we need the underlying struct
             // type. If `inner.ty` is itself a ref (e.g.
             // `inner` is `Var(self)` with `mut ref Outer`),
             // we deref to get the underlying Outer.
+            // A Box<Struct> local's slot holds the heap pointer: load it
+            // and GEP into the pointee. `len(b._1)` on an `if let`
+            // Box binding emitted a GEP on the slot itself ("invalid
+            // getelementptr indices", 2026-12-27).
+            if let Type::Box(boxed) = &inner.ty {
+                let pty = llvm_type_string(boxed);
+                let loaded = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  {} = load {}*, {}** {}\n",
+                    loaded, pty, pty, inner_addr
+                ));
+                inner_addr = loaded;
+            }
             let underlying = if inner.ty.is_any_ref() {
                 inner.ty.deref().clone()
+            } else if let Type::Box(boxed) = &inner.ty {
+                (**boxed).clone()
             } else {
                 inner.ty.clone()
             };
@@ -21254,20 +21269,38 @@ fn emit_eprint_expr_no_newline_llvm(expr: &TypedExpr, spec: &Option<crate::ast::
         Type::F64 => {
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, true, "@.fmt.g", 3, ctx, out);
             let shown = llvm_canon_nan(&value, ctx, out);
+            if spec.is_none() {
+                // shortest round-trip text; the helper owns its buffer
+                out.push_str(&format!(
+                    "  call void @intent_print_fshort(i1 true, double {}, i1 false)\n",
+                    shown
+                ));
+                let _ = fmt;
+            } else {
             out.push_str(&format!(
                 "  call i32 (i32, i8*, ...) @dprintf(i32 2, i8* {}, double {})\n",
                 fmt, shown
             ));
+            }
         }
         Type::F32 => {
             let dbl = ctx.fresh_tmp();
             out.push_str(&format!("  {} = fpext float {} to double\n", dbl, value));
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, true, "@.fmt.g", 3, ctx, out);
             let shown = llvm_canon_nan(&dbl, ctx, out);
+            if spec.is_none() {
+                // shortest round-trip text; the helper owns its buffer
+                out.push_str(&format!(
+                    "  call void @intent_print_fshort(i1 true, double {}, i1 true)\n",
+                    shown
+                ));
+                let _ = fmt;
+            } else {
             out.push_str(&format!(
                 "  call i32 (i32, i8*, ...) @dprintf(i32 2, i8* {}, double {})\n",
                 fmt, shown
             ));
+            }
         }
         Type::Str | Type::OwnedStr => {
             let fmt = ctx.fresh_tmp();
@@ -21364,20 +21397,38 @@ fn emit_print_expr_no_newline(expr: &TypedExpr, spec: &Option<crate::ast::Format
         Type::F64 => {
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, false, "@.fmt.g", 3, ctx, out);
             let shown = llvm_canon_nan(&value, ctx, out);
+            if spec.is_none() {
+                // shortest round-trip text; the helper owns its buffer
+                out.push_str(&format!(
+                    "  call void @intent_print_fshort(i1 false, double {}, i1 false)\n",
+                    shown
+                ));
+                let _ = fmt;
+            } else {
             out.push_str(&format!(
                 "  call i32 (i8*, ...) @printf(i8* {}, double {})\n",
                 fmt, shown
             ));
+            }
         }
         Type::F32 => {
             let dbl = ctx.fresh_tmp();
             out.push_str(&format!("  {} = fpext float {} to double\n", dbl, value));
             let fmt = emit_print_fmt_ptr(&expr.ty, spec, false, "@.fmt.g", 3, ctx, out);
             let shown = llvm_canon_nan(&dbl, ctx, out);
+            if spec.is_none() {
+                // shortest round-trip text; the helper owns its buffer
+                out.push_str(&format!(
+                    "  call void @intent_print_fshort(i1 false, double {}, i1 true)\n",
+                    shown
+                ));
+                let _ = fmt;
+            } else {
             out.push_str(&format!(
                 "  call i32 (i8*, ...) @printf(i8* {}, double {})\n",
                 fmt, shown
             ));
+            }
         }
         Type::Str => {
             let fmt = ctx.fresh_tmp();
@@ -21955,11 +22006,11 @@ pub(crate) fn emit_intent_i64_to_str_definition(out: &mut String) {
     out.push_str("  %fts_abs = bitcast i64 %fts_mag to double\n");
     out.push_str("  %fts_uno = fcmp uno double %x_in, 0.0\n");
     out.push_str("  %x = select i1 %fts_uno, double %fts_abs, double %x_in\n");
-    out.push_str("  %fts_buf = alloca [32 x i8]\n");
-    out.push_str("  %fts_buf_p = getelementptr [32 x i8], [32 x i8]* %fts_buf, i64 0, i64 0\n");
-    out.push_str("  %fts_fmt = getelementptr [3 x i8], [3 x i8]* @.fmt.g, i64 0, i64 0\n");
-    out.push_str("  %fts_n = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %fts_buf_p, i64 32, i8* %fts_fmt, double %x)\n");
-    out.push_str("  %fts_n64 = sext i32 %fts_n to i64\n");
+    out.push_str("  %fts_buf = alloca [40 x i8]\n");
+    out.push_str("  %fts_buf_p = getelementptr [40 x i8], [40 x i8]* %fts_buf, i64 0, i64 0\n");
+    out.push_str("  call void @intent_fshort(i8* %fts_buf_p, double %x, i1 false)\n");
+    out.push_str("  %fts_n = call i64 @strlen(i8* %fts_buf_p)\n");
+    out.push_str("  %fts_n64 = add i64 %fts_n, 0\n");
     out.push_str("  ; Clamp to buffer size - 1 to be safe.\n");
     out.push_str("  %fts_overrun = icmp uge i64 %fts_n64, 31\n");
     out.push_str("  %fts_n_safe = select i1 %fts_overrun, i64 31, i64 %fts_n64\n");
@@ -27684,6 +27735,57 @@ pub(crate) fn with_ck_helpers(mut out: String) -> String {
              b_body:\n  %bi1 = sub i64 %bi, 1\n  %bsp = getelementptr i8, i8* %s, i64 %bi1\n  %bv = load volatile i8, i8* %bsp\n  %bdp = getelementptr i8, i8* %d, i64 %bi1\n  store volatile i8 %bv, i8* %bdp\n  br label %b_head\n\
              done:\n  ret i8* %d\n}\n",
         );
+    }
+    // 2026-12-27: shortest round-trip float text for print / eprint /
+    // f64_to_str -- the fewest `%.*g` digits (1..17) that read back
+    // (strtod) as the same value (as an f32 when %f32 is set); for
+    // 1 <= |x| < 1e21 add digits until there is no exponent (10, not
+    // 1e+01). Appended to any module (tree- or SSA-LLVM) that calls it.
+    if (out.contains("@intent_fshort(") || out.contains("@intent_print_fshort("))
+        && !out.contains("define internal void @intent_fshort(")
+    {
+        let mut f = String::new();
+        for (name, decl) in [
+            ("declare i32 @snprintf(", "declare i32 @snprintf(i8*, i64, i8*, ...)\n"),
+            ("declare double @strtod(", "declare double @strtod(i8*, i8**)\n"),
+            ("declare i8* @strchr(", "declare i8* @strchr(i8*, i32)\n"),
+            ("declare i32 @printf(", "declare i32 @printf(i8*, ...)\n"),
+            ("declare i32 @dprintf(", "declare i32 @dprintf(i32, i8*, ...)\n"),
+        ] {
+            if !out.contains(name) {
+                f.push_str(decl);
+            }
+        }
+        f.push_str("@.fshort.pg = private constant [5 x i8] c\"%.*g\\00\"\n@.fshort.s = private constant [3 x i8] c\"%s\\00\"\n");
+        f.push_str(
+            "define internal void @intent_fshort(i8* %b, double %x, i1 %f32) {\n\
+entry:\n  %fmt = getelementptr [5 x i8], [5 x i8]* @.fshort.pg, i64 0, i64 0\n  br label %loop\n\
+loop:\n  %p = phi i32 [ 1, %entry ], [ %p1, %next ]\n\
+  %n = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %b, i64 40, i8* %fmt, i32 %p, double %x)\n\
+  %r = call double @strtod(i8* %b, i8** null)\n\
+  %eqd = fcmp oeq double %r, %x\n  %rf = fptrunc double %r to float\n  %xf = fptrunc double %x to float\n\
+  %eqf = fcmp oeq float %rf, %xf\n  %eq = select i1 %f32, i1 %eqf, i1 %eqd\n\
+  %last = icmp sge i32 %p, 17\n  %stop = or i1 %eq, %last\n  br i1 %stop, label %fixed, label %next\n\
+next:\n  %p1 = add i32 %p, 1\n  br label %loop\n\
+fixed:\n  %ax = call double @llvm.fabs.f64(double %x)\n  %ge1 = fcmp oge double %ax, 1.0\n\
+  %lt21 = fcmp olt double %ax, 1.0e21\n  %inrange = and i1 %ge1, %lt21\n  br i1 %inrange, label %wloop, label %done\n\
+wloop:\n  %q = phi i32 [ %p, %fixed ], [ %q1, %wnext ]\n  %e = call i8* @strchr(i8* %b, i32 101)\n\
+  %hase = icmp ne i8* %e, null\n  %qlt = icmp slt i32 %q, 21\n  %more = and i1 %hase, %qlt\n\
+  br i1 %more, label %wnext, label %done\n\
+wnext:\n  %q1 = add i32 %q, 1\n\
+  %n2 = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %b, i64 40, i8* %fmt, i32 %q1, double %x)\n  br label %wloop\n\
+done:\n  ret void\n}\n\
+define internal void @intent_print_fshort(i1 %err, double %x, i1 %f32) {\n\
+entry:\n  %buf = alloca [40 x i8]\n  %bp = getelementptr [40 x i8], [40 x i8]* %buf, i64 0, i64 0\n\
+  call void @intent_fshort(i8* %bp, double %x, i1 %f32)\n\
+  %sf = getelementptr [3 x i8], [3 x i8]* @.fshort.s, i64 0, i64 0\n  br i1 %err, label %e, label %o\n\
+e:\n  %r1 = call i32 (i32, i8*, ...) @dprintf(i32 2, i8* %sf, i8* %bp)\n  ret void\n\
+o:\n  %r2 = call i32 (i8*, ...) @printf(i8* %sf, i8* %bp)\n  ret void\n}\n",
+        );
+        if !out.contains("declare double @llvm.fabs.f64(") {
+            f.push_str("declare double @llvm.fabs.f64(double)\n");
+        }
+        out.push_str(&f);
     }
     if !out.contains("@intent_ck_") && oom.is_empty() {
         return out;
@@ -52658,7 +52760,7 @@ mod tests {
         }
         let source = r#"
             fn main() -> i64 {
-              let x: f64 = 1000000.0;
+              let x: f64 = 1e30;
               print x;
               return 0;
             }
@@ -52685,8 +52787,10 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             stdout.trim(),
-            "1e+06",
-            "expected 2-digit exponent \"1e+06\", got {:?} (full output: {:?})",
+            // 1e30 stays in scientific notation under the shortest
+            // round-trip float printing (1000000.0 now prints plainly).
+            "1e+30",
+            "expected 2-digit exponent \"1e+30\", got {:?} (full output: {:?})",
             stdout,
             output
         );

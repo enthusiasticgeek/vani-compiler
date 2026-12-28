@@ -3832,6 +3832,14 @@ fn emit_instr(
                             d,
                             operand_str(arg)
                         ));
+                        if spec_precision.is_none() && flags.is_empty() {
+                            // shortest round-trip text (2026-12-27)
+                            out.push_str(&format!(
+                                "  call void @intent_print_fshort(i1 false, double {}, i1 true)\n",
+                                d
+                            ));
+                            return Ok(());
+                        }
                         let fmt = match spec_precision {
                             Some(p) => format!("%{}.{}f", flags, p),
                             None => format!("%{}g", flags),
@@ -3839,6 +3847,22 @@ fn emit_instr(
                         (fmt, "double".to_string(), d)
                     }
                     Type::F64 => {
+                        if spec_precision.is_none() && flags.is_empty() {
+                            // shortest round-trip text (2026-12-27); the
+                            // helper canonicalizes nothing, so pass the
+                            // NaN-canonical value computed below instead.
+                            let v = operand_str(arg);
+                            let b = format!("%v_{}.fsb", instr.result.0);
+                            let m = format!("%v_{}.fsm", instr.result.0);
+                            let a = format!("%v_{}.fsa", instr.result.0);
+                            let u = format!("%v_{}.fsu", instr.result.0);
+                            let c = format!("%v_{}.fsc", instr.result.0);
+                            out.push_str(&format!(
+                                "  {b} = bitcast double {v} to i64\n  {m} = and i64 {b}, 9223372036854775807\n  {a} = bitcast i64 {m} to double\n  {u} = fcmp uno double {v}, 0.0\n  {c} = select i1 {u}, double {a}, double {v}\n  call void @intent_print_fshort(i1 false, double {c}, i1 false)\n",
+                                b = b, m = m, a = a, u = u, c = c, v = v
+                            ));
+                            return Ok(());
+                        }
                         let fmt = match spec_precision {
                             Some(p) => format!("%{}.{}f", flags, p),
                             None => format!("%{}g", flags),

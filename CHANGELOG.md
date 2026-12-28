@@ -65,7 +65,23 @@
 - The SSA backends take programs with array locals (only array returns
   still route to the tree backends).
 
+### Changed
+
+- `print` / `eprint` / `f64_to_str` of a float with no format spec now show the shortest text that reads back as the same value (`0.1 + 0.2` prints `0.30000000000000004`, `123456789.0` prints `123456789`, `1.0 / 3.0` prints `0.3333333333333333`; an `f32` prints as an f32: `0.33333334`). They used C's `%g`, which kept only 6 significant digits (`1.23457e+08`) and hid rounding. `{:.N}` precision specs are unchanged.
+
+### Added
+
+- `match` as a statement: `match e { Pat then { stmts } ... _ then { stmts } }` (arms may also be `then call(..)`, literal int / bool / string patterns, optional `,`). The manual showed it, but only the expression form parsed.
+- `sort_by(mut ref xs, less)` accepts a `fn(T, T) -> bool` "less than" comparator (named or inline), besides the `fn(T, T) -> i64` three-way one.
+- `HashMap<Str, V>` (means the `HashMap<OwnedStr, V>` map), and plain `Str` keys (`"a"`, a `Str` variable) for `hashmap_insert` / `get` / `contains_key` / `remove` on a string-keyed map -- no more `"a" + ""` per key.
+- `vec_map` / `vec_filter` / `vec_fold` accept a capturing closure (`Closure(..) -> R`), not only a plain `fn`.
+- A function can `return fn(..) -> R { .. }` that captures its parameters (as `Closure(..) -> R`).
+
 ### Fixed
+
+- LLVM: two `for x in ..` loops (or a `for x` over a parameter `x`) in one function emitted `%x.addr` twice ("multiple definition of local value"); a loop variable or a `let` inside a `while` / `if` body stayed visible after the block, so `return x` could read the inner value.
+- LLVM: a field access through a `Box<Struct>` binding (e.g. `len(b.v)` on an `if let` payload) emitted an invalid GEP.
+- Moving an owned field out of an `if let` / `match` binding (`let w = b.name;`) freed it twice on the C backend (the matched value still owns it); it is now a compile error suggesting a copy.
 
 - Vec built-in audit (tools/combo_fuzz/vec_audit.py, C vs LLVM over edge vectors and scalars):
   - `vec_fill` with a negative count produced a huge length over a 1-slot buffer (reads of garbage memory); it now gives an empty Vec, like `vec_iota` / `vec_repeat`. `Vec<bool>` fills now set every bit (only bit 0 of each word was set, so `b[1]` read `false`; the C backend also failed to compile it).

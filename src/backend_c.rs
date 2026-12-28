@@ -2134,7 +2134,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
         // 2026-12-26: a failed allocation in a runtime helper reports and
         // exits 3 like every other trap (it was a bare abort(), exit 134;
         // the LLVM backend prints "out of memory" and exits 3).
-        out.push_str("static void intent_oom(void) __attribute__((noreturn, unused));\nstatic void intent_oom(void) { fprintf(stderr, \"out of memory\\n\"); fflush(stdout); exit(3); }\n/* NaN prints as nan whatever its sign bit (2026-12-27). */\nstatic inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n");
+        out.push_str("static void intent_oom(void) __attribute__((noreturn, unused));\nstatic void intent_oom(void) { fprintf(stderr, \"out of memory\\n\"); fflush(stdout); exit(3); }\n/* NaN prints as nan whatever its sign bit (2026-12-27). */\nstatic inline __attribute__((unused)) double intent_fcanon(double x) { if (x != x) { unsigned long long b; __builtin_memcpy(&b, &x, 8); b &= 0x7FFFFFFFFFFFFFFFULL; __builtin_memcpy(&x, &b, 8); } return x; }\n/* Shortest round-trip float text: fewest %.*g digits that read back as the same value (as a float when f32). 2026-12-27. */\nstatic __attribute__((unused)) void intent_fshort(char* b, double x, int f32) { x = intent_fcanon(x); int p = 1; while (p < 17) { snprintf(b, 40, \"%.*g\", p, x); double r = strtod(b, 0); if (f32 ? ((float)r == (float)x) : (r == x)) break; p++; } if (p == 17) snprintf(b, 40, \"%.17g\", x); double ax = x < 0 ? -x : x; if (ax >= 1.0 && ax < 1e21) { while (__builtin_strchr(b, 'e') && p < 21) { p++; snprintf(b, 40, \"%.*g\", p, x); } } }\n");
         out.push_str(PRINT_LOCK_C);
         if uses_slices { out.push_str(&slice_typedefs()); }
         // Bug found 2026-08-04 by `tools/localfuzz`: a bare (no
@@ -9406,8 +9406,9 @@ pub(crate) fn emit_intent_i64_to_str_c(out: &mut String) {
          }\n\
          static char* intent_f64_to_str(double x) INTENT_UNUSED;\n\
          static char* intent_f64_to_str(double x) {\n\
-         \x20 char buf[32];\n\
-         \x20 int n = snprintf(buf, sizeof(buf), \"%g\", intent_fcanon(x));\n\
+         \x20 char buf[40];\n\
+         \x20 intent_fshort(buf, x, 0);\n\
+         \x20 int n = (int)strlen(buf);\n\
          \x20 if (n < 0) abort();\n\
          \x20 if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);\n\
          \x20 char* out = (char*)malloc((size_t)n + 1);\n\
@@ -16847,6 +16848,15 @@ fn emit_print_expr_no_newline(expr: &TypedExpr, spec: &Option<crate::ast::Format
                 Some(p) => format!("%{}.{}f", flags, p),
                 None => format!("%{}g", flags),
             };
+            if spec.is_none() && !NO_STD_MODE.with(|f| f.get()) {
+                // Shortest round-trip text (2026-12-27): `%g` showed only 6
+                // significant digits (123456789.0 -> "1.23457e+08").
+                let f32 = if matches!(expr.ty, Type::F32) { 1 } else { 0 };
+                out.push_str("  { char __fb[40]; intent_fshort(__fb, (double)(");
+                out.push_str(&emit_expr(expr));
+                out.push_str(&format!("), {}); fputs(__fb, stdout); }}\n", f32));
+                return;
+            }
             out.push_str(&format!("  printf(\"{}\", intent_fcanon((double)(", conv));
             out.push_str(&emit_expr(expr));
             out.push_str(")));\n");
@@ -16971,6 +16981,15 @@ fn emit_eprint_expr_no_newline(expr: &TypedExpr, spec: &Option<crate::ast::Forma
                 Some(p) => format!("%{}.{}f", flags, p),
                 None => format!("%{}g", flags),
             };
+            if spec.is_none() && !NO_STD_MODE.with(|f| f.get()) {
+                // Shortest round-trip text (2026-12-27): `%g` showed only 6
+                // significant digits (123456789.0 -> "1.23457e+08").
+                let f32 = if matches!(expr.ty, Type::F32) { 1 } else { 0 };
+                out.push_str("  { char __fb[40]; intent_fshort(__fb, (double)(");
+                out.push_str(&emit_expr(expr));
+                out.push_str(&format!("), {}); fputs(__fb, stderr); }}\n", f32));
+                return;
+            }
             out.push_str(&format!("  fprintf(stderr, \"{}\", intent_fcanon((double)(", conv));
             out.push_str(&emit_expr(expr));
             out.push_str(")));\n");

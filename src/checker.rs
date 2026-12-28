@@ -21190,6 +21190,24 @@ fn consume_if_moved_var(
                         );
                     }
                 }
+                // A pattern binding (`if let E.V(b) = s`, a match arm) is a
+                // view into the matched value, which still owns and drops
+                // it: moving a field out of it freed that field twice
+                // (C: "double free", 2026-12-27).
+                if let Some(info) = env.lookup(obj_name) {
+                    if info.no_drop && !matches!(info.ty, Type::Ref(_) | Type::RefMut(_)) && obj_name != "self" {
+                        diagnostics.push(Diagnostic::new(
+                            source.span,
+                            format!(
+                                "cannot move '{o}.{f}' out of '{o}' -- '{o}' is a view into the \
+                                 matched value, which still owns it; copy it with \
+                                 `clone(ref {o}.{f})` (or `{o}.{f} + \"\"` for a string)",
+                                o = obj_name,
+                                f = field
+                            ),
+                        ));
+                    }
+                }
                 if let Some(info) = env.lookup_mut(obj_name) {
                     if !info.moved_fields.contains_key(field) {
                         info.moved_fields.insert(field.clone(), source.span);

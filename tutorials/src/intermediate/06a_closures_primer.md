@@ -202,37 +202,26 @@ let doubled: Vec<i64> = vec_map(ref xs, |x| x * 2);
 applies it to each element. The `|x| x * 2` shorthand is a tiny
 anonymous function with no captures.
 
-**A real v1 restriction worth knowing here**: `vec_map` (and the
-other `vec_*` iterator builtins: `vec_filter`, `vec_fold`, ...)
-specifically require a plain `fn(T) -> R` function pointer for
-their callback argument -- confirmed by testing: passing a
-`Closure(T) -> R` (a capturing closure) is rejected with "mapper
-must be `fn(i64) -> i64`, got Closure(i64) -> i64". The `|x| ...`
-shorthand always produces a plain `fn`, never a `Closure` (it can't
-capture anything, which is exactly why it fits here), so this isn't
-a limitation you'll usually notice -- but it does mean you can't
-close over a local value directly inside a `vec_map` call the way
-the closure sections above and below this one do:
+**Closures in the iterator builtins**: `vec_map`, `vec_filter` and
+`vec_fold` take either a plain `fn(T) -> R` or a capturing
+`Closure(T) -> R`, so you can close over a local value right in the
+call:
 
 ```vani
-// This does NOT work -- vec_map's callback can't capture:
-// let factor: i64 = 10;
-// let scaled: Vec<i64> = vec_map(ref xs, |x| x * factor);  // rejected
-
-// Call the capturing closure yourself instead -- a plain loop:
-let factor: i64 = 10;
-let scale = fn(x: i64) -> i64 { return x * factor; };
-let scaled: Vec<i64> = vec();
-let i: i64 = 0;
-while i < (len(xs) as i64) {
-  push(mut ref scaled, scale(xs[i]));
-  i = i + 1;
+fn main() -> i64 {
+  let k: i64 = 10;
+  let xs: Vec<i64> = vec(1, 2, 3);
+  let ys: Vec<i64> = vec_map(ref xs, fn(x: i64) -> i64 { return x + k; });
+  let big: Vec<i64> = vec_filter(ref xs, fn(x: i64) -> bool { return x > k / 5; });
+  print ys[2], len(big);
+  return 0;
 }
 ```
 
-The closure `scale` still carries `factor` as part of its
-environment -- it's just called directly rather than handed to
-`vec_map`.
+prints `13 1`. A capturing closure goes through a small prelude loop
+instead of the C/LLVM runtime helper, with the same eager result. The
+other `vec_*` callbacks (`vec_count_if`, `vec_position`, ...) still take
+a plain `fn`; for those, call the closure in a loop.
 
 ### 2. As returned values (factory patterns)
 

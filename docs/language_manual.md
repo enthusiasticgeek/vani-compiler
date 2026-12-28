@@ -431,8 +431,9 @@ implement Drawable for Point {
 | `vec_fold/map/filter` | HOF | `Vec<i64>` and `Vec<f64>` |
 | `vec_dot(ref a, ref b)` | `-> T` | `Vec<i64>→i64`, `Vec<f64>→f64` |
 | `sort(mut ref xs)` | in-place | `Vec<i64>` and `Vec<f64>` |
+| `sort_by(mut ref xs, cmp)` | in-place | `cmp` is `fn(T, T) -> i64` (three-way) or `fn(T, T) -> bool` (less-than) |
 | `vec_kth_smallest(ref xs, k)` | `-> T` | returns -1 / qNaN on OOB |
-| `HashMap<K, V>` | | `hashmap_new/insert/get/contains_key/remove` |
+| `HashMap<K, V>` | | `hashmap_new/insert/get/contains_key/remove`; `HashMap<Str, V>` means the `OwnedStr`-keyed map, and plain `Str` keys work in every call (copied on insert) |
 | `HashSet<T>` | | `hashset_new/insert/contains/remove` |
 | `BTreeMap<K, V>` | | sorted map; `btreemap_range_keys/values` |
 | `BTreeSet<T>` | | sorted set; range queries |

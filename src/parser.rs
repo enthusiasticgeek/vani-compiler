@@ -3421,6 +3421,8 @@ impl Parser {
             self.parse_print_stmt()
         } else if self.check(|kind| matches!(kind, TokenKind::EPrint)) {
             self.parse_eprint_stmt()
+        } else if self.check(|kind| matches!(kind, TokenKind::Match)) {
+            self.parse_match_stmt()
         } else if self.check(|kind| matches!(kind, TokenKind::If)) {
             self.parse_if_stmt()
         } else if self.check(|kind| matches!(kind, TokenKind::Label(_))) {
@@ -4343,6 +4345,85 @@ impl Parser {
             name,
             expr,
             span: name_span.merge(semi.span),
+        })
+    }
+
+    /// `match e { Pat then { stmts } ... _ then { stmts } }` in statement
+    /// position (2026-12-27): the manual showed it, but only the
+    /// expression form parsed ("expected statement"). Desugars to
+    ///   { let __intent_ms_N = e;
+    ///     if let Pat1 = __intent_ms_N { .. } else if let Pat2 = .. else { _ arm } }
+    /// Literal patterns (int / bool / string) become `==` tests; an arm may
+    /// be `then { block }` or `then expr` (a call); arms may end in `,`.
+    fn parse_match_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        use crate::ast::Pattern;
+        static MS_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let start = self.expect_keyword("'match'", |k| matches!(k, TokenKind::Match))?.span;
+        let scrutinee = self.parse_expr()?;
+        self.expect_keyword("'{'", |k| matches!(k, TokenKind::LBrace))?;
+        let tmp = format!("__intent_ms_{}", MS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let tmp_var = |span: Span| Expr { kind: ExprKind::Var(tmp.clone()), span };
+        // (pattern-or-literal, body)
+        enum ArmPat { Pat(Pattern, Span), Lit(Expr), Wild }
+        let mut arms: Vec<(ArmPat, Vec<Stmt>)> = Vec::new();
+        while !self.check(|k| matches!(k, TokenKind::RBrace | TokenKind::Eof)) {
+            let pat = if self.check(|k| matches!(k, TokenKind::Minus | TokenKind::Int(_) | TokenKind::Float(_))) {
+                ArmPat::Lit(self.parse_unary_expr()?)
+            } else {
+                let (p, sp) = self.parse_pattern()?;
+                match p {
+                    Pattern::Wildcard => ArmPat::Wild,
+                    Pattern::Bool(b) => ArmPat::Lit(Expr { kind: ExprKind::Bool(b), span: sp }),
+                    Pattern::Str(t) => ArmPat::Lit(Expr { kind: ExprKind::Str(t), span: sp }),
+                    other => ArmPat::Pat(other, sp),
+                }
+            };
+            self.expect_keyword("'then'", |k| matches!(k, TokenKind::Then))?;
+            let body = if self.check(|k| matches!(k, TokenKind::LBrace)) {
+                self.parse_block()?
+            } else {
+                let e = self.parse_expr()?;
+                let sp = e.span;
+                vec![Stmt::Let { name: "_".to_string(), annotation: None, expr: e, span: sp }]
+            };
+            let _ = self.match_token(|k| matches!(k, TokenKind::Comma | TokenKind::Semicolon));
+            arms.push((pat, body));
+        }
+        let end = self.expect_keyword("'}'", |k| matches!(k, TokenKind::RBrace))?.span;
+        let _ = self.match_token(|k| matches!(k, TokenKind::Semicolon));
+        let span = start.merge(end);
+        // Build the chain from the last arm backwards.
+        let mut else_body: Vec<Stmt> = Vec::new();
+        for (pat, body) in arms.into_iter().rev() {
+            else_body = match pat {
+                ArmPat::Wild => body,
+                ArmPat::Lit(lit) => vec![Stmt::If {
+                    cond: Expr {
+                        kind: ExprKind::Binary { op: crate::ast::BinaryOp::Eq, left: Box::new(tmp_var(span)), right: Box::new(lit) },
+                        span,
+                    },
+                    then_body: body,
+                    else_body,
+                    span,
+                }],
+                ArmPat::Pat(p, psp) => vec![Stmt::IfLet {
+                    pattern: p,
+                    pattern_span: psp,
+                    scrutinee: tmp_var(span),
+                    then_body: body,
+                    else_body,
+                    span,
+                }],
+            };
+        }
+        let mut out = vec![Stmt::Let { name: tmp.clone(), annotation: None, expr: scrutinee, span }];
+        out.extend(else_body);
+        // A bare block keeps the temporary scoped to the statement.
+        Ok(Stmt::If {
+            cond: Expr { kind: ExprKind::Bool(true), span },
+            then_body: out,
+            else_body: Vec::new(),
+            span,
         })
     }
 

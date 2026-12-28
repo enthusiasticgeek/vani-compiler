@@ -1060,8 +1060,10 @@ fn run_backend_c_vec_declared_fresh_inside_while_loop_body() {
         stderr,
     );
     assert!(
-        stdout.trim() == "6.3",
-        "expected `6.3` (hand-computed: sum of x[j]+0.1 for j=0..2), got: {stdout}"
+        // The exact double sum: floats print in shortest round-trip
+        // form since 2026-12-27 (it printed `6.3` under `%g`).
+        stdout.trim() == "6.300000000000001",
+        "expected `6.300000000000001` (sum of x[j]+0.1 for j=0..2), got: {stdout}"
     );
 }
 
@@ -17070,7 +17072,7 @@ fn guarded_division_still_traps_min_by_minus_one_and_i64_math_edges() {
 fn f64_builtins_agree_across_backends() {
     let src = "fn idf(x: f64) -> f64 { return x; }\nfn idi(x: i64) -> i64 { return x; }\nfn main() -> i64 {\n  print f64_min(idf(0.0), idf(-0.0)), f64_max(idf(-0.0), idf(0.0)), f64_min(f64_nan(), idf(2.0));\n  print f64_min_3(idf(3.0), idf(1.0), idf(2.0)), f64_max_3(idf(3.0), idf(1.0), idf(2.0));\n  print f64_clamp(idf(0.0), idf(1.0), idf(0.5)), f64_clamp(idf(7.0), idf(1.0), idf(5.0));\n  print f64_chebyshev(idf(-3.0), idf(2.0)), f64_chebyshev(idf(1.0), f64_nan());\n  print f64_harmonic_mean(idf(1.0e308), idf(0.5)), f64_harmonic_mean(idf(1.0e308), idf(1.0e308)), f64_harmonic_mean(idf(2.0), idf(6.0));\n  print f64_quadratic_root(idf(1.0), idf(-3.0), idf(2.0)), f64_quadratic_root(idf(0.5), idf(0.0), idf(5e-324));\n  print f64_pow_int(idf(2.0), idi(10)), f64_pow_int(idf(2.0), idi(-2)), f64_pow_int(idf(1.0), idi(9223372036854775807)), f64_pow_int(idf(-1.0), idi(-9223372036854775807 - 1));\n  print f64_round(idf(2.5)), f64_round(idf(-2.5)), f64_round(idf(0.49999999999999994)), f64_trunc_to_i64(idf(-7.9));\n  print f64_round(idf(1.0e308));\n  return 0;\n}\n";
     for (out, code, err) in run_both_backends("f64-prelude", src) {
-        assert_eq!(out, "-0 0 2\n1 3\n1 5\n3 nan\n1 1e+308 3\n2 nan\n1024 0.25 1 1\n3 -3 0 -7\n", "stderr: {err}");
+        assert_eq!(out, "-0 0 2\n1 3\n1 5\n3 nan\n0.9999999999999999 1e+308 3\n2 nan\n1024 0.25 1 1\n3 -3 0 -7\n", "stderr: {err}");
         assert_eq!(code, Some(3), "stderr: {err}");
         assert!(err.contains("float-to-int cast out of range"), "stderr: {err}");
     }
@@ -17225,6 +17227,48 @@ fn unsigned_and_narrow_integer_ops_match_across_backends() {
     let src = "fn b() -> u64 { return 18446744073709551615 >> (59 as u64); }\nfn d() -> u64 { return 18446744073709551615 / (3 as u64); }\nfn t(c: bool, a: u16, s: u16) -> u64 { return (if c { a } else { a << s }) as u64; }\nfn n(c: bool, a: u16, s: u16) -> u64 { return (if c { a } else { ~(a << s) }) as u64; }\nfn f(a: u16, s: u16, c: u16, z: bool) -> u8 { return if ((a << s) >= c) { 1 as u8 } else { if z { 2 as u8 } else { 3 as u8 } }; }\nfn main() -> i64 {\n  print b(), d();\n  print t(false, 9147 as u16, 13 as u16), n(false, 9147 as u16, 13 as u16);\n  print f(42653 as u16, 9 as u16, 32767 as u16, true);\n  return 0;\n}\n";
     for (out, code, err) in run_both_backends("narrow-unsigned", src) {
         assert_eq!(out, "31 6148914691236517205\n24576 40959\n2\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: friction fixes -- sort_by with a bool comparator (named and
+// inline), Str keys on string-keyed maps and `HashMap<Str, V>`, capturing
+// closures in vec_map / vec_filter / vec_fold and returned directly, and
+// `match` as a statement.
+#[test]
+fn friction_fixes_sort_by_bool_str_keys_closures_match_stmt() {
+    let src = "fn gt(a: i64, b: i64) -> bool { return a > b; }\nfn mk(a: i64, b: i64) -> Closure(i64) -> i64 { return fn(x: i64) -> i64 { return x * a + b; }; }\nenum Cmd { Move(i64), Say(OwnedStr), Quit }\nfn run(c: Cmd) { match c { Cmd.Move(n) then { print n; } Cmd.Say(t) then { print t; } _ then { print \"bye\"; } } }\nfn main() -> i64 {\n  let v: Vec<i64> = vec(3, 1, 2);\n  sort_by(mut ref v, gt);\n  print v[0], v[2];\n  sort_by(mut ref v, fn(a: i64, b: i64) -> bool { return a < b; });\n  print v[0];\n  let m: HashMap<Str, i64> = hashmap_new();\n  hashmap_insert(mut ref m, \"a\", 1);\n  let k: Str = \"b\";\n  hashmap_insert(mut ref m, k, 2);\n  print option_unwrap_or(hashmap_get(ref m, \"a\"), 0), hashmap_contains_key(ref m, k), hashmap_len(ref m);\n  let add: i64 = 10;\n  let w: Vec<i64> = vec_map(ref v, fn(x: i64) -> i64 { return x + add; });\n  let f: Vec<i64> = vec_filter(ref v, fn(x: i64) -> bool { return x > add / 5; });\n  print w[2], len(f), vec_fold(ref v, 0, fn(a: i64, b: i64) -> i64 { return a + b * add; });\n  let g = mk(3, 4);\n  print g(5);\n  run(Cmd.Move(7)); run(Cmd.Say(\"hi\" + \"\")); run(Cmd.Quit);\n  match add { 1 then { print \"one\"; } 10 then { print \"ten\"; } _ then { print \"many\"; } }\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("friction-fixes", src) {
+        assert_eq!(out, "3 1\n1\n1 true 2\n13 1 60\n19\n7\nhi\nbye\nten\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: LLVM scoping (a second `for x` / a loop var shadowing a
+// parameter / a `let` inside `while`), Box field reads through an `if let`
+// binding, and moving an owned field out of a pattern binding (a C double
+// free, now a compile error).
+#[test]
+fn llvm_loop_scoping_box_field_and_binding_move_rules() {
+    let src = "struct P { x: i64 }\nstruct NV { a: OwnedStr, v: Vec<i64> }\nenum Sh { N(Box<NV>), E }\nfn f(x: i64) -> i64 {\n  let ps: Vec<P> = vec(P { x: 1 });\n  for p in ref ps { print p.x; }\n  let v: Vec<i64> = vec(3, 1);\n  for x in ref v { print x; }\n  for x in ref v { print x; }\n  let i: i64 = 0;\n  while i < 1 { let x: i64 = 55; print x; i = i + 1; }\n  return x;\n}\nfn main() -> i64 {\n  print f(9);\n  let s: Sh = Sh.N(box(NV { a: \"x\" + \"\", v: vec(1, 2) }));\n  let t: Sh = s;\n  if let Sh.N(b) = t { print len(b.v); }\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("llvm-scoping", src) {
+        assert_eq!(out, "1\n3\n1\n3\n1\n55\n9\n2\n", "stderr: {err}");
+        assert_eq!(code, Some(0), "stderr: {err}");
+    }
+    let mv = "struct NV { a: OwnedStr }\nenum Sh { N(Box<NV>), E }\nfn main() -> i64 {\n  let s: Sh = Sh.N(box(NV { a: \"x\" + \"\" }));\n  if let Sh.N(b) = s { let w: OwnedStr = b.a; print w; }\n  return 0;\n}\n";
+    for (_, code, err) in run_both_backends("binding-move", mv) {
+        assert_eq!(code, Some(1), "stderr: {err}");
+        assert!(err.contains("is a view into the matched value"), "stderr: {err}");
+    }
+}
+
+// 2026-12-27: floats print in shortest round-trip form (was C `%g`, 6
+// significant digits), identically on all four backend paths.
+#[test]
+fn float_printing_is_shortest_round_trip_on_both_backends() {
+    let src = "struct P { x: f64 }\nfn tree(p: P) -> f64 { return p.x; }\nfn main() -> i64 {\n  print 0.1 + 0.2; print 123456789.0; print 10.0; print 1e21; print -0.0; print 1e-7;\n  let f: f32 = (1.0 as f32) / (3.0 as f32); print f;\n  print f64_to_str(1.0 / 3.0);\n  print tree(P { x: 0.7 });\n  return 0;\n}\n";
+    for (out, code, err) in run_both_backends("float-shortest", src) {
+        assert_eq!(out, "0.30000000000000004\n123456789\n10\n1e+21\n-0\n1e-07\n0.33333334\n0.3333333333333333\n0.7\n", "stderr: {err}");
         assert_eq!(code, Some(0), "stderr: {err}");
     }
 }

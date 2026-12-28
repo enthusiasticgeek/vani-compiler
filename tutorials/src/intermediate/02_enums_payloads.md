@@ -78,6 +78,37 @@ Output:
 - **Match is an expression** (Beginner Sec.8). Return its value
   with `return match ... { ... };`.
 
+## `match` as a statement
+
+When each arm should *do* something rather than produce a value, write
+`match` as a statement with block arms. No `let` and no common result
+type are needed, and a `_` arm handles everything else:
+
+```vani
+enum Cmd { Move(i64), Say(OwnedStr), Quit }
+
+fn run(c: Cmd) {
+  match c {
+    Cmd.Move(n) then { print "move", n; }
+    Cmd.Say(text) then { print text; }
+    _ then { print "bye"; }
+  }
+}
+
+fn main() -> i64 {
+  run(Cmd.Move(3));
+  run(Cmd.Say("hi" + ""));
+  run(Cmd.Quit);
+  let code: i64 = 2;
+  match code { 1 then { print "one"; } 2 then { print "two"; } _ then { print "many"; } }
+  return 0;
+}
+```
+
+prints `move 3`, `hi`, `bye`, `two`. Integer, `bool` and string
+literal patterns work too. An arm can also be a single call
+(`2 then report(code),`), and arms may end in a comma.
+
 ## v1 limitations to know about
 
 These are listed in [`docs/v1_limitations.md`](https://github.com/enthusiasticgeek/vani-compiler/blob/main/docs/v1_limitations.md) -- keep them in mind:
