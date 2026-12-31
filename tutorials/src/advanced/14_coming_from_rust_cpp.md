@@ -25,6 +25,8 @@ and the last section measures them.
 | Virtual methods, inheritance | Closed set of types: an `enum` and `match`. Open set: `interface` + `dyn Iface` | `match`: a compare and jump. `dyn`: one indirect call | [4a dyn primer](../intermediate/04a_dyn_iface_primer.md), [5 dyn](../intermediate/05_dyn.md) |
 | `std::function`, callbacks | Function pointers `fn(T) -> U`, and closures | One indirect call | [6a Closures](../intermediate/06a_closures_primer.md) |
 | Exceptions, `?` | `Result<T, E>` and `try` | A tag check on return; no unwinding tables | [10a Result and try](../intermediate/10a_result_try_primer.md) |
+| `Arc<Mutex<T>>`, `Arc<AtomicI64>` | The owner keeps the `Mutex<T>` or `Atomic<T>`; tasks borrow it with `ref` and are joined before the owner's scope ends | No reference count; the lock or atomic instruction is the same | this chapter, [3c Pattern 5](../intermediate/03c_shared_ownership_primer.md) |
+| `HashMap`, `unordered_map` | Built-in `HashMap<K, V>` (`hashmap_new`, `hashmap_insert`, `hashmap_get`, ...), plus `HashSet`, `BTreeMap`, `BTreeSet` | Same as Rust's: a hash table | this chapter |
 | `Box<dyn Trait>` in a `Vec` | `Vec<dyn Iface>`: the Vec owns a heap copy of each element | One `malloc` per stored element | this chapter |
 
 The rows share one idea. Rust and C++ let several places point at the
@@ -740,6 +742,125 @@ draws 400 mA
 ```
 
 A type implements as many interfaces as it needs. Each interface is separate, so the diamond problem can't arise. A generic function asks only for the interface it uses (`where T is Named`).
+
+### `HashMap` / `std::unordered_map`
+
+Rust:
+
+```rust
+let mut ports: HashMap<u64, u32> = HashMap::new();
+ports.insert(4001, 1);
+if let Some(old) = ports.insert(4001, 2) { println!("moved from {old}"); }
+let p = ports.get(&4002).copied().unwrap_or(0);
+ports.remove(&4002);
+```
+
+vāṇी:
+
+```vani
+// HashMap<K, V> is built in: insert, get (an Option), remove, len.
+fn main() -> i64 {
+  let ports: HashMap<i64, i64> = hashmap_new();   // device id -> port
+  let _ = hashmap_insert(mut ref ports, 4001, 1);
+  let _ = hashmap_insert(mut ref ports, 4002, 3);
+  let old: Option<i64> = hashmap_insert(mut ref ports, 4001, 2);  // re-plugged
+  match old { Option.Some(p) then { print "4001 moved from port", p; } Option.None then { } }
+  print "4002 on port", option_unwrap_or(hashmap_get(ref ports, 4002), 0 - 1);
+  let _ = hashmap_remove(mut ref ports, 4002);                     // unplugged
+  print "4002 present:", hashmap_contains_key(ref ports, 4002);
+  print "devices:", hashmap_len(ref ports);
+  return 0;
+}
+```
+
+```text
+4001 moved from port 1
+4002 on port 3
+4002 present: false
+devices: 1
+```
+
+`HashMap<K, V>` is built in, and the operations are plain functions: `hashmap_insert` returns the previous value as an `Option`, the same way Rust's `insert` does, and `hashmap_get` returns an `Option` too. A function that only reads the map takes `ref HashMap<K, V>`. `HashSet`, `BTreeMap` and `BTreeSet` work the same way.
+
+### `Arc<Mutex<T>>` shared between threads
+
+Rust:
+
+```rust
+let counts = Arc::new(Mutex::new(Counts { events: 0 }));
+let c2 = Arc::clone(&counts);                 // atomic count = 2
+let h = thread::spawn(move || { c2.lock().unwrap().events += 1; });
+h.join().unwrap();
+```
+
+vāṇी:
+
+```vani
+// The owner keeps the Mutex; each task borrows it with `ref`.
+struct Counts { events: i64 }
+
+fn worker(m: ref Mutex<Counts>, n: i64) -> i64 {
+  let i: i64 = 0;
+  while i < n {
+    let g: Guard<Counts> = mutex_lock(m);
+    let c: Counts = guard_get(ref g);
+    guard_set(mut ref g, Counts { events: c.events + 1 });
+    i = i + 1;
+  }                                  // each guard unlocks at the end of its iteration
+  return n;
+}
+
+fn main() -> i64 {
+  let m: Mutex<Counts> = mutex_new(Counts { events: 0 });
+  let a: Task<i64> = task worker(ref m, 1000);
+  let b: Task<i64> = task worker(ref m, 1000);
+  let done: i64 = join a + join b;
+  let g: Guard<Counts> = mutex_lock(ref m);
+  print "workers did", done, "counted", guard_get(ref g).events;
+  return 0;
+}
+```
+
+```text
+workers did 2000 counted 2000
+```
+
+There is no `Arc`. `main` owns the `Mutex`, and each task borrows it with `ref`. That is safe because the borrow can't outlive the owner: the tasks are joined before `main` returns. Rust needs `Arc` because a spawned thread may outlive the function that spawned it, so the count decides who frees the data. In vāṇी the owner frees it, and nothing increments an atomic count on every clone. The `Guard` unlocks when it goes out of scope, like Rust's `MutexGuard`.
+
+### `Arc<AtomicI64>` for one shared counter
+
+Rust:
+
+```rust
+let hits = Arc::new(AtomicI64::new(0));
+let h2 = Arc::clone(&hits);
+thread::spawn(move || { h2.fetch_add(1, Ordering::SeqCst); });
+```
+
+vāṇी:
+
+```vani
+// A single shared number needs no lock: an atomic, borrowed by each task.
+fn worker(n: ref Atomic<i64>, k: i64) -> i64 {
+  let i: i64 = 0;
+  while i < k { let _ = atomic_fetch_add(n, 1); i = i + 1; }
+  return 0;
+}
+fn main() -> i64 {
+  let hits: Atomic<i64> = atomic_new(0);
+  let a: Task<i64> = task worker(ref hits, 5000);
+  let b: Task<i64> = task worker(ref hits, 5000);
+  let _ = join a; let _ = join b;
+  print "hits", atomic_load(ref hits);
+  return 0;
+}
+```
+
+```text
+hits 10000
+```
+
+Same pattern without the lock: the owner keeps an `Atomic<i64>` and the tasks borrow it. `atomic_fetch_add` is a single atomic instruction, the same as Rust's `fetch_add`. See [3c, Pattern 5](../intermediate/03c_shared_ownership_primer.md) and the concurrency chapters for channels, which move ownership between tasks instead of sharing it.
 
 ### Raw pointers and `unsafe`
 

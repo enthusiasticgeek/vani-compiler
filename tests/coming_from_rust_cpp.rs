@@ -43,7 +43,7 @@ fn chapter_programs_print_their_shown_output() {
             n += 1;
         }
     }
-    assert_eq!(n, 13, "expected 13 program/output pairs in the chapter");
+    assert_eq!(n, 16, "expected 16 program/output pairs in the chapter");
 }
 
 // A by-value `self` on a type that owns heap memory, called through a
