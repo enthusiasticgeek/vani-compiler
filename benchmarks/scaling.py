@@ -72,6 +72,7 @@ def main():
              f"Each benchmark at 1x, 2x and 4x its default size; median of {RUNS} runs. "
              "k is the fitted exponent in time ~ n^k (log-log least squares over the three points); "
              "an n log n algorithm shows k slightly above 1.", "",
+             "## System", "```", *rb._sysinfo(compilers), "```", "",
              "| Benchmark | expected | vanic static bound | vani k | c k | cpp k | rs k | vani time at 4x (ms) | c | cpp | rs |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
     for d, files, pat, base, expected, note in CASES:
