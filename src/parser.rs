@@ -3389,6 +3389,28 @@ impl Parser {
         ))
     }
 
+    /// Body of an if-expression branch after its `{`: statements, then
+    /// the value expression, then `}`. Returns (statements, value, `}` span).
+    fn parse_if_value_branch(&mut self, which: &str) -> Result<(Vec<Stmt>, Expr, Span), Diagnostic> {
+        let mut stmts: Vec<Stmt> = Vec::new();
+        loop {
+            if self.check(|k| matches!(k, TokenKind::RBrace)) {
+                return Err(self.error_here(&format!(
+                    "the {} branch of an if-expression must end with its value (an expression without `;`)",
+                    which
+                )));
+            }
+            let saved = self.pos;
+            if let Ok(e) = self.parse_expr() {
+                if let Some(close) = self.match_token(|k| matches!(k, TokenKind::RBrace)) {
+                    return Ok((stmts, e, close.span));
+                }
+            }
+            self.pos = saved;
+            stmts.push(self.parse_stmt()?);
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         if let Some(hint) = self.common_syntax_mistake_hint() {
             // Every `hint_*` detector is a zero-consumption
@@ -6739,50 +6761,66 @@ impl Parser {
             }
             TokenKind::If => {
                 // If-expression: `if cond { expr } else { expr }`.
-                // Both branches must be a single expression in
-                // braces. Statement-bearing if blocks stay in
-                // parse_stmt (which sees `if` at statement
-                // position before parse_expr is invoked).
+                // 2027-01-01: a branch may also hold statements before
+                // its value (`if c { let t = ..; for .. { } t } else
+                // { 0 }`). Such an if desugars to the value-yielding loop
+                //   while true { if c { S1; break e1; } else { S2; break e2; } }
+                // which the checker already lowers at `let` position.
                 let cond = self.parse_expr()?;
                 self.expect_keyword("'{' (if-expression then-branch)", |k| {
                     matches!(k, TokenKind::LBrace)
                 })?;
-                let then_value = self.parse_expr()?;
-                self.expect_keyword("'}' (if-expression then-branch)", |k| {
-                    matches!(k, TokenKind::RBrace)
-                })?;
+                let (then_stmts, then_value, _) = self.parse_if_value_branch("then")?;
                 self.expect_keyword("'else' (if-expression)", |k| {
                     matches!(k, TokenKind::Else)
                 })?;
-                // `else if cond { --¦ }` chains -- the `else`
-                // branch is itself an if-expression. Allow
-                // `if cond { e1 } else if cond2 { e2 } else
-                // { e3 }` as a single nested if-expression
-                // tree.
-                let (else_value, close_span) =
+                // `else if` chains nest: the else branch is itself an
+                // if-expression (possibly already desugared to a loop).
+                let (else_stmts, else_value, close_span) =
                     if self.check(|k| matches!(k, TokenKind::If)) {
                         let nested = self.parse_primary_expr()?;
                         let nested_span = nested.span;
-                        (nested, nested_span)
+                        (Vec::new(), nested, nested_span)
                     } else {
                         self.expect_keyword(
                             "'{' (if-expression else-branch)",
                             |k| matches!(k, TokenKind::LBrace),
                         )?;
-                        let v = self.parse_expr()?;
-                        let close = self.expect_keyword(
-                            "'}' (if-expression else-branch)",
-                            |k| matches!(k, TokenKind::RBrace),
-                        )?;
-                        (v, close.span)
+                        self.parse_if_value_branch("else")?
                     };
+                let span = token.span.merge(close_span);
+                let nested_loop = matches!(else_value.kind, ExprKind::WhileLoop { label: None, .. })
+                    && else_stmts.is_empty();
+                if then_stmts.is_empty() && else_stmts.is_empty() && !nested_loop {
+                    return Ok(Expr {
+                        kind: ExprKind::IfExpr {
+                            cond: Box::new(cond),
+                            then_value: Box::new(then_value),
+                            else_value: Box::new(else_value),
+                        },
+                        span,
+                    });
+                }
+                let brk = |v: Expr| Stmt::Break { label: None, span: v.span, value: Some(Box::new(v)) };
+                let mut then_body = then_stmts;
+                then_body.push(brk(then_value));
+                let else_body = if nested_loop {
+                    // The nested loop's body is `if .. { ..; break ..; } ..`;
+                    // its breaks target this loop once inlined.
+                    let ExprKind::WhileLoop { body, .. } = else_value.kind else { unreachable!() };
+                    body
+                } else {
+                    let mut b = else_stmts;
+                    b.push(brk(else_value));
+                    b
+                };
                 Ok(Expr {
-                    kind: ExprKind::IfExpr {
-                        cond: Box::new(cond),
-                        then_value: Box::new(then_value),
-                        else_value: Box::new(else_value),
+                    kind: ExprKind::WhileLoop {
+                        label: None,
+                        cond: Box::new(Expr { kind: ExprKind::Bool(true), span }),
+                        body: vec![Stmt::If { cond, then_body, else_body, span }],
                     },
-                    span: token.span.merge(close_span),
+                    span,
                 })
             }
             TokenKind::Pipe => {

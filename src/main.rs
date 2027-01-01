@@ -771,6 +771,7 @@ fn expr_ssa_supported(expr: &TypedExpr) -> bool {
         return false;
     }
     match &expr.kind {
+        TypedExprKind::ZeroValue => false,
         TypedExprKind::Binary { left, right, .. } => {
             expr_ssa_supported(left) && expr_ssa_supported(right)
         }
@@ -4837,6 +4838,7 @@ fn build_program_llvm(
         Some(t) if is_hosted_32bit_triple(t) => size_t_abi_32(ll),
         _ => ll,
     };
+    let ll_uses_gomp = ll.contains("call void @GOMP_parallel(");
     let stem = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -5055,8 +5057,13 @@ fn build_program_llvm(
         link_cmd.arg("-lsynchronization");
         link_cmd.arg("-lws2_32");
     } else {
-        // Host POSIX build — intent_pool_run uses pthreads; no OpenMP needed.
+        // Host POSIX build — intent_pool_run uses pthreads. Programs that
+        // fall back to the tree backend (e.g. `parallel for` reductions)
+        // lower to libgomp instead, so link it when the IR calls it.
         link_cmd.arg("-lpthread");
+        if ll_uses_gomp {
+            link_cmd.arg("-fopenmp");
+        }
         // BUG-112: this branch omitted `-lm`, unlike the identical
         // host-C-backend link command a few hundred lines up (see
         // its own "Closure #299" comment) and unlike the `is_cross`
@@ -5106,10 +5113,23 @@ fn build_program_llvm(
     let _ = fs::remove_file(&sort_obj_path);
     let _ = fs::remove_file(&par_obj_path);
     if !link_out.status.success() {
+        let stderr = String::from_utf8_lossy(&link_out.stderr);
+        // `parallel for ... reduce` needs the OpenMP runtime; say which
+        // package provides it instead of leaving a bare linker error.
+        let hint = if ll_uses_gomp
+            && (stderr.contains("GOMP_") || stderr.contains("omp_get_") || stderr.contains("-lgomp") || stderr.contains("fopenmp"))
+        {
+            "\n\nhelp: this program uses `parallel for ... reduce`, which links the OpenMP runtime. \
+             Install it (Debian/Ubuntu: `sudo apt install libgomp1`; Fedora: `sudo dnf install libgomp`; \
+             Alpine: `apk add libgomp`; macOS: `brew install libomp`) -- see INSTALL.md."
+        } else {
+            ""
+        };
         return Err(format!(
-            "{} failed while linking:\n{}",
+            "{} failed while linking:\n{}{}",
             cc,
-            String::from_utf8_lossy(&link_out.stderr).trim_end()
+            stderr.trim_end(),
+            hint
         ));
     }
     Ok(ExitCode::SUCCESS)

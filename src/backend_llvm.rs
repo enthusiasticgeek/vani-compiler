@@ -2964,7 +2964,7 @@ fn sret_walk_stmt(st: &TypedStmt, ex: &mut std::collections::HashSet<String>) {
 }
 fn sret_walk_expr(e: &TypedExpr, ex: &mut std::collections::HashSet<String>) {
     match &e.kind {
-        TypedExprKind::Int(_)
+        TypedExprKind::ZeroValue | TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
         | TypedExprKind::Str(_)
@@ -3090,7 +3090,7 @@ pub(crate) fn ir_walk_stmt<'a>(st: &'a TypedStmt, ex: &mut dyn FnMut(IrVisit<'a>
 fn ir_walk_expr<'a>(e: &'a TypedExpr, ex: &mut dyn FnMut(IrVisit<'a>)) {
     ex(IrVisit::Expr(e));
     match &e.kind {
-        TypedExprKind::Int(_)
+        TypedExprKind::ZeroValue | TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
         | TypedExprKind::Str(_)
@@ -6591,6 +6591,18 @@ fn overflow_msg_tyname(signed: bool, bits: u16) -> &'static str {
 
 fn emit_expr(expr: &TypedExpr, ctx: &mut FnCtx, out: &mut String) -> String {
     match &expr.kind {
+        TypedExprKind::ZeroValue => {
+            let t = llvm_type_string(&expr.ty);
+            if t.ends_with('*') {
+                "null".to_string()
+            } else if t.starts_with('%') || t.starts_with('{') || t.starts_with('[') || t.starts_with('<') {
+                "zeroinitializer".to_string()
+            } else if t == "double" || t == "float" {
+                "0.0".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
         TypedExprKind::Int(v) => format!("{}", v),
         TypedExprKind::Str(text) => {
             // Each unique string literal is interned as a private
@@ -48661,6 +48673,7 @@ fn collect_strings_in_expr<F>(
     F: Fn(&str, &mut Vec<String>, &mut HashMap<String, usize>),
 {
     match &expr.kind {
+        TypedExprKind::ZeroValue => {}
         TypedExprKind::Str(s) => intern(s, msgs, idx),
         TypedExprKind::Unary { expr, .. } => collect_strings_in_expr(expr, msgs, idx, intern),
         TypedExprKind::Binary { left, right, .. } => {
@@ -49424,7 +49437,7 @@ pub(crate) fn walk_expr(
     seen: &mut std::collections::HashSet<String>,
 ) {
     match &expr.kind {
-        TypedExprKind::Int(_)
+        TypedExprKind::ZeroValue | TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
         | TypedExprKind::Str(_) => {}
@@ -51491,20 +51504,7 @@ pub(crate) fn atomic_align(element: &Type) -> u32 {
 /// C backend's `c_leaf_simple_tag` so the two backends produce
 /// the same `intent_closure_<sig>` identifiers.
 fn llvm_closure_tag(ty: &Type) -> String {
-    match ty {
-        Type::I8 => "i8".to_string(),
-        Type::I16 => "i16".to_string(),
-        Type::I32 => "i32".to_string(),
-        Type::I64 => "i64".to_string(),
-        Type::U8 => "u8".to_string(),
-        Type::U16 => "u16".to_string(),
-        Type::U32 => "u32".to_string(),
-        Type::U64 => "u64".to_string(),
-        Type::F32 => "f32".to_string(),
-        Type::F64 => "f64".to_string(),
-        Type::Bool => "bool".to_string(),
-        _ => "i64".to_string(),
-    }
+    crate::backend_c::c_leaf_simple_tag(ty)
 }
 
 pub fn llvm_type_string(ty: &Type) -> String {

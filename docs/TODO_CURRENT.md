@@ -59,12 +59,12 @@ Last updated: 2026-07-31
 
 ## Language gaps found in the 2026-12-27 audit
 
-- [ ] (2026-12-31 big-O sweep) A non-capturing `fn(x: i64) -> i64 { .. }` literal
+- [x] (2026-12-31 big-O sweep, done 2027-01-01) A non-capturing `fn(x: i64) -> i64 { .. }` literal
   passed where a `Closure(i64) -> i64` is expected is rejected ("got fn(i64)");
   only a capturing lambda becomes a closure. Needs an empty-environment
   closure when the target type is a Closure (lambda lifting decides by captures
   alone, before types are known).
-- [ ] (2026-12-31 big-O sweep) An `if` expression whose branches contain
+- [x] (2026-12-31 big-O sweep, done 2027-01-01) An `if` expression whose branches contain
   statements (`let x = if c { let t = ..; for .. { } t } else { 0 };`) does not
   parse; only expression-valued branches do.
 

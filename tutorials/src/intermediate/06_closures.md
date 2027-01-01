@@ -139,6 +139,28 @@ closure was bound with `let` first.) The built-in Vec helpers
 (`vec_map`, `vec_filter`, ...) still take plain functions only, not
 capturing closures.
 
+### Passing a named function where a closure is expected
+
+A `Closure(..)` parameter also accepts a named function, or a `fn`
+literal that captures nothing, as long as the signature matches exactly:
+
+```vani
+fn double(x: i64) -> i64 { return x * 2; }
+fn apply(f: Closure(i64) -> i64, x: i64) -> i64 { return f(x); }
+
+fn main() -> i64 {
+  print apply(double, 5);                                  // 10
+  print apply(fn(x: i64) -> i64 { return x * 3; }, 5);     // 15
+  return 0;
+}
+```
+
+The function is wrapped in a closure whose environment is a single word
+carried inside the closure value, so nothing is allocated. A function
+with a different signature is still rejected ("must be assignable to
+Closure(i64) -> i64"). Arguments that own heap memory (an `OwnedStr`, a
+`Vec`) move into the closure call just as they move into a direct call.
+
 ### Calling an owning-capture closure twice
 
 <img class="manas" src="../images/mascot/manas_mascot_error.png" title="this code does not compile!"/>

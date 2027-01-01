@@ -3988,9 +3988,93 @@ fn hoist_match_temporaries(body: &mut Vec<crate::ast::Stmt>) {
             let lam = std::mem::replace(a, Expr { kind: ExprKind::Var(name.clone()), span });
             out.push(Stmt::Let { name, annotation: None, expr: lam, span });
         }
+        // 2027-01-01: a named fn or a capture-free `fn` literal passed
+        // where the callee declares a `Closure(..)` parameter. Only
+        // capturing literals became closures, so `apply(dbl, 5)` was a
+        // type error ("got fn(i64) -> i64"). Wrap the function in a
+        // lambda with one hidden word-sized capture: the closure value
+        // then carries its environment inline (no allocation), and
+        // everything downstream is the existing closure path.
+        if let ExprKind::Call { name, args, .. } = &mut e.kind {
+            let params: Option<Vec<crate::ast::Type>> = LIFT_FNS.with(|m| {
+                m.borrow().get(name.as_str()).map(|f| f.params.iter().map(|p| p.ty.clone()).collect())
+            });
+            if let Some(ptys) = params {
+                for (a, pty) in args.iter_mut().zip(ptys.iter()) {
+                    let crate::ast::Type::Closure(cps, cret) = pty else { continue };
+                    let is_fn_name = match &a.kind {
+                        // Exact signature match only: a mismatch keeps the
+                        // plain "must be assignable to Closure(..)" error.
+                        ExprKind::Var(v) => LIFT_FNS.with(|m| m.borrow().get(v.as_str()).map(|f| {
+                            f.type_params.is_empty()
+                                && f.return_type == **cret
+                                && f.params.len() == cps.len()
+                                && f.params.iter().zip(cps.iter()).all(|(p, t)| p.ty == *t)
+                        }).unwrap_or(false)),
+                        _ => false,
+                    };
+                    let is_lit = matches!(a.kind, ExprKind::AnonFn { .. });
+                    if !is_fn_name && !is_lit {
+                        continue;
+                    }
+                    let n = MATCH_SCRUTINEE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let span = a.span;
+                    let word = format!("__intent_fncw_{}", n);
+                    let var = |name: &str| Expr { kind: ExprKind::Var(name.to_string()), span };
+                    // Reads the hidden word so the lambda captures it.
+                    let touch = Stmt::Let {
+                        name: format!("__intent_fncu_{}", n),
+                        annotation: Some(crate::ast::Type::I64),
+                        expr: var(&word),
+                        span,
+                    };
+                    let lam_kind = if is_fn_name {
+                        let ExprKind::Var(f) = &a.kind else { unreachable!() };
+                        let ps: Vec<crate::ast::Param> = cps.iter().enumerate().map(|(i, t)| crate::ast::Param {
+                            name: format!("__intent_fnca_{}_{}", n, i),
+                            ty: t.clone(),
+                            name_span: span,
+                            span,
+                        }).collect();
+                        let call = Expr {
+                            kind: ExprKind::Call {
+                                name: f.clone(),
+                                name_span: span,
+                                args: ps.iter().map(|p| var(&p.name)).collect(),
+                            },
+                            span,
+                        };
+                        ExprKind::AnonFn {
+                            params: ps,
+                            return_type: (**cret).clone(),
+                            body: vec![touch, Stmt::Return { expr: call, span }],
+                            fn_span: span,
+                            ref_captures: Vec::new(),
+                        }
+                    } else {
+                        let mut k = std::mem::replace(&mut a.kind, ExprKind::Int(0));
+                        if let ExprKind::AnonFn { body, .. } = &mut k {
+                            body.insert(0, touch);
+                        }
+                        k
+                    };
+                    out.push(Stmt::Let { name: word, annotation: Some(crate::ast::Type::I64), expr: Expr { kind: ExprKind::Int(0), span }, span });
+                    a.kind = lam_kind;
+                }
+            }
+        }
         match &mut e.kind {
             ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } | ExprKind::IndirectCall { args, .. } => {
+                let mut earlier_pure = true;
                 for a in args.iter_mut() {
+                    if matches!(a.kind, ExprKind::WhileLoop { .. }) && earlier_pure {
+                        // Value-yielding loop / statement if-expression as
+                        // an argument: evaluate it first into a hidden
+                        // `let` (only when no earlier argument has effects).
+                        take(a, out);
+                        continue;
+                    }
+                    earlier_pure = earlier_pure && is_pure(a);
                     if matches!(a.kind, ExprKind::AnonFn { .. }) {
                         take(a, out);
                     } else if let ExprKind::Ref { inner } | ExprKind::RefMut { inner } = &mut a.kind {
@@ -4027,6 +4111,18 @@ fn hoist_match_temporaries(body: &mut Vec<crate::ast::Stmt>) {
             // returned directly was typed as a plain fn (captures
             // unresolved); bind it to a hidden `let` first like an
             // argument, which is the form that already lifts (2026-12-27).
+            // 2027-01-01: a value-yielding loop (also what an if-expression
+            // with statement branches becomes) is lowered only as a `let`
+            // initializer; bind it to a hidden `let` in return / assign.
+            Stmt::Return { expr, .. } | Stmt::Assign { expr, .. }
+                if matches!(expr.kind, ExprKind::WhileLoop { .. }) =>
+            {
+                let n = MATCH_SCRUTINEE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let name = format!("__intent_loopv_{}", n);
+                let span = expr.span;
+                let lp = std::mem::replace(expr, Expr { kind: ExprKind::Var(name.clone()), span });
+                pre.push(Stmt::Let { name, annotation: None, expr: lp, span });
+            }
             Stmt::Return { expr, .. } if matches!(expr.kind, ExprKind::AnonFn { .. }) => {
                 let n = MATCH_SCRUTINEE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let name = format!("__intent_lam_{}", n);
@@ -15496,7 +15592,10 @@ fn check_while_loop_as_let_init(
         kind: match &val_ty {
             Type::Bool => TypedExprKind::Bool(false),
             Type::F64 => TypedExprKind::Float(0.0),
-            _ => TypedExprKind::Int(0),
+            t if t.is_integer() => TypedExprKind::Int(0),
+            // 2027-01-01: `Int(0)` typed as OwnedStr / Vec / struct was
+            // invalid C (struct initializer) and invalid LLVM.
+            _ => TypedExprKind::ZeroValue,
         },
         ty: val_ty.clone(),
         constant: None,
@@ -19150,6 +19249,10 @@ fn check_one_stmt(
                 // break value: assign into the innermost loop's value-temp.
                 if let Some(ref temp_name) = innermost_frame.value_temp {
                     let checked_val = check_expr(val_expr, env, signatures, diagnostics);
+                    // 2027-01-01: `break w;` moves a non-Copy `w` into the
+                    // loop's value slot; it was also dropped at scope exit.
+                    reject_view_move(val_expr, &checked_val, env, diagnostics);
+                    consume_if_moved_var(val_expr, &checked_val, env, diagnostics);
                     let temp_name = temp_name.clone();
                     let val_ty = checked_val.ty().clone();
                     body.push(TypedStmt::Reassign {
@@ -28022,6 +28125,8 @@ fn check_indirect_call(
     let mut typed_args = Vec::with_capacity(args.len());
     for (idx, arg) in args.iter().enumerate() {
         let checked = check_expr(arg, env, signatures, diagnostics);
+        reject_view_move(arg, &checked, env, diagnostics);
+        consume_if_moved_var(arg, &checked, env, diagnostics);
         let target = param_types
             .get(idx)
             .cloned()
@@ -29216,6 +29321,11 @@ fn check_call(
                 let mut typed_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
                     let checked = check_expr(arg, env, signatures, diagnostics);
+                    // 2027-01-01: a non-Copy argument moves into the
+                    // closure like into a direct call; it used to stay
+                    // owned by the caller too (double free).
+                    reject_view_move(arg, &checked, env, diagnostics);
+                    consume_if_moved_var(arg, &checked, env, diagnostics);
                     let target = param_types
                         .get(idx)
                         .cloned()
@@ -43668,7 +43778,7 @@ fn verify_pure_body(
             TypedExprKind::Len { array, .. } => {
                 walk_expr(array, signatures, context, diagnostics)
             }
-            TypedExprKind::Int(_)
+            TypedExprKind::ZeroValue | TypedExprKind::Int(_)
             | TypedExprKind::Float(_)
             | TypedExprKind::Bool(_)
             | TypedExprKind::Str(_)
@@ -45081,6 +45191,7 @@ fn verify_call_args_in_expr(
 /// can feed expressions into the SMT layer (which operates on `Expr`).
 fn typed_to_expr(t: &TypedExpr) -> Expr {
     let kind = match &t.kind {
+        TypedExprKind::ZeroValue => ExprKind::Int(0),
         TypedExprKind::Int(v) => ExprKind::Int(*v),
         TypedExprKind::Float(v) => ExprKind::Float(*v),
         TypedExprKind::Bool(v) => ExprKind::Bool(*v),

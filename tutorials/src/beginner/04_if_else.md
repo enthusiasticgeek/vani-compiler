@@ -157,6 +157,28 @@ if x > 0 { print "positive"; }
 let label: Str = if x > 0 { "positive" } else { "non-positive" };
 ```
 
+A branch of an `if` expression can also run statements before it
+produces its value; the value is the last expression in the branch,
+written without a `;`:
+
+```vani
+fn main() -> i64 {
+  let n: i64 = 5;
+  let total: i64 = if n > 3 {
+    let t: i64 = 0;
+    for i from 0 to n { t = t + i; }
+    t
+  } else {
+    0
+  };
+  print total;   // 10
+  return 0;
+}
+```
+
+This works wherever a value is expected: in a `let`, a `return`, an
+assignment, or a function argument.
+
 ## Challenge
 
 Write a `min3(a: i64, b: i64, c: i64) -> i64` function using only

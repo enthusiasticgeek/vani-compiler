@@ -9,19 +9,16 @@
 // In baseline fib.vani, `fib(n-1) + fib(n-2)` has no bounds in scope, so the
 // guard fires on every recursive addition — adding overhead vs C.
 //
-// FIX: `requires n >= 0 && n <= 50;` gives the checker a concrete upper bound.
-// The SMT pass then proves:
-//   fib(50) = 12_586_269_025, which fits in i64 (max 9.2e18).
-//   Adding two non-negative values bounded by fib(50) cannot exceed i64::MAX.
-//   Monotonicity goal: (b >= 0) → trivially provable → guard ELIDED.
-//
-// To verify elision is working:
-//   vanic emit-c fib_bounded.vani | grep __builtin_add_overflow
-//   (should produce no output)
-//
-// Compare with baseline:
-//   vanic emit-c fib.vani | grep __builtin_add_overflow
-//   (prints intent_check_i64_add on every recursive return)
+// What actually happens (measured 2027-01-01): the guard is NOT elided.
+// `requires n <= 50` bounds the argument, not fib's result, and the two
+// operands of `+` are call results. A postcondition `ensures result <= B`
+// cannot be proved by induction either (B + B > B), so the checked add
+// stays. Its cost: the `jo` makes the add non-associative, which stops LLVM
+// from turning the second recursive call into an accumulator loop.
+//   gcc -O2 C 0.59 s | clang -O2 C 0.82 s | Rust release 0.87 s
+//   vani 1.19 s | Rust with -C overflow-checks=on 1.39 s
+// i.e. the whole gap is the always-on overflow trap, and vani's trap is
+// cheaper than Rust's. This file is kept as the bounded-precondition case.
 //
 // Build:
 //   vanic build benchmarks/01_fibonacci/fib_bounded.vani -o /tmp/fib_bounded_vani

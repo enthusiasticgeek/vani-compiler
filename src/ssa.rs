@@ -2732,6 +2732,10 @@ fn lower_expr_to_operand(
             message: "SSA lowering of if-expressions is not yet supported".to_string(),
             span: expr.span,
         }),
+        TypedExprKind::ZeroValue => Err(LowerError {
+            message: "SSA lowering of zero-value temporaries is not yet supported".to_string(),
+            span: expr.span,
+        }),
         TypedExprKind::Block { .. } => Err(LowerError {
             message: "SSA lowering of block expressions is not yet supported".to_string(),
             span: expr.span,
@@ -2766,6 +2770,7 @@ fn lower_expr_to_operand(
 #[allow(dead_code)]
 fn expr_kind_name(kind: &TypedExprKind) -> &'static str {
     match kind {
+        TypedExprKind::ZeroValue => "ZeroValue",
         TypedExprKind::Int(_) => "Int",
         TypedExprKind::Float(_) => "Float",
         TypedExprKind::Bool(_) => "Bool",

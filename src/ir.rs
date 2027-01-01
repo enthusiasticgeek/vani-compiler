@@ -674,6 +674,11 @@ pub enum TypedExprKind {
         stmts: Vec<TypedStmt>,
         tail: Box<TypedExpr>,
     },
+    /// All-zero value of the wrapper's `ty` (null pointer, empty Vec
+    /// header, zeroed struct). Only initializes a compiler temporary
+    /// that is always assigned before it is read, e.g. the value slot
+    /// of a `while` expression; it owns nothing and is never dropped.
+    ZeroValue,
     /// Universal quantifier — `forall var: ty, body`.
     /// Only appears in proof positions; never lowered to codegen.
     Forall {

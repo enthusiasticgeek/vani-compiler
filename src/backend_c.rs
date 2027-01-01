@@ -17502,6 +17502,15 @@ fn array_init_rhs(e: &TypedExpr) -> String {
 
 fn emit_expr(expr: &TypedExpr) -> String {
     match &expr.kind {
+        TypedExprKind::ZeroValue => {
+            if expr.ty.is_copy() && !matches!(expr.ty, crate::ast::Type::Struct(_) | crate::ast::Type::Tuple(_) | crate::ast::Type::Array { .. } | crate::ast::Type::Enum(_) | crate::ast::Type::Closure(..)) {
+                "0".to_string()
+            } else if matches!(expr.ty, crate::ast::Type::OwnedStr | crate::ast::Type::Str | crate::ast::Type::Box(_)) {
+                "NULL".to_string()
+            } else {
+                format!("(({}){{0}})", c_type_name(&expr.ty))
+            }
+        }
         // 2026-12-26: a value above i64::MAX (a u64 literal) needs a ULL
         // suffix to be a valid C constant.
         TypedExprKind::Int(value) if *value > i64::MAX as i128 => format!("{}ULL", value),
@@ -24089,7 +24098,7 @@ pub(crate) fn closure_c_struct_name(args: &[Type], ret: &Type) -> String {
     format!("intent_closure_{}_{}", arg_tags.join("_"), ret_tag)
 }
 
-fn c_leaf_simple_tag(ty: &Type) -> String {
+pub(crate) fn c_leaf_simple_tag(ty: &Type) -> String {
     match ty {
         Type::I8 => "i8".to_string(),
         Type::I16 => "i16".to_string(),
@@ -24102,7 +24111,19 @@ fn c_leaf_simple_tag(ty: &Type) -> String {
         Type::F32 => "f32".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Bool => "bool".to_string(),
-        _ => "i64".to_string(),
+        // 2027-01-01: every other type used to tag as "i64", so
+        // `Closure(i64) -> OwnedStr` and `Closure(i64) -> i64` shared one
+        // C struct (incompatible function-pointer assignment). Derive a
+        // unique identifier from the full type instead.
+        other => {
+            let raw = format!("{:?}", other);
+            let mut t = String::with_capacity(raw.len() + 1);
+            t.push('x');
+            for ch in raw.chars() {
+                if ch.is_ascii_alphanumeric() { t.push(ch) } else if !t.ends_with('_') { t.push('_') }
+            }
+            t.trim_end_matches('_').to_string()
+        }
     }
 }
 

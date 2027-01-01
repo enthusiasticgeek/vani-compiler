@@ -4,6 +4,13 @@
 
 ### Added (2027-01-01)
 
+- A `Closure(..)` parameter accepts a named function or a capture-free `fn`
+  literal with the same signature (`apply(double, 5)`); it was "got
+  fn(i64) -> i64". No allocation: the wrapper's environment is one word.
+- An `if` expression's branches may run statements before their value
+  (`let t = if c { let a = ..; for .. { } a } else { 0 };`), in `let`,
+  `return`, assignment and argument position.
+
 - `HashMap<i64 | OwnedStr, V>` for any V that fits in an `Option`: `Vec`,
   `Box` (so also owning structs and enums, boxed), Copy structs, tuples,
   `f64`. insert takes ownership of the value, get returns a deep copy, remove
@@ -27,6 +34,18 @@
   (`n = n / 2`, `i = i * 2`, shifts) are O(log n).
 
 ### Fixed (2027-01-01)
+
+- `vanic build` of a program with a `parallel for ... reduce` failed to link
+  (undefined `GOMP_parallel`); libgomp is now linked when the IR uses it.
+  The parallel-sum and array-statistics benchmarks build again.
+- Calling a closure or fn pointer with an `OwnedStr` / `Vec` argument freed
+  it twice (the caller kept ownership); the argument now moves.
+- C: closures whose types differ only in a non-scalar parameter or return
+  type (`Closure(i64) -> OwnedStr` vs `Closure(i64) -> i64`) shared one C
+  struct, so the program did not compile.
+- A value-yielding `while` producing an `OwnedStr`, `Vec` or struct did not
+  compile (the result slot was initialised with an integer 0), and
+  `break w;` freed `w` twice.
 
 - Moving a pattern binding (a view) into a variable, field, element or map
   (`Option.Some(old) then { cur = old; }`) freed its payload twice; it is now

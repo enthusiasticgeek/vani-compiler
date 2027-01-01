@@ -8,6 +8,11 @@ vāṇī's compiler is written in Rust. To build it, you need:
 | **z3** | SMT verifier (`requires` / `ensures` / `prove`) | required for full check |
 | **clang / gcc / msvc** | C backend (`--backend=c`) + final link step | required for `vanic run --backend=c` and `vanic build` |
 | **LLVM tools** (`lli`, `llc`, `opt`) | LLVM backend (`--backend=llvm`, default) | required for default `vanic run` and `vanic build` |
+| **OpenMP runtime** (libgomp on Linux, libomp on macOS) | `parallel for ... reduce` in `vanic build` / `vanic run` | **required** on Linux and macOS (not used on Windows, where `parallel for` uses Win32 threads) |
+
+> `install.sh` / `install.ps1` check every tool above (the OpenMP check
+> compiles and runs a small OpenMP program) and abort with the install
+> command for your distro if one is missing.
 
 > `vanic check` (typecheck + SMT only) needs just Rust + z3. The
 > LLVM tools and a C compiler are only used by `run` / `build`
@@ -58,7 +63,7 @@ skip SMT entirely for fast iteration on non-proof code changes.
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential z3 llvm clang
+sudo apt install -y build-essential z3 llvm clang libgomp1
 ```
 
 `build-essential` brings in `gcc` + `make` + libc headers.
@@ -66,7 +71,7 @@ sudo apt install -y build-essential z3 llvm clang
 ### Fedora / RHEL / Rocky / AlmaLinux
 
 ```bash
-sudo dnf install -y gcc make z3 llvm clang
+sudo dnf install -y gcc make z3 llvm clang libgomp
 ```
 
 ### Arch / Manjaro
@@ -78,7 +83,7 @@ sudo pacman -S --needed base-devel z3 llvm clang
 ### Alpine
 
 ```bash
-sudo apk add build-base z3 llvm clang
+sudo apk add build-base z3 llvm clang libgomp
 ```
 
 ### Older Linux (Debian 10 Buster)
@@ -123,7 +128,7 @@ rustup default stable
 ### With Homebrew (recommended)
 
 ```bash
-brew install z3 llvm rustup-init
+brew install z3 llvm libomp rustup-init
 rustup-init -y
 ```
 

@@ -593,3 +593,182 @@ fn main() -> i64 {
 }
 "#, "is a view into the matched value");
 }
+
+/// `vanic build` (LLVM AOT) of a `parallel for ... reduce` program: the
+/// reduction lowers to libgomp calls, which the host link step never linked
+/// (undefined reference to `GOMP_parallel`), so the parallel-sum and
+/// array-stats benchmarks failed to build.
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn build_links_parallel_reduction() {
+    let dir = std::env::temp_dir().join(format!("vani-par-build-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("par.vani");
+    std::fs::write(
+        &src,
+        "fn main() -> i64 {\n  let n: i64 = 100000;\n  let v: Vec<i64> = vec_fill(n, 0);\n  \
+         for i from 0 to n { v[i] = i; }\n  let total: i64 = 0;\n  \
+         parallel for i from 0 to n\n  reduce total with +;\n  { total = total + v[i]; }\n  \
+         print(total);\n  return 0;\n}\n",
+    )
+    .unwrap();
+    let bin = dir.join("par.bin");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_intentc"))
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&bin).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "4999950000");
+}
+
+
+/// A named fn or a capture-free `fn` literal passed to a `Closure(..)`
+/// parameter ("got fn(i64) -> i64" before); exact signatures only.
+#[test]
+fn fn_to_closure_argument() {
+    run_both("fn_to_closure", r#"fn dbl(x: i64) -> i64 { return x * 2; }
+fn add(a: i64, b: i64) -> i64 { return a + b; }
+fn apply(f: Closure(i64) -> i64, v: i64) -> i64 { return f(v); }
+fn fold2(f: Closure(i64, i64) -> i64, a: i64, b: i64) -> i64 { return f(a, b); }
+fn main() -> i64 {
+  print(apply(dbl, 5));
+  print(apply(fn(x: i64) -> i64 { return x * 3; }, 5));
+  let k: i64 = 7;
+  print(apply(fn(x: i64) -> i64 { return x + k; }, 5));
+  print(fold2(add, 20, 22));
+  for i from 0 to 3 { print(apply(dbl, i)); }
+  return 0;
+}
+"#, "10\n15\n12\n42\n0\n2\n4\n");
+    run_both("fn_to_closure_owned", r#"struct Holder { cb: Closure(i64) -> i64 }
+fn greet(n: i64) -> OwnedStr { return "n=" + i64_to_str(n); }
+fn shout(s: OwnedStr) -> OwnedStr { return s + "!"; }
+fn sq(x: i64) -> i64 { return x * x; }
+fn mk(f: Closure(i64) -> i64) -> Holder { return Holder { cb: f }; }
+fn twice(f: Closure(i64) -> i64, v: i64) -> i64 { return f(f(v)); }
+fn relay(f: Closure(i64) -> i64, v: i64) -> i64 { return twice(f, v); }
+fn runs(f: Closure(i64) -> OwnedStr, v: i64) -> OwnedStr { return f(v); }
+fn runo(f: Closure(OwnedStr) -> OwnedStr, v: OwnedStr) -> OwnedStr { return f(v); }
+fn main() -> i64 {
+  let h: Holder = mk(sq);
+  let c: Closure(i64) -> i64 = h.cb;
+  print(c(9));
+  print(relay(sq, 3));
+  print(runs(greet, 4));
+  print(runo(shout, "hey" + ""));
+  return 0;
+}
+"#, "81\n81\nn=4\nhey!\n");
+}
+
+/// Arity mismatch keeps the plain assignability error.
+#[test]
+fn fn_to_closure_signature_mismatch_rejected() {
+    rejects("fn_to_closure_mismatch", r#"fn add(a: i64, b: i64) -> i64 { return a + b; }
+fn apply(f: Closure(i64) -> i64, v: i64) -> i64 { return f(v); }
+fn main() -> i64 { print(apply(add, 5)); return 0; }
+"#, "must be assignable to Closure(i64) -> i64");
+}
+
+/// Calling a closure / fn pointer with a non-Copy argument moves it (it was
+/// freed by both the callee and the caller).
+#[test]
+fn closure_call_moves_owned_argument() {
+    run_both("closure_moves_arg", r#"fn runo(f: Closure(OwnedStr) -> OwnedStr, v: OwnedStr) -> OwnedStr { return f(v); }
+fn main() -> i64 {
+  let k: i64 = 1;
+  let g = fn(s: OwnedStr) -> OwnedStr { return s + i64_to_str(k); };
+  print(runo(g, "hey" + ""));
+  return 0;
+}
+"#, "hey1\n");
+    run_both("fnptr_moves_arg", r#"fn runo(f: fn(OwnedStr) -> OwnedStr, v: OwnedStr) -> OwnedStr { return f(v); }
+fn bang(s: OwnedStr) -> OwnedStr { return s + "!"; }
+fn main() -> i64 { print(runo(bang, "x" + "")); return 0; }
+"#, "x!\n");
+    rejects("closure_use_after_move", r#"fn runo(f: Closure(OwnedStr) -> OwnedStr, v: OwnedStr) -> OwnedStr {
+  let r: OwnedStr = f(v);
+  print(v);
+  return r;
+}
+fn main() -> i64 { let k: i64 = 0; let g = fn(s: OwnedStr) -> OwnedStr { return s + i64_to_str(k); }; print(runo(g, "a" + "")); return 0; }
+"#, "value 'v' was moved");
+}
+
+/// C: closure structs for `Closure(i64) -> OwnedStr` and
+/// `Closure(i64) -> i64` shared one name (every non-scalar tagged "i64").
+#[test]
+fn closure_shapes_differing_in_owned_types() {
+    run_both("closure_shapes", r#"fn runs(f: Closure(i64) -> OwnedStr, v: i64) -> OwnedStr { return f(v); }
+fn twice(f: Closure(i64) -> i64, v: i64) -> i64 { return f(f(v)); }
+fn main() -> i64 {
+  let k: i64 = 1;
+  let g = fn(n: i64) -> OwnedStr { return "n=" + i64_to_str(n + k); };
+  let h = fn(n: i64) -> i64 { return n + k; };
+  print(runs(g, 4));
+  print(twice(h, 4));
+  return 0;
+}
+"#, "n=5\n6\n");
+}
+
+
+/// An if-expression whose branches hold statements before their value
+/// (did not parse); in let, return, argument and assignment position, with
+/// `else if` chains and owned values.
+#[test]
+fn if_expression_with_statement_branches() {
+    run_both("if_stmt_expr", r#"fn pick(x: i64) -> i64 {
+  let y: i64 = if x > 10 { let t: i64 = 0; for i from 0 to x { t = t + i; } t } else if x > 3 { let u: i64 = x * 2; u + 1 } else { 0 - 1 };
+  return y;
+}
+fn label(x: i64) -> OwnedStr {
+  let s: OwnedStr = if x % 2 == 0 { let a: OwnedStr = "ev" + ""; a + "en" } else { "odd" + "" };
+  return s;
+}
+fn main() -> i64 {
+  print(pick(12)); print(pick(4)); print(pick(1));
+  print(label(2)); print(label(3));
+  let v: Vec<i64> = if pick(4) > 5 { let w: Vec<i64> = vec_fill(3, 7); w } else { vec_fill(1, 0) };
+  print(len(v));
+  let z: i64 = if true { 5 } else { 6 };
+  print(z);
+  return 0;
+}
+"#, "66\n9\n-1\neven\nodd\n3\n5\n");
+    run_both("if_stmt_expr_positions", r#"fn f(x: i64) -> i64 { return if x > 0 { let t: i64 = x; t * 10 } else { 0 }; }
+fn g(a: i64, b: i64) -> i64 { return a - b; }
+fn main() -> i64 { let k: i64 = f(3); print(k); print(f(if k > 5 { let a: i64 = 2; a } else { 1 })); let r: i64 = k; r = if r == 30 { let q: i64 = 4; q } else { 1 }; print(r); print(g(1, if r > 1 { let m: i64 = r; m } else { 0 })); return 0; }
+"#, "30\n20\n4\n-3\n");
+    rejects("if_stmt_expr_no_value", r#"fn main() -> i64 { let y: i64 = if true { let t: i64 = 1; } else { 0 }; return y; }
+"#, "must end with its value");
+}
+
+/// A value-yielding `while` whose value is an OwnedStr / Vec / struct: the
+/// result slot was initialised with an integer 0 (invalid C and LLVM), and
+/// `break w;` left `w` owned by the loop body too (double free).
+#[test]
+fn while_expression_yields_owned_values() {
+    run_both("while_owned_str", r#"fn main() -> i64 {
+  let x: i64 = 4;
+  let y: i64 = while true {
+    if x > 3 { let t: i64 = 0; for i from 0 to x { t = t + i; } break t + 1; } else { break 0; }
+  };
+  let s: OwnedStr = while true { if x > 9 { break "big" + ""; } else { let u: OwnedStr = "sm" + ""; break u + "all"; } };
+  print(y); print(s);
+  return 0;
+}
+"#, "7\nsmall\n");
+    run_both("while_owned_vec_struct", r#"struct P { a: i64, b: i64 }
+fn main() -> i64 {
+  let x: i64 = 4;
+  let v: Vec<i64> = while true { if x > 3 { let w: Vec<i64> = vec_fill(x, 1); break w; } else { break vec_fill(1, 0); } };
+  let p: P = while true { break P { a: x, b: 2 }; };
+  print(len(v)); print(p.a + p.b);
+  return 0;
+}
+"#, "4\n6\n");
+}

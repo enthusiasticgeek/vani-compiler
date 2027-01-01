@@ -344,7 +344,7 @@ fn extract_expr_fingerprints(
     out: &mut BTreeSet<Fingerprint>,
 ) {
     match &expr.kind {
-        TypedExprKind::Int(_)
+        TypedExprKind::ZeroValue | TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
         | TypedExprKind::Str(_)

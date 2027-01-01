@@ -391,8 +391,117 @@ fn run{k}() -> i64 {{
     return src, f"run{k}()"
 
 
+# --- 2027-01-01: statement-bearing if-expressions, fns passed as closures,
+# owned values through closure calls and `break`. Each template computes the
+# expected value in Python and prints MISMATCH when the program disagrees, so
+# a bug that is wrong the same way on both backends is still caught.
+
+def t_if_stmt_expr(r, k):
+    x = r.randint(-5, 25)
+    a, b = sorted(r.sample(range(-3, 20), 2))
+    m = r.randint(1, 4)
+    def ref(x):
+        if x > b:
+            return sum(range(0, x)) % 1000
+        elif x > a:
+            return x * m + 1
+        return -1
+    pos = r.choice(["let", "ret", "arg", "assign"])
+    ife = (f"if x > {b} {{ let t: i64 = 0; for i from 0 to x {{ t = t + i; }} t % 1000 }} "
+           f"else if x > {a} {{ let u: i64 = x * {m}; u + 1 }} else {{ 0 - 1 }}")
+    if pos == "let":
+        body = f"  let y: i64 = {ife};\n  return y;"
+    elif pos == "ret":
+        body = f"  return {ife};"
+    elif pos == "arg":
+        body = f"  return id{k}({ife});"
+    else:
+        body = f"  let y: i64 = 0;\n  y = {ife};\n  return y;"
+    sx = r.randint(0, 9)
+    src = f"""fn id{k}(v: i64) -> i64 {{ return v; }}
+fn ife{k}(x: i64) -> i64 {{
+{body}
+}}
+fn lab{k}(x: i64) -> OwnedStr {{
+  let s: OwnedStr = if x % 2 == 0 {{ let p: OwnedStr = "e" + ""; p + i64_to_str(x) }} else {{ "o" + i64_to_str(x) }};
+  return s;
+}}
+fn chk{k}() -> i64 {{
+  let r: i64 = ife{k}({x});
+  if r != {ref(x)} {{ print "MISMATCH ife{k}", r; }}
+  let s: OwnedStr = lab{k}({sx});
+  if str_len_bytes(s) != {len(("e" if sx % 2 == 0 else "o") + str(sx))} {{ print "MISMATCH lab{k}"; }}
+  return r;
+}}
+"""
+    return src, f"chk{k}()"
+
+
+def t_fn_closure(r, k):
+    c = r.randint(1, 9)
+    v = r.randint(0, 50)
+    lit_mul = r.randint(2, 5)
+    cap = r.randint(0, 9)
+    def ref():
+        t = v * c + 1           # apply(named)
+        t = t * lit_mul         # apply(capture-free literal)
+        t = t + cap             # apply(capturing literal)
+        t = (t + t) % 100003    # fold2(named)
+        return t
+    src = f"""fn nm{k}(x: i64) -> i64 {{ return x * {c} + 1; }}
+fn add{k}(a: i64, b: i64) -> i64 {{ return (a + b) % 100003; }}
+fn bang{k}(s: OwnedStr) -> OwnedStr {{ return s + "!"; }}
+fn ap{k}(f: Closure(i64) -> i64, v: i64) -> i64 {{ return f(v); }}
+fn f2{k}(f: Closure(i64, i64) -> i64, a: i64, b: i64) -> i64 {{ return f(a, b); }}
+fn so{k}(f: Closure(OwnedStr) -> OwnedStr, s: OwnedStr) -> OwnedStr {{ return f(s); }}
+fn chk{k}() -> i64 {{
+  let cap: i64 = {cap};
+  let t: i64 = ap{k}(nm{k}, {v});
+  t = ap{k}(fn(x: i64) -> i64 {{ return x * {lit_mul}; }}, t);
+  t = ap{k}(fn(x: i64) -> i64 {{ return x + cap; }}, t);
+  t = f2{k}(add{k}, t, t);
+  if t != {ref()} {{ print "MISMATCH fncl{k}", t; }}
+  let s: OwnedStr = so{k}(bang{k}, "w" + i64_to_str({v}));
+  if str_len_bytes(s) != {len("w" + str(v)) + 1} {{ print "MISMATCH so{k}"; }}
+  return t;
+}}
+"""
+    return src, f"chk{k}()"
+
+
+def t_break_owned(r, k):
+    n = r.randint(1, 6)
+    lim = r.randint(0, 8)
+    def ref():
+        tot = 0
+        i = 0
+        while True:
+            if i >= lim:
+                vec = [i] * n
+                break
+            i += 1
+        tot += sum(vec)
+        tot += (lim * 3 + 2)
+        return tot
+    src = f"""struct Pr{k} {{ a: i64, b: Vec<i64> }}
+fn chk{k}() -> i64 {{
+  let i: i64 = 0;
+  let v: Vec<i64> = while true {{ if i >= {lim} {{ let w: Vec<i64> = vec_fill({n}, i); break w; }} i = i + 1; }};
+  let p: Pr{k} = while true {{ break Pr{k} {{ a: {lim} * 3, b: vec_fill(2, 1) }}; }};
+  let s: OwnedStr = while true {{ let q: OwnedStr = "x" + ""; break q + "y"; }};
+  let tot: i64 = 0;
+  for e in ref v {{ tot = tot + e; }}
+  tot = tot + p.a + (len(p.b) as i64) + str_len_bytes(s) - 2;
+  if tot != {ref()} {{ print "MISMATCH brk{k}", tot; }}
+  return tot;
+}}
+"""
+    return src, f"chk{k}()"
+
+
 TEMPLATES = [t_mixed_enum, t_box_list, t_grid, t_dyn, t_map, t_try, t_tuple_struct, t_whilelet, t_arith,
-             t_closures, t_option_box, t_map_vec_enum, t_vec_ops_enum, t_generic, t_tuple_sort, t_rec_acc, t_field_path]
+             t_closures, t_option_box, t_map_vec_enum, t_vec_ops_enum, t_generic, t_tuple_sort, t_rec_acc, t_field_path,
+             t_if_stmt_expr, t_fn_closure, t_break_owned]
 
 
 def program(seed):
@@ -436,6 +545,9 @@ def audit(vanic, seed, keep, san):
         msg = (el or ec).strip().splitlines()
         first = next((l for l in msg if "error" in l.lower()), msg[0] if msg else "")
         return [f"FAIL seed={seed} rc={rl}/{rc} [{tag}]: {first[:220]} [{p}]"]
+    if "MISMATCH" in ol or "MISMATCH" in oc:
+        bad = next(l for l in (ol + oc).splitlines() if "MISMATCH" in l)
+        return [f"WRONG seed={seed} [{tag}]: {bad[:200]} [{p}]"]
     if ol != oc:
         L, C = ol.splitlines(), oc.splitlines()
         k = next((i for i in range(min(len(L), len(C))) if L[i] != C[i]), min(len(L), len(C)))
