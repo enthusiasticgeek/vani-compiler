@@ -870,6 +870,716 @@ structures. See [4a Embedded](04a_embedded_primer.md) and
 [FFI](../intermediate/09_ffi.md). For everything else, the handles and
 indices above do the same job and can be checked.
 
+## Feature checklist
+
+The table below sweeps the core language features of Rust and C++ (the
+languages and their standard libraries, not third-party libraries such as
+Boost) and says what vāṇी offers for each. **Same** means vāṇी has the
+feature in a similar form. **Different** means it has the capability under
+another shape. **Absent** means there is no equivalent, and the last column
+names the workaround. Entries marked "below" have a side-by-side example in
+this chapter.
+
+### Basic
+
+| Feature (Rust / C++) | vāṇी | How |
+|---|---|---|
+| Variables, `const`, shadowing | Same | `let x: i64 = 1;`, `const N: i64 = 4 * 8;`, a second `let x` shadows |
+| Integer and float types | Same | `i8`–`i64`, `u8`–`u64`, `f32`, `f64`; no 128-bit integers |
+| Casts, implicit conversion | Different | lossless conversions are implicit; every lossy one needs `as` |
+| Integer overflow | Different | always a run-time trap; `wrapping_*`, `saturating_*` say what you want (below) |
+| `if`/`else` as an expression | Same | `let x = if c { 1 } else { 2 };` |
+| `while`, `for` over a range | Same | `for i from 0 to n step 2 { }`, `for x in ref xs { }` |
+| `loop` | Different | `while true { }` with `break` |
+| Labeled `break`/`continue` | Same | `outer: for ...` then `break outer;` |
+| `goto` | Absent | labeled `break` (below) |
+| `switch` / `match` | Same | `match` with guards, or-patterns, ranges of literals as separate arms |
+| Functions | Same | `fn f(a: i64) -> i64 { }` |
+| Overloading, default arguments | Absent | distinct names; `Option` for an argument that can be left out (below) |
+| Variadic functions, variadic templates | Absent | take a slice `ref [T]` (below); `print` takes any number of values |
+| Arrays, multi-dimensional arrays | Same | `[T; N]`, `[[T; M]; N]`, `g[i][j] = v` (below) |
+| Tuples, destructuring | Same | `(i64, Str)`, `let (a, b) = pair();` |
+| Structs | Same | named fields; literals must name every field |
+| Struct update `..base` | Absent | build the new value with every field |
+| Enums with data, `std::variant`, unions | Same | `enum Reading { Temp(f64), Count(i64) }` (below); no untagged unions |
+| `Option` / `std::optional` / null | Same | `Option<T>`; there is no null |
+| Strings | Same | `Str` (borrowed), `OwnedStr` (owned), `+` concatenates (below) |
+| `char` | Absent | bytes via `str_byte_at`; text is UTF-8 `Str` |
+| Formatted output `println!`/`std::format` | Different | `print a, b, c;` separates with spaces; build text with `+` and `i64_to_str` |
+| Modules / namespaces | Same | `module m { pub fn f() }`, `use m::f;` (below) |
+| Type aliases | Same | `type Port = i64;` |
+| Comments | Same | `//` |
+
+### Intermediate
+
+| Feature (Rust / C++) | vāṇी | How |
+|---|---|---|
+| Methods (`impl` blocks, member functions) | Same | `methods on T { fn get(self: ref T) -> i64 { } }` |
+| Constructors, `Default` | Absent | a plain function that returns the value (below) |
+| Traits, abstract classes | Same | `interface` + `implement`, with default methods |
+| Inheritance, multiple inheritance | Different | interfaces only; a type implements several (above) |
+| Generics, templates | Same | compiled once per type, with `where T is Iface` bounds (above) |
+| Template specialization | Absent | a separately named function |
+| Closures, lambdas | Same | `fn(x: i64) -> i64 { }`, type `Closure(i64) -> i64`; captures copies (below) |
+| Iterators, ranges, adaptors | Different | `for` over ranges and collections, `vec_map`/`vec_filter`/`vec_fold`; a custom iterator is a struct with `next` (below) |
+| `Result`, `?`, exceptions | Different | `Result<T, E>` and `try` (above) |
+| Panics, `assert!` | Same | `assert(cond);` traps with exit code 3 |
+| Ownership, move semantics | Same | affine values; a use moves |
+| Borrowing, references | Same | `ref T`, `mut ref T`; one writer or many readers |
+| Lifetime annotations | Different | implicit, one `ref` parameter per returned `ref` (above) |
+| `Box`, `unique_ptr` | Same | `Box<T>`, freed when its owner goes out of scope (below) |
+| `Rc`, `shared_ptr`, `Weak` | Absent | one owner plus borrows or checked handles (above) |
+| `Cell`, `RefCell`, C++ `mutable` | Absent | pass `mut ref` (below) |
+| RAII, destructors, `Drop` | Same | automatic for owned memory; `implement Drop` for extra work (above) |
+| Operator overloading | Absent | named functions (above) |
+| `derive`, macros | Absent | write the function once (above) |
+| `Vec`, `std::vector` | Same | `Vec<T>` |
+| `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet` | Same | built in (above) |
+| `VecDeque`, `std::deque` | Same | `Deque<T>` |
+| `BinaryHeap`, `priority_queue` | Same | `BinaryHeap<T>` (a min-heap) |
+| Sorting with a comparator | Same | `sort_by(mut ref v, cmp)` (below) |
+| Slices `&[T]`, `std::span` | Same | `ref [T]`, `slice(r, lo, hi)` |
+| Global mutable state, `static mut` | Absent | a context struct passed by `mut ref` (below) |
+| Interior pointers into a `Vec` | Different | `mut ref v[i]` for the length of a statement |
+
+### Advanced
+
+| Feature (Rust / C++) | vāṇी | How |
+|---|---|---|
+| Threads | Same | `task f(args)` and `join` |
+| `Arc<Mutex<T>>`, atomics | Different | the owner keeps the `Mutex` or `Atomic`; tasks borrow it (above) |
+| Channels | Same | `Channel<T, N>`, `channel_send`, `channel_recv` |
+| `async`/`await` | Same | `async fn`, `await(f())`, `select` |
+| Generators, coroutines | Absent | a struct that keeps the position (below) |
+| `dyn Trait`, virtual dispatch | Same | `dyn Iface`, `Vec<dyn Iface>` (above) |
+| RTTI, `dynamic_cast`, `Any` | Absent | an enum and `match` (below) |
+| Associated types and constants | Absent | a generic parameter, or a method that returns the value |
+| Const generics, non-type template parameters | Different | arrays have fixed sizes; one function over `ref [T]` handles every size |
+| `constexpr`, `const fn` | Different | `const` expressions are evaluated at compile time |
+| `static_assert` | Absent | `assert` at start-up, or the SMT verifier's `requires`/`prove` |
+| `unsafe`, raw pointers | Different | `Ptr<T>`, `addr_slice`, MMIO helpers for drivers (above) |
+| FFI, `extern "C"` | Same | `extern "C" fn` declarations |
+| Inline assembly | Absent | a C or assembly file linked in through FFI |
+| Bitfields | Absent | shifts and masks on an unsigned integer (below) |
+| Packed / C layout (`repr(C)`) | Same | `#[repr(C)]`, `#[repr(packed)]` |
+| `volatile`, memory-mapped I/O | Different | `mmio_read_u32` / `mmio_write_u32`, `memory_barrier` |
+| Custom allocators, placement `new` | Absent | `Pool<T>` or a `Vec` used as an arena |
+| Send / Sync | Different | the compiler checks what a task captures |
+| Higher-rank types, GATs, phantom types | Absent | enum-tagged states; rarely needed |
+| Reflection | Absent | enum or interface dispatch |
+| Built-in tests (`#[test]`) | Same | a test runner is built in |
+
+## More side by side
+
+The pairs below cover the rows of the checklist that the first part of
+this chapter does not.
+
+### Function overloading and default arguments
+
+C++:
+
+```cpp
+int area(int side) { return side * side; }
+int area(int w, int h) { return w * h; }
+int timeout_ms(int t = 500) { return t; }
+```
+
+vāṇी:
+
+```vani
+// No overloading or default arguments: give each variant its own name,
+// and use Option for an argument the caller may leave out.
+fn area_sq(side: i64) -> i64 { return side * side; }
+fn area_rect(w: i64, h: i64) -> i64 { return w * h; }
+fn timeout_ms(t: Option<i64>) -> i64 { return option_unwrap_or(t, 500); }
+fn main() -> i64 {
+  print area_sq(3), area_rect(2, 5);
+  print timeout_ms(Option.None), timeout_ms(Option.Some(20));
+  return 0;
+}
+```
+
+```text
+9 10
+500 20
+```
+
+A name means one function. Give each variant its own name, and pass `Option` for an argument the caller may leave out; `option_unwrap_or` supplies the default.
+
+### Closures that change captured state
+
+Rust:
+
+```rust
+let mut count = 0;
+xs.iter().for_each(|&x| if x > limit { count += 1; });
+```
+
+vāṇी:
+
+```vani
+// A closure captures copies of the values it uses. To change state from
+// a callback, pass that state in by mut ref.
+struct Counter { n: i64 }
+fn each(xs: ref Vec<i64>, c: mut ref Counter, f: Closure(i64) -> bool) {
+  for x in ref xs { if f(x) { c.n = c.n + 1; } }
+}
+fn main() -> i64 {
+  let limit: i64 = 10;
+  let big: Closure(i64) -> bool = fn(x: i64) -> bool { return x > limit; };
+  let c: Counter = Counter { n: 0 };
+  each(ref vec(5, 12, 30), mut ref c, big);
+  print "over", limit, ":", c.n;
+  return 0;
+}
+```
+
+```text
+over 10 : 2
+```
+
+A closure captures *copies* of the values it uses, so it can read `limit` but cannot change `count`. When a callback needs to change state, pass that state in by `mut ref`, as `each` does here. The type of a closure parameter is `Closure(i64) -> bool`.
+
+### Iterators and adaptors
+
+Rust:
+
+```rust
+let s: i64 = (0..6).filter(|x| x % 2 == 0).map(|x| x * x).sum();
+struct Countdown { n: i64 }
+impl Iterator for Countdown { type Item = i64; fn next(&mut self) -> Option<i64> { /* ... */ } }
+```
+
+vāṇी:
+
+```vani
+// Ranges, built-in map/filter/sum on Vec, and a custom iterator as a
+// struct with next() driven by while let.
+struct Countdown { n: i64 }
+fn next(c: mut ref Countdown) -> Option<i64> {
+  if c.n == 0 { return Option.None; }
+  c.n = c.n - 1;
+  return Option.Some(c.n + 1);
+}
+fn main() -> i64 {
+  let xs: Vec<i64> = vec_with_capacity(0);
+  for i from 0 to 6 { push(mut ref xs, i); }
+  let even: Vec<i64> = vec_filter(ref xs, fn(x: i64) -> bool { return x % 2 == 0; });
+  let sq: Vec<i64> = vec_map(ref even, fn(x: i64) -> i64 { return x * x; });
+  print "sum of even squares:", vec_sum(ref sq);
+  let c: Countdown = Countdown { n: 3 };
+  while let Option.Some(v) = next(mut ref c) { print "countdown", v; }
+  return 0;
+}
+```
+
+```text
+sum of even squares: 20
+countdown 3
+countdown 2
+countdown 1
+```
+
+`for i from 0 to n` is the range loop. `vec_filter`, `vec_map`, `vec_fold` and `vec_sum` cover the common adaptor chains, each producing a new `Vec`. A custom iterator is a struct plus a `next` function returning `Option`, driven by `while let`.
+
+### Interior mutability (`Cell`, `RefCell`, C++ `mutable`)
+
+Rust:
+
+```rust
+struct Port { reads: Cell<i64>, value: i64 }
+fn read(p: &Port) -> i64 { p.reads.set(p.reads.get() + 1); p.value }
+```
+
+vāṇी:
+
+```vani
+// No Cell/RefCell or C++ `mutable`: a function that changes something
+// says so in its signature with mut ref.
+struct Port { reads: i64, value: i64 }
+fn read(p: mut ref Port) -> i64 { p.reads = p.reads + 1; return p.value; }
+fn main() -> i64 {
+  let p: Port = Port { reads: 0, value: 42 };
+  let a: i64 = read(mut ref p);
+  let b: i64 = read(mut ref p);
+  print a + b, "after", p.reads, "reads";
+  return 0;
+}
+```
+
+```text
+84 after 2 reads
+```
+
+A function that changes something takes `mut ref`, so every caller can see from the signature that the value changes. There is no way to mutate through a shared `ref`, and so no run-time borrow flags.
+
+### RTTI, `dynamic_cast`, `Any`
+
+C++:
+
+```cpp
+if (auto* k = dynamic_cast<Keyboard*>(dev)) { /* ... */ }
+else if (auto* d = dynamic_cast<Disk*>(dev)) { /* ... */ }
+```
+
+vāṇी:
+
+```vani
+// No RTTI, dynamic_cast or Any: when code must know the concrete kind,
+// make the kinds an enum and match.
+enum Dev { Keyboard(i64), Disk(i64), Mic }
+fn describe(d: ref Dev) {
+  match d {
+    Dev.Keyboard(keys) then { print "keyboard with", keys, "keys"; }
+    Dev.Disk(gb) then { print "disk of", gb, "GB"; }
+    Dev.Mic then { print "microphone"; }
+  }
+}
+fn main() -> i64 {
+  let ds: Vec<Dev> = vec(Dev.Keyboard(104), Dev.Disk(512), Dev.Mic);
+  for d in ref ds { describe(ref d); }
+  return 0;
+}
+```
+
+```text
+keyboard with 104 keys
+disk of 512 GB
+microphone
+```
+
+When code needs to know the concrete kind, the kinds are a closed set: make them an `enum` and `match`. The compiler checks that every kind is handled, which a chain of casts cannot do.
+
+### Variadic functions and templates
+
+C++:
+
+```cpp
+template <typename... T> int total(T... xs) { return (xs + ...); }
+total(1, 2, 3);
+```
+
+vāṇी:
+
+```vani
+// No variadic functions or variadic templates: take a slice. A ref to an
+// array or a Vec converts to ref [T] automatically.
+fn total(xs: ref [i64]) -> i64 {
+  let t: i64 = 0;
+  for x in xs { t = t + x; }
+  return t;
+}
+fn main() -> i64 {
+  let a: [i64; 3] = [1, 2, 3];
+  let v: Vec<i64> = vec(10, 20);
+  print total(ref a), total(ref v);
+  print "print itself takes any number of values:", 1, 2.5, true;
+  return 0;
+}
+```
+
+```text
+6 30
+print itself takes any number of values: 1 2.5 true
+```
+
+Take a slice. `ref [i64]` accepts a reference to an array of any length or to a `Vec`. `print` is the one built-in that takes any number of arguments of mixed types.
+
+### Unions and `std::variant`
+
+C++:
+
+```cpp
+std::variant<double, int, std::string> r = 21.5;
+std::visit([](auto&& v) { /* ... */ }, r);
+```
+
+vāṇी:
+
+```vani
+// A tagged union (C++ std::variant, a union + tag) is an enum with
+// payloads; match must handle every variant.
+enum Reading { Temp(f64), Count(i64), Fault(Str) }
+fn show(r: ref Reading) {
+  match r {
+    Reading.Temp(c) then { print "temp", c; }
+    Reading.Count(n) then { print "count", n; }
+    Reading.Fault(why) then { print "fault:", why; }
+  }
+}
+fn main() -> i64 {
+  show(ref Reading.Temp(21.5));
+  show(ref Reading.Count(7));
+  show(ref Reading.Fault("sensor unplugged"));
+  return 0;
+}
+```
+
+```text
+temp 21.5
+count 7
+fault: sensor unplugged
+```
+
+An `enum` whose variants carry data is a tagged union. Reading the wrong member is impossible: the data is only reachable through `match`. There is no untagged `union`.
+
+### `goto`
+
+C++:
+
+```cpp
+for (int hub = 0; hub < 4; ++hub)
+    for (int port = 0; port < 4; ++port)
+        if (hub * 4 + port == 9) { found = hub * 10 + port; goto done; }
+done:
+```
+
+vāṇी:
+
+```vani
+// No goto: leave nested loops with a labeled break.
+fn main() -> i64 {
+  let found: i64 = 0 - 1;
+  outer: for hub from 0 to 4 {
+    for port from 0 to 4 {
+      if hub * 4 + port == 9 { found = hub * 10 + port; break outer; }
+    }
+  }
+  print "first match: hub", found / 10, "port", found % 10;
+  return 0;
+}
+```
+
+```text
+first match: hub 2 port 1
+```
+
+The common use of `goto`, leaving nested loops, is a labeled `break`. `continue outer;` works the same way.
+
+### Mutable globals (`static mut`, global variables)
+
+C++:
+
+```cpp
+int attached = 0, next_id = 100;
+int attach() { ++attached; return ++next_id; }
+```
+
+vāṇी:
+
+```vani
+// No mutable globals: keep the state in one struct and pass it down.
+// (static is for fixed byte buffers such as MMIO windows.)
+struct Ctx { attached: i64, next_id: i64 }
+fn attach(ctx: mut ref Ctx) -> i64 {
+  ctx.attached = ctx.attached + 1;
+  ctx.next_id = ctx.next_id + 1;
+  return ctx.next_id;
+}
+fn main() -> i64 {
+  let ctx: Ctx = Ctx { attached: 0, next_id: 100 };
+  let a: i64 = attach(mut ref ctx);
+  let b: i64 = attach(mut ref ctx);
+  print "ids", a, b, "attached", ctx.attached;
+  return 0;
+}
+```
+
+```text
+ids 101 102 attached 2
+```
+
+There are no mutable global variables, so every function's inputs are visible in its signature. Keep the state in one struct and pass it down. `static` exists, but it declares fixed byte storage such as an MMIO window or a DMA buffer.
+
+### Multi-dimensional arrays
+
+C++:
+
+```cpp
+int g[2][3] = {};
+g[1][2] = 5;
+std::vector<std::vector<int>> grid(2, std::vector<int>(2));
+grid[1][0] = 7;
+```
+
+vāṇी:
+
+```vani
+// Multi-dimensional arrays and Vec<Vec<T>> grids index and assign as usual.
+fn main() -> i64 {
+  let g: [[i64; 3]; 2] = [[0; 3]; 2];
+  g[1][2] = 5;
+  g[0][0] = g[1][2] * 2;
+  print g[0][0], g[1][2];
+  let grid: Vec<Vec<i64>> = vec(vec(0, 0), vec(0, 0));
+  grid[1][0] = 7;
+  print grid[1][0], len(grid);
+  return 0;
+}
+```
+
+```text
+10 5
+7 2
+```
+
+Both fixed-size arrays of arrays and `Vec<Vec<T>>` grids index and assign with `g[i][j]`, every index bounds-checked.
+
+### Integer overflow
+
+Rust:
+
+```rust
+let a: u8 = 250;
+a.wrapping_add(10);    // 4
+a.saturating_sub(255); // 0
+a + 10;                // panics in debug, wraps in release
+```
+
+vāṇी:
+
+```vani
+// Overflow always traps (Rust: panics in debug, wraps in release;
+// C++: undefined for signed). Say what you want when it is intended.
+fn main() -> i64 {
+  let a: u8 = 250;
+  print wrapping_add(a, 10) as i64;      // 4
+  print saturating_sub(a, 255) as i64;   // 0
+  let b: u8 = 5;
+  if a <= 255 - b { print (a + b) as i64; } else { print "would overflow"; }
+  return 0;
+}
+```
+
+```text
+4
+0
+255
+```
+
+Overflow always traps, in every build, for signed and unsigned types alike (in C++, signed overflow is undefined behaviour). When wraparound or clamping is what you want, say so with `wrapping_add`/`sub`/`mul` or `saturating_add`/`sub`/`mul`, which work for every integer width.
+
+### Strings
+
+Rust:
+
+```rust
+let label = format!("{}-{}", name, 4);
+let n: i64 = "480".parse().unwrap();
+let parts: Vec<&str> = "a,b,c".split(',').collect();
+```
+
+vāṇी:
+
+```vani
+// Text: Str is a borrowed string, OwnedStr an owned one; + concatenates.
+fn main() -> i64 {
+  let name: Str = "hub";
+  let label: OwnedStr = name + "-" + i64_to_str(4);
+  print label, len(label);
+  match parse_int("480") { Option.Some(v) then { print v / 2; } Option.None then { print "not a number"; } }
+  let parts: Vec<OwnedStr> = str_split("a,b,c", ",");
+  print len(parts), str_trim("  padded  ");
+  return 0;
+}
+```
+
+```text
+hub-4 5
+240
+3 padded
+```
+
+`Str` is a borrowed string and `OwnedStr` an owned one; `+` concatenates and gives an `OwnedStr`. `parse_int` returns an `Option`. `str_split`, `str_trim`, `str_index_of`, `str_replace` and friends cover the usual operations.
+
+### Generators and coroutines
+
+C++:
+
+```cpp
+generator<int> ids(int next, int step) {
+    for (;;) { co_yield next; next += step; }
+}
+```
+
+vāṇी:
+
+```vani
+// No generators or coroutines: keep the position in a struct. For waiting
+// on I/O there is async/await.
+struct Ids { next: i64, step: i64 }
+fn take(g: mut ref Ids) -> i64 { let v: i64 = g.next; g.next = g.next + g.step; return v; }
+fn main() -> i64 {
+  let g: Ids = Ids { next: 1, step: 3 };
+  print take(mut ref g), take(mut ref g), take(mut ref g);
+  return 0;
+}
+```
+
+```text
+1 4 7
+```
+
+A generator's suspended state becomes a struct, and each `co_yield` becomes a call to a function that advances it. For code that waits on I/O, `async fn` and `await` are the built-in coroutines.
+
+### Constructors and `Default`
+
+C++:
+
+```cpp
+struct Config {
+    int baud = 115200;
+    bool parity = false;
+};
+Config c; c.baud = 9600;
+```
+
+vāṇी:
+
+```vani
+// No constructors or Default: a plain function builds the value, and
+// struct literals must name every field.
+struct Config { baud: i64, parity: bool }
+fn config_default() -> Config { return Config { baud: 115200, parity: false }; }
+fn with_baud(c: Config, b: i64) -> Config { return Config { baud: b, parity: c.parity }; }
+fn main() -> i64 {
+  let c: Config = with_baud(config_default(), 9600);
+  print c.baud, c.parity;
+  return 0;
+}
+```
+
+```text
+9600 false
+```
+
+A plain function builds the value. A struct literal must name every field, so a value is never half-initialised; a `with_...` function returns a modified copy.
+
+### Namespaces and modules
+
+C++:
+
+```cpp
+namespace usb {
+    namespace detail { int limit() { return 2; } }
+    int max_ports() { return 4 * detail::limit(); }
+}
+```
+
+vāṇी:
+
+```vani
+// namespace / mod -> module, with pub for what is visible outside.
+module usb {
+  pub fn max_ports() -> i64 { return 4 * limit(); }
+  fn limit() -> i64 { return 2; }
+}
+use usb::max_ports;
+fn main() -> i64 {
+  print max_ports();
+  return 0;
+}
+```
+
+```text
+8
+```
+
+`module` groups functions, `pub` marks what is visible outside, and `use` brings a name into scope. Items without `pub` are private to their module.
+
+### `std::unique_ptr` and recursive types
+
+C++:
+
+```cpp
+struct List { int v; std::unique_ptr<List> next; };
+int sum(const List* l) { return l ? l->v + sum(l->next.get()) : 0; }
+```
+
+vāṇी:
+
+```vani
+// std::unique_ptr / Box<T>: Box<T> owns one heap value and frees it when
+// the owner leaves scope.
+enum List { End, Node(i64, Box<List>) }
+fn sum(l: ref List) -> i64 {
+  match l { List.End then { return 0; } List.Node(v, rest) then { return v + sum(rest); } }
+}
+fn main() -> i64 {
+  let l: List = List.Node(1, box(List.Node(2, box(List.Node(3, box(List.End))))));
+  print sum(ref l);
+  return 0;
+}
+```
+
+```text
+6
+```
+
+`Box<T>` owns one heap value and frees it when its owner goes out of scope; a recursive enum holds the rest of the structure in a `Box`. Matching through `ref` borrows the node, and the `Box` field binds as a `ref` to the inner value. Dropping a long chain is iterative, so it does not overflow the stack.
+
+### Sorting with a comparator
+
+C++:
+
+```cpp
+std::sort(ds.begin(), ds.end(),
+          [](const Dev& a, const Dev& b) { return a.speed < b.speed; });
+```
+
+vāṇी:
+
+```vani
+// std::sort with a comparator / sort_by: sort_by takes a function.
+struct Dev { id: i64, speed: i64 }
+fn by_speed(a: Dev, b: Dev) -> i64 { return a.speed - b.speed; }
+fn main() -> i64 {
+  let ds: Vec<Dev> = vec(Dev { id: 1, speed: 480 }, Dev { id: 2, speed: 12 }, Dev { id: 3, speed: 5000 });
+  sort_by(mut ref ds, by_speed);
+  for d in ref ds { print d.id, d.speed; }
+  return 0;
+}
+```
+
+```text
+2 12
+1 480
+3 5000
+```
+
+`sort_by` takes a function: a three-way comparison returning `i64`, or a less-than returning `bool`.
+
+### Bitfields
+
+C++:
+
+```cpp
+struct Status { unsigned powered : 1; unsigned enabled : 1; unsigned : 2; unsigned speed : 4; };
+```
+
+vāṇी:
+
+```vani
+// No bitfields: shifts and masks on an unsigned integer.
+fn main() -> i64 {
+  let status: u32 = 0;
+  let powered: u32 = 1 << 0;
+  let enabled: u32 = 1 << 1;
+  status = status | powered | enabled;
+  let speed: u32 = (status >> 4) & 15;
+  status = (status & (~(15 << 4))) | (3 << 4);
+  print (status & enabled) != 0, speed as i64, ((status >> 4) & 15) as i64;
+  return 0;
+}
+```
+
+```text
+true 0 3
+```
+
+There are no bitfields, so the layout is never compiler-dependent: name the masks and use shifts. `~` on a literal takes the width of the value it is combined with.
+
+
 ## What it costs: measurements
 
 Each benchmark below makes 200 million calls or reads (20 million

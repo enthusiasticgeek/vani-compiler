@@ -159,6 +159,9 @@ const BUILTIN_FUNCTION_NAMES: &[&str] =
     // blocker for mod-2^32 algorithms like SHA-256/ChaCha20 that
     // depend entirely on wraparound. See check_wrapping_builtin.
     "wrapping_add", "wrapping_sub", "wrapping_mul",
+    // 2026-12-31: clamp-on-overflow arithmetic for every integer width
+    // (Rust's saturating_*); same typing as wrapping_*.
+    "saturating_add", "saturating_sub", "saturating_mul",
     // File I/O primitives — POSIX FILE* wrapped as i64 FileHandle.
     "file_open", "file_is_ok", "file_read_line", "file_write",
     "file_close", "file_flush", "stdin_read_line", "flush_stdout",
@@ -3505,6 +3508,12 @@ fn desugar_multi_payload(program: &mut Program) {
             let fty = owned.and_then(|o| o.get(i));
             let (annotation, expr) = match fty {
                 Some(crate::ast::Type::OwnedStr) => (Some(crate::ast::Type::Str), field),
+                // 2026-12-31: a Box<T> field binds as `ref T` (was `ref Box<T>`,
+                // whose C spelling did not match the address taken).
+                Some(crate::ast::Type::Box(_)) => (None, Expr {
+                    kind: ExprKind::Call { name: "__box_view".to_string(), name_span: span, args: vec![field] },
+                    span,
+                }),
                 Some(t) if !t.is_copy() && *t != crate::ast::Type::Str => {
                     (None, Expr { kind: ExprKind::Ref { inner: Box::new(field) }, span })
                 }
@@ -8550,7 +8559,7 @@ fn hoist_impls_into_functions(
                     // concrete type) -- substitute before comparing, same
                     // helper used for default-method injection.
                     let iface_p_ty = substitute_self_type(&iface_p.ty, &imp.for_type);
-                    if impl_p.ty != iface_p_ty {
+                    if !impl_iface_types_equiv(&impl_p.ty, &iface_p_ty) {
                         diagnostics.push(Diagnostic::new(
                             impl_p.span,
                             format!(
@@ -8570,7 +8579,7 @@ fn hoist_impls_into_functions(
             // For concrete (non-blanket) impls, verify return type matches.
             // Blanket impls may legitimately substitute T in the return type,
             // which differs from what the interface signature shows.
-            if !is_blanket && method.return_type != iface_method.return_type {
+            if !is_blanket && !impl_iface_types_equiv(&method.return_type, &iface_method.return_type) {
                 diagnostics.push(Diagnostic::new(
                     method.span,
                     format!(
@@ -10588,6 +10597,28 @@ fn monomorphize_type_decls_in_program(
             );
         }
     }
+    // 2026-12-31: impl, methods-block and interface signatures too: an
+    // interface method returning `Option<i64>` that nothing else names
+    // left `Option__i64` undefined ("unknown type").
+    let impl_fns = program.impls.iter().filter(|i| i.type_params.is_empty()).flat_map(|i| i.methods.iter())
+        .chain(program.methods_blocks.iter().flat_map(|m| m.methods.iter()));
+    for f in impl_fns {
+        for p in &f.params {
+            collect_apply_in_ty(&p.ty, &struct_templates, &enum_templates, &mut needed_structs, &mut needed_enums);
+        }
+        collect_apply_in_ty(&f.return_type, &struct_templates, &enum_templates, &mut needed_structs, &mut needed_enums);
+        for stmt in &f.body {
+            collect_apply_in_stmt(stmt, &struct_templates, &enum_templates, &mut needed_structs, &mut needed_enums);
+        }
+    }
+    for i in &program.interfaces {
+        for m in &i.methods {
+            for p in &m.params {
+                collect_apply_in_ty(&p.ty, &struct_templates, &enum_templates, &mut needed_structs, &mut needed_enums);
+            }
+            collect_apply_in_ty(&m.return_type, &struct_templates, &enum_templates, &mut needed_structs, &mut needed_enums);
+        }
+    }
     for s in &program.structs {
         if !s.type_params.is_empty() {
             continue;
@@ -11180,6 +11211,30 @@ fn monomorphize_type_decls_in_program(
             };
             for stmt in method.body.iter_mut() {
                 resolve_bare_enum_ctors_in_stmt(stmt, method_return_enum.as_deref(), &enum_names, &struct_field_types, &enum_variant_payloads);
+            }
+        }
+    }
+    // 2026-12-31: interface signatures and default-method bodies too. A
+    // default method is copied into each impl later (hoisting), so its
+    // `Option<i64>` stayed generic: "unknown type 'Option'".
+    for iface in program.interfaces.iter_mut() {
+        for method in iface.methods.iter_mut() {
+            for p in method.params.iter_mut() {
+                rewrite_apply_in_ty(&mut p.ty, &struct_names, &enum_names);
+            }
+            rewrite_apply_in_ty(&mut method.return_type, &struct_names, &enum_names);
+            let ret_struct = match &method.return_type { Type::Struct(n) => Some(n.clone()), _ => None };
+            let ret_enum = match &method.return_type { Type::Enum(n) => Some(n.clone()), _ => None };
+            if let Some(body) = &mut method.default_body {
+                for stmt in body.iter_mut() {
+                    rewrite_apply_in_stmt(stmt, &struct_names, &enum_names);
+                }
+                for stmt in body.iter_mut() {
+                    resolve_bare_struct_lits_in_stmt(stmt, ret_struct.as_deref(), &struct_names);
+                }
+                for stmt in body.iter_mut() {
+                    resolve_bare_enum_ctors_in_stmt(stmt, ret_enum.as_deref(), &enum_names, &struct_field_types, &enum_variant_payloads);
+                }
             }
         }
     }
@@ -12054,6 +12109,23 @@ fn expand_blanket_impls(
         }
     }
     program.impls.extend(new_impls);
+}
+
+/// 2026-12-31: an impl's signature may already be monomorphized
+/// (`Option__i64`) while the interface still spells the generic
+/// (`Option<i64>`); they are the same type. `fn next(..) -> Option<i64>`
+/// in an interface was rejected against an identical impl.
+fn impl_iface_types_equiv(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Apply { name: n1, args: a1 }, Type::Apply { name: n2, args: a2 }) => {
+            n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| impl_iface_types_equiv(x, y))
+        }
+        (Type::Apply { name, args }, Type::Struct(n) | Type::Enum(n))
+        | (Type::Struct(n) | Type::Enum(n), Type::Apply { name, args }) => mangle_generic_decl(name, args) == *n,
+        (Type::Ref(x), Type::Ref(y)) | (Type::RefMut(x), Type::RefMut(y)) | (Type::Vec(x), Type::Vec(y))
+        | (Type::Box(x), Type::Box(y)) => impl_iface_types_equiv(x, y),
+        _ => a == b,
+    }
 }
 
 fn mangle_generic_decl(name: &str, args: &[Type]) -> String {
@@ -15360,6 +15432,37 @@ fn check_one_stmt(
     body: &mut Vec<TypedStmt>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
+    // 2026-12-31: end of a statement `match` with no `_` arm (see
+    // parse_match_stmt). If the arms cover every variant this point is
+    // unreachable: trap if it is ever reached, and count it as
+    // terminating. Otherwise it is a no-op, as before.
+    if let Stmt::Let { name, expr, span, .. } = stmt {
+        if let ExprKind::Call { name: cname, args, .. } = &expr.kind {
+            if name == "_" && cname == "__intent_match_end" {
+                let enum_name = match &args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Var(v)) => env.lookup(v).map(|i| i.ty.deref().clone()),
+                    _ => None,
+                };
+                let covered: std::collections::HashSet<String> = args.iter().skip(1)
+                    .filter_map(|a| if let ExprKind::Str(t) = &a.kind { Some(t.clone()) } else { None })
+                    .collect();
+                let exhaustive = match enum_name {
+                    Some(Type::Enum(n)) => env.lookup_enum(&n).map_or(false, |info| info.variants.iter().all(|v| covered.contains(v))),
+                    _ => false,
+                };
+                if exhaustive {
+                    let trap = Stmt::Assert {
+                        expr: Expr { kind: ExprKind::Bool(false), span: *span },
+                        message: Some("unreachable: no match arm matched".to_string()),
+                        span: *span,
+                    };
+                    let _ = check_one_stmt(&trap, env, signatures, function, loops, smt_facts, body, diagnostics);
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
     match stmt {
         Stmt::Let {
             name,
@@ -16834,13 +16937,21 @@ fn check_one_stmt(
             clear_constants_for(&mut merged, &branch_muts);
             *env = merged;
 
+            // 2026-12-31: `if true { .. }` (the block wrapper the parser
+            // emits for a desugared statement `match` / nested index
+            // assignment) terminates when its body does.
+            // Only the parser's wrapper: its `true` has a zero-width span,
+            // so a user-written `if true { return 1; } return 0;` keeps its
+            // old reachability.
+            let always_true = matches!(cond_checked.expr.kind, TypedExprKind::Bool(true))
+                && cond_checked.expr.span.start == cond_checked.expr.span.end;
             body.push(TypedStmt::If {
                 cond: cond_checked.expr,
                 then_body: then_stmts,
                 else_body: else_stmts,
             });
 
-            then_terminated && else_terminated
+            then_terminated && (else_terminated || always_true)
         }
         Stmt::While {
             label,
@@ -19682,6 +19793,31 @@ fn check_iflet_stmt(
     use crate::ir::{TypedExpr, TypedExprKind, TypedMatchArm, TypedStmt as TS};
     verify_call_args_in_expr(scrutinee, smt_facts, env, signatures, diagnostics);
     let scrut_checked = check_expr(scrutinee, env, signatures, diagnostics);
+    // 2026-12-31: a `Box<Enum>` (or a `ref` to one) scrutinee matches the
+    // boxed enum through a borrow, like a `ref Enum` (Rust needs `*b`).
+    let scrut_checked = {
+        let boxed_enum = |t: &Type| matches!(t, Type::Box(i) if matches!(**i, Type::Enum(_)));
+        let (op, inner) = match scrut_checked.ty() {
+            Type::Box(i) if boxed_enum(scrut_checked.ty()) => (Some("__box_as_ref"), Some((**i).clone())),
+            Type::Ref(b) | Type::RefMut(b) if boxed_enum(b) => match &**b {
+                Type::Box(i) => (Some("__box_deref_ref"), Some((**i).clone())),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        match (op, inner) {
+            (Some(op), Some(inner)) => {
+                let sp = scrut_checked.expr.span;
+                CheckedExpr::new(
+                    TypedExprKind::Call { name: op.to_string(), name_span: sp, args: vec![scrut_checked.expr] },
+                    Type::Ref(Box::new(inner)),
+                    None,
+                    sp,
+                )
+            }
+            _ => scrut_checked,
+        }
+    };
     // 2026-12-28: a `ref Enum` / `mut ref Enum` scrutinee works too (so
     // does a statement `match` on one, which desugars to `if let`): the
     // match runs through the reference, like a `match` expression on it.
@@ -19749,7 +19885,11 @@ fn check_iflet_stmt(
         vec_literal_elements: None,
         array_version: 0,
         guarded_mutex: None,
-        no_drop: false,
+        // 2026-12-31: the temporary is a view when someone else owns the
+        // value: through a `ref` (dropping it freed the borrowed payload),
+        // or a named variable, which stays the owner (an early `return`
+        // in an arm dropped both, a double free).
+        no_drop: scrut_is_ref || matches!(scrutinee.kind, ExprKind::Var(_)),
         is_const: false,
         struct_literal_fields: None,
         moved_fields: std::collections::BTreeMap::new(),
@@ -22516,6 +22656,24 @@ fn check_expr(
     signatures: &HashMap<String, Signature>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CheckedExpr {
+    // The index-chain exemption (INDEX_PATH_BASE) covers only the path
+    // itself (`v[i]`, `t.0`), never a sub-expression such as a call's
+    // arguments inside it.
+    if !matches!(expr.kind, ExprKind::Index { .. } | ExprKind::TupleAccess { .. }) && INDEX_PATH_BASE.with(|c| c.get()) {
+        let prev = INDEX_PATH_BASE.with(|c| c.replace(false));
+        let r = check_expr_inner(expr, env, signatures, diagnostics);
+        INDEX_PATH_BASE.with(|c| c.set(prev));
+        return r;
+    }
+    check_expr_inner(expr, env, signatures, diagnostics)
+}
+
+fn check_expr_inner(
+    expr: &Expr,
+    env: &mut Env,
+    signatures: &HashMap<String, Signature>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
     match &expr.kind {
         ExprKind::Int(value) => {
             if !value_fits_type(*value, &Type::U64) {
@@ -23840,7 +23998,9 @@ fn check_expr(
             // the tuple's heap data without consuming the tuple,
             // creating a double-free at scope exit. Require tuple
             // destructuring `let (a, b) = tup` instead.
-            if !elt_ty.is_copy() {
+            // 2026-12-31: unless it is only the base of an index chain
+            // (`t.0[i]`), which reads through it without binding it.
+            if !elt_ty.is_copy() && !INDEX_PATH_BASE.with(|c| c.get()) {
                 diagnostics.push(Diagnostic::new(
                     expr.span,
                     format!(
@@ -25528,6 +25688,9 @@ fn check_ref_mut(
             // a shared `ref` is still rejected).
             let element_ty = match info.ty.deref() {
                 Type::Vec(elem) => (**elem).clone(),
+                // 2026-12-31: an element of a fixed array, owned or through
+                // a `mut ref` (`mut ref grid[i]`, used by `grid[i][j] = v`).
+                Type::Array { element, .. } => (**element).clone(),
                 _ => {
                     // Not a Vec — fall through to the regular
                     // Var/FieldAccess error paths below. The
@@ -25537,7 +25700,7 @@ fn check_ref_mut(
                         Diagnostic::new(
                             array.span,
                             format!(
-                                "`mut ref {}[…]` requires '{}' to be a Vec; got {}",
+                                "`mut ref {}[…]` requires '{}' to be a Vec or an array; got {}",
                                 vec_name, vec_name, info.ty
                             ),
                         )
@@ -26103,6 +26266,11 @@ fn check_array_literal(
     )
 }
 
+thread_local! {
+    /// Set while checking the base of an index chain (`v[i]` in `v[i][j]`).
+    static INDEX_PATH_BASE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
 fn check_index(
     array: &Expr,
     index: &Expr,
@@ -26111,8 +26279,28 @@ fn check_index(
     span: Span,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CheckedExpr {
+    // 2026-12-31: `v[i][j]` on a `Vec<Vec<T>>`: the inner `v[i]` is only
+    // a path to the outer element, never bound or dropped, so its
+    // non-Copy element type is fine there.
+    // The chain must start at a variable (or its fields): its owner keeps
+    // the data alive. A call result (`rows()[1][0]`) is a temporary.
+    fn path_root_is_var(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(_) => true,
+            ExprKind::Index { array, .. } => path_root_is_var(array),
+            ExprKind::TupleAccess { tuple, .. } => path_root_is_var(tuple),
+            ExprKind::FieldAccess { object, .. } => path_root_is_var(object),
+            _ => false,
+        }
+    }
+    let base_is_index = matches!(array.kind, ExprKind::Index { .. } | ExprKind::TupleAccess { .. })
+        && path_root_is_var(array);
+    let prev = INDEX_PATH_BASE.with(|c| c.replace(base_is_index));
     let array_checked = check_expr(array, env, signatures, diagnostics);
+    INDEX_PATH_BASE.with(|c| c.set(prev));
+    let as_path = INDEX_PATH_BASE.with(|c| c.replace(false));
     let index_checked = check_expr(index, env, signatures, diagnostics);
+    INDEX_PATH_BASE.with(|c| c.set(as_path));
 
     enum IndexableKind {
         Array { length: u64 },
@@ -26160,6 +26348,7 @@ fn check_index(
     // explicit `move(xs, i)` / `take(xs, i)` builtins land.
     if !element_type.is_copy()
         && !matches!(element_type, Type::Ref(_) | Type::RefMut(_))
+        && !as_path
     {
         // Determine the source Var name for the elaboration hint
         // (falls back to "xs" when the index expr doesn't have a
@@ -26496,7 +26685,13 @@ fn fold_literal_binary(op: BinaryOp, lhs: &CheckedExpr, rhs: &CheckedExpr, span:
     // operand of an enclosing operator, so `x_u32 * (1000 * 1000)` would
     // silently move from i64 to u32 arithmetic.
     let mut folded = CheckedExpr::new(TypedExprKind::Int(v), ty, Some(TypedConst::Int(v)), span);
-    folded.flexible_integer = newly_valid;
+    // 2026-12-31: a folded shift or bitwise literal (`1 << 4`, `15 << 4`,
+    // `0xF0 | 0x0F`) is a bit pattern for whatever it is combined with, and
+    // bitwise operators cannot overflow, so it adapts like a single literal:
+    // `status_u32 | (3 << 4)` was rejected ("got i64"). Arithmetic folds keep
+    // the rule above.
+    let bit_pattern = matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor);
+    folded.flexible_integer = newly_valid || (bit_pattern && v >= 0);
     Some(folded)
 }
 
@@ -28019,7 +28214,8 @@ fn check_call(
                 name, args, env, signatures, span, diagnostics,
             );
         }
-        "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+        | "saturating_add" | "saturating_sub" | "saturating_mul" => {
             return check_wrapping_builtin(
                 name, args, env, signatures, span, diagnostics,
             );
@@ -28287,6 +28483,9 @@ fn check_call(
                 }
                 _ => None,
             };
+            // A folded literal (`~(15 << 4)` sees `Int(240)`) is literal-valued
+            // even when its flag was not carried through the fold.
+            let operand_is_literal = x.flexible_integer || matches!(x.expr.kind, TypedExprKind::Int(_));
             let mask = TypedExpr { kind: TypedExprKind::Int(ones), ty: ty.clone(), constant: Some(TypedConst::Int(ones)), span, binding_decl_span: None };
             let mut c = CheckedExpr::new(
                 TypedExprKind::Binary { op: BinaryOp::BitXor, left: Box::new(x.expr), right: Box::new(mask), checked: false },
@@ -28294,7 +28493,7 @@ fn check_call(
                 constant,
                 span,
             );
-            c.flexible_integer = x.flexible_integer;
+            c.flexible_integer = operand_is_literal;
             return c;
         }
         "copy_within" => {
@@ -40153,6 +40352,33 @@ fn check_clone_builtin(
         }
     };
 
+    // 2026-12-31: elements that are enums with a heap payload other than a
+    // single OwnedStr (a Vec, a Box, or several payload types) cannot be
+    // deep-copied yet; the copy used to be shallow (a double free) or did not
+    // compile. Reject it here instead.
+    fn unclonable_enum(t: &Type, env: &Env) -> Option<String> {
+        match t {
+            Type::Vec(i) => unclonable_enum(i, env),
+            Type::Enum(n) => {
+                let info = env.lookup_enum(n)?;
+                let heap: Vec<&Type> = info.payload_types.iter().flatten().filter(|p| !p.is_copy()).collect();
+                let all: Vec<&Type> = info.payload_types.iter().flatten().collect();
+                let simple = heap.is_empty() || (all.iter().all(|p| **p == Type::OwnedStr));
+                if simple { None } else { Some(n.clone()) }
+            }
+            _ => None,
+        }
+    }
+    if let Some(en) = unclonable_enum(xs.ty().deref(), env) {
+        diagnostics.push(Diagnostic::new(
+            args[0].span,
+            format!(
+                "clone() cannot copy elements of enum '{}' yet: it has a variant holding a Vec, a Box or several payload types. Build the copy with a loop that reconstructs each element.",
+                en
+            ),
+        ));
+    }
+
     // clone deliberately does NOT consume its argument.
 
     CheckedExpr::new(
@@ -40469,6 +40695,16 @@ fn coerce_checked(
         }
     }
     if target.is_integer() && checked.ty().is_integer() {
+        let is_bitnot_lit = matches!(&checked.expr.kind,
+            TypedExprKind::Binary { op: BinaryOp::BitXor, left, right, .. } if checked.flexible_integer && is_bitnot_of_literal(left, right));
+        if is_bitnot_lit {
+            let mut e = checked.expr.clone();
+            if retarget_int_literal_tree(&mut e, target) {
+                let mut c = checked;
+                c.expr = e;
+                return c;
+            }
+        }
         if let TypedExprKind::IfExpr { .. } | TypedExprKind::Binary { op: BinaryOp::Shl | BinaryOp::Shr, .. } = &checked.expr.kind {
             let mut e = checked.expr.clone();
             if retarget_int_literal_tree(&mut e, target) {
@@ -40992,8 +41228,35 @@ fn retarget_int_literal_tree(e: &mut TypedExpr, target: &Type) -> bool {
             e.ty = target.clone();
             true
         }
+        // 2026-12-31: `~lit` (lowered to `lit ^ ones`): recompute with the
+        // target's all-ones mask, so `x_u32 & ~(15 << 4)` is 0xFFFFFF0F
+        // rather than the i64 value -241, which fits no unsigned type.
+        TypedExprKind::Binary { op: BinaryOp::BitXor, left, right, .. } if is_bitnot_of_literal(left, right) => {
+            let Some(TypedConst::Int(v)) = left.constant.clone() else { return false };
+            if !value_fits_type(v, target) {
+                return false;
+            }
+            let ones: i128 = if target.is_signed_integer() { -1 } else { (1i128 << target.bits().unwrap_or(64)) - 1 };
+            let mut l = (**left).clone();
+            l.kind = TypedExprKind::Int(v);
+            l.ty = target.clone();
+            **left = l;
+            right.kind = TypedExprKind::Int(ones);
+            right.ty = target.clone();
+            right.constant = Some(TypedConst::Int(ones));
+            let r = v ^ ones;
+            e.constant = Some(TypedConst::Int(if target.is_signed_integer() { r } else { r & ones }));
+            e.ty = target.clone();
+            true
+        }
         _ => false,
     }
+}
+
+/// `left ^ right` as lowered from `~left` with a literal-valued operand.
+fn is_bitnot_of_literal(left: &TypedExpr, right: &TypedExpr) -> bool {
+    matches!(left.constant, Some(TypedConst::Int(_)))
+        && matches!(right.kind, TypedExprKind::Int(m) if m == -1 || (m > 0 && (m + 1) & m == 0))
 }
 
 fn adapted_integer_literal_type(expr: &CheckedExpr, target: &Type) -> Option<Type> {
@@ -41003,7 +41266,17 @@ fn adapted_integer_literal_type(expr: &CheckedExpr, target: &Type) -> Option<Typ
 
     match expr.constant() {
         Some(TypedConst::Int(value)) if value_fits_type(*value, target) => Some(target.clone()),
-        _ => None,
+        // `~lit`: the operand, not the i64 result, must fit (see
+        // retarget_int_literal_tree).
+        _ => match &expr.expr.kind {
+            TypedExprKind::Binary { op: BinaryOp::BitXor, left, right, .. }
+                if is_bitnot_of_literal(left, right)
+                    && matches!(left.constant, Some(TypedConst::Int(v)) if value_fits_type(v, target)) =>
+            {
+                Some(target.clone())
+            }
+            _ => None,
+        },
     }
 }
 

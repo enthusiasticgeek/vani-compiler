@@ -329,6 +329,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
     let mut body = String::new();
 
     let mut vec_elements = BTreeSet::<String>::new();
+    NESTED_ARRAY_ELEMENTS.with(|v| v.borrow_mut().clear());
     let mut element_types: Vec<Type> = Vec::new();
     let mut channel_seen = BTreeSet::<String>::new();
     let mut channel_specs: Vec<(Type, u64)> = Vec::new();
@@ -486,6 +487,12 @@ pub fn emit_c(program: &TypedProgram) -> String {
                 emit_array_typedefs_for(ty, &mut array_typedefs_seen, &mut body);
             }
         }
+    }
+    // 2026-12-31: nested-array shapes seen so far (struct fields, fn
+    // signatures) are needed before the struct typedefs; `[[i64; 2]; 2]`
+    // as a field failed with "unknown type name 'intent_arr2_int64_t'".
+    for element in NESTED_ARRAY_ELEMENTS.with(|v| v.borrow().clone()) {
+        emit_array_typedefs_for(&element, &mut array_typedefs_seen, &mut body);
     }
     // 2026-12-26: a tuple holding a Vec or Box (e.g. `(Vec<i64>, OwnedStr)`)
     // must also wait: its bundle names the Vec typedef, which the early
@@ -1561,6 +1568,9 @@ pub fn emit_c(program: &TypedProgram) -> String {
     // double-emits a shape the other already covered.
     for element in &element_types {
         emit_array_typedefs_for(element, &mut array_typedefs_seen, &mut body);
+    }
+    for element in NESTED_ARRAY_ELEMENTS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+        emit_array_typedefs_for(&element, &mut array_typedefs_seen, &mut body);
     }
     if !array_typedefs_seen.is_empty() {
         body.push('\n');
@@ -8797,6 +8807,11 @@ fn emit_rwlock_bundle(element: &Type, out: &mut String) {
     ));
 }
 
+thread_local! {
+    /// Inner array types of `[[T; M]; N]` shapes seen while collecting.
+    static NESTED_ARRAY_ELEMENTS: std::cell::RefCell<Vec<Type>> = std::cell::RefCell::new(Vec::new());
+}
+
 fn collect_vec_elements(
     ty: &Type,
     seen: &mut BTreeSet<String>,
@@ -8818,7 +8833,14 @@ fn collect_vec_elements(
                 out.push((**element).clone());
             }
         }
-        Type::Array { element, .. } => collect_vec_elements(element, seen, out),
+        Type::Array { element, .. } => {
+            // 2026-12-31: a local `[[T; M]; N]` is declared with the
+            // inner `intent_arrM_T` typedef; record it for emission.
+            if matches!(**element, Type::Array { .. }) {
+                NESTED_ARRAY_ELEMENTS.with(|v| v.borrow_mut().push((**element).clone()));
+            }
+            collect_vec_elements(element, seen, out)
+        }
         Type::Ref(inner) | Type::RefMut(inner) => collect_vec_elements(inner, seen, out),
         // L2 follow-up (2026-06-08): `Box<Vec<T>>` as a struct
         // field type needs the inner Vec bundle pre-emitted
@@ -12142,6 +12164,20 @@ pub(crate) fn emit_vec_bundle_typedef(element: &Type, out: &mut String) {
 /// free releases each one. The fat pointers used to point at the
 /// caller's stack temporaries, so a Vec<dyn> returned from a function,
 /// or filled in a loop, read dead stack memory.
+/// C spellings of an integer type's min and max (saturating_*).
+fn int_c_bounds(ty: &Type) -> (&'static str, &'static str) {
+    match ty {
+        Type::I8 => ("INT8_MIN", "INT8_MAX"),
+        Type::I16 => ("INT16_MIN", "INT16_MAX"),
+        Type::I32 => ("INT32_MIN", "INT32_MAX"),
+        Type::U8 => ("0", "UINT8_MAX"),
+        Type::U16 => ("0", "UINT16_MAX"),
+        Type::U32 => ("0", "UINT32_MAX"),
+        Type::U64 => ("0", "UINT64_MAX"),
+        _ => ("INT64_MIN", "INT64_MAX"),
+    }
+}
+
 pub(crate) fn emit_vec_bundle(element: &Type, out: &mut String) {
     let start = out.len();
     emit_vec_bundle_inner(element, out);
@@ -13606,59 +13642,17 @@ pub(crate) fn c_element_drop_old(slot: &str, ty: &Type) -> String {
             }
             reindented
         }
+        // 2026-12-31: the enum's own scope-exit drop, which handles mixed
+        // payloads (`.u.<variant>`) and recursive Box payloads; this arm
+        // assumed a single `.payload` field, so `Vec<MixedEnum>` failed to
+        // compile and Box<Struct> payload fields leaked.
         Type::Enum(name) => {
-            // Drop the enum's payload when the active tag is
-            // one of the payloaded variants. Mirrors the
-            // scope-exit Drop logic for enums. Closure #151
-            // (`Vec<PayloadedEnum>` was leaking each
-            // element's payload at outer __free time).
-            let payload_ty = ENUM_PAYLOAD_REGISTRY
-                .with(|r| r.borrow().get(name).cloned());
-            let free_expr: Option<String> = match &payload_ty {
-                Some(Type::OwnedStr) => {
-                    Some(format!("free((void*){slot}.payload);", slot = slot))
-                }
-                Some(Type::Vec(element)) => Some(format!(
-                    "{helper}({slot}.payload);",
-                    helper = vec_helper(element, "free"),
-                    slot = slot
-                )),
-                Some(Type::Box(inner)) => Some(match &**inner {
-                    Type::Object(_iface) => format!(
-                        "free({slot}.payload.data);",
-                        slot = slot
-                    ),
-                    Type::Vec(element) => format!(
-                        "{{ {helper}(*{slot}.payload); free({slot}.payload); }}",
-                        helper = vec_helper(element, "free"),
-                        slot = slot
-                    ),
-                    Type::OwnedStr => format!(
-                        "{{ free((void*)*{slot}.payload); free({slot}.payload); }}",
-                        slot = slot
-                    ),
-                    _ => format!("free({slot}.payload);", slot = slot),
-                }),
-                _ => None,
-            };
-            let Some(free_call) = free_expr else {
-                return String::new();
-            };
-            let payload_tags: Vec<u32> = ENUM_PAYLOAD_TAGS_REGISTRY
-                .with(|r| r.borrow().get(name).cloned().unwrap_or_default());
-            if payload_tags.is_empty() {
+            let mut d = String::new();
+            emit_enum_value_drop(slot, name, &mut d);
+            if d.trim().is_empty() {
                 return String::new();
             }
-            let cases: Vec<String> = payload_tags
-                .iter()
-                .map(|t| format!("case {}", t))
-                .collect();
-            format!(
-                "\n        switch ({slot}.tag) {{ {}: {} break; default: break; }}",
-                cases.join(": "),
-                free_call,
-                slot = slot
-            )
+            format!("\n      {}", d.trim())
         }
         // 2026-06-09: `Vec<Box<T>>` per-element drop. Box owns
         // a heap allocation; the Vec's `__free` walks each slot
@@ -13778,6 +13772,34 @@ pub(crate) fn c_element_deep_clone(slot: &str, ty: &Type) -> String {
                 .with(|r| r.borrow().get(name).cloned());
             let payload_tags: Vec<u32> = ENUM_PAYLOAD_TAGS_REGISTRY
                 .with(|r| r.borrow().get(name).cloned().unwrap_or_default());
+            // 2026-12-31: an enum whose payloads are not a single OwnedStr
+            // (mixed, Vec, Box) has no deep copy yet; the checker rejects
+            // clone() on it, so this helper body only has to compile.
+            let variants = ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(name).cloned()).unwrap_or_default();
+            let all: Vec<&Type> = variants.iter().filter_map(|(_, p)| p.as_ref()).collect();
+            let deep_ok = all.iter().all(|p| p.is_copy()) || all.iter().all(|p| **p == Type::OwnedStr);
+            if !deep_ok {
+                // Mixed payloads: copy, then deep-clone the active
+                // variant's payload. A Box payload has no deep copy yet.
+                let mut cases = String::new();
+                for (tag, (vname, pty)) in variants.iter().enumerate() {
+                    let Some(pty) = pty else { continue };
+                    if pty.is_copy() {
+                        continue;
+                    }
+                    let member = format!("__c.u.{}", enum_variant_member(vname));
+                    let body = if matches!(pty, Type::Box(_)) {
+                        format!("fprintf(stderr, \"clone: enum {n} variant {v} holds a Box\\n\"); fflush(stdout); exit(3);", n = name, v = vname)
+                    } else {
+                        format!("{m} = {c};", m = member, c = c_element_deep_clone(&member, pty))
+                    };
+                    cases.push_str(&format!(" case {}: {} break;", tag, body));
+                }
+                return format!(
+                    "({{ {et} __c = ({s}); switch (__c.tag) {{{cases} default: break; }} __c; }})",
+                    et = enum_c_name(name), s = slot, cases = cases
+                );
+            }
             match (&payload_ty, payload_tags.is_empty()) {
                 (Some(Type::OwnedStr), false) => {
                     let mut cond = String::from("0");
@@ -14373,9 +14395,18 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                     out.push_str(&local_name(name));
                     out.push('[');
                     out.push_str(&length.to_string());
-                    out.push_str("] = { ");
-                    out.push_str(&element_strs.join(", "));
-                    out.push_str(" };\n");
+                    if matches!(**element, Type::Array { .. }) {
+                        // 2026-12-31: `[[T; M]; N]`: C can't use an array
+                        // compound literal as an element initializer; spell
+                        // the rows as nested braces.
+                        out.push_str("] = ");
+                        out.push_str(&array_init_rhs(expr));
+                        out.push_str(";\n");
+                    } else {
+                        out.push_str("] = { ");
+                        out.push_str(&element_strs.join(", "));
+                        out.push_str(" };\n");
+                    }
                 } else {
                     // Closure #239: if the RHS is a Call /
                     // Block / other shape whose value-type is
@@ -14460,6 +14491,12 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                 if let TypedExprKind::ArrayLit { elements } = &expr.kind {
                     let element_strs: Vec<String> = elements.iter().map(emit_expr).collect();
                     for (i, es) in element_strs.iter().enumerate() {
+                        if matches!(**element, Type::Array { .. }) {
+                            // 2026-12-31: a row of `[[T; M]; N]` is an array;
+                            // C arrays aren't assignable with `=`.
+                            out.push_str(&format!("  memcpy({n}[{i}], {e}, sizeof({n}[{i}]));\n", n = local_name(name), i = i, e = es));
+                            continue;
+                        }
                         out.push_str("  ");
                         out.push_str(&local_name(name));
                         out.push('[');
@@ -14606,20 +14643,6 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                         // RHS into a tmp, switch on the OLD
                         // tag to free the payload, then move
                         // the tmp in.
-                        let payload_ty = ENUM_PAYLOAD_REGISTRY
-                            .with(|r| r.borrow().get(enum_name).cloned());
-                        let free_expr: Option<String> = match &payload_ty {
-                            Some(Type::OwnedStr) => Some(format!(
-                                "free((void*){}.payload)",
-                                local_name(name)
-                            )),
-                            Some(Type::Vec(element)) => Some(format!(
-                                "{}({}.payload)",
-                                vec_helper(element, "free"),
-                                local_name(name)
-                            )),
-                            _ => None,
-                        };
                         let tmp = format!("_intent_tmp_{}", name);
                         out.push_str("  {\n");
                         out.push_str("    ");
@@ -14629,27 +14652,9 @@ fn emit_stmt(stmt: &TypedStmt, out: &mut String) {
                         out.push_str(" = ");
                         out.push_str(&emit_expr(expr));
                         out.push_str(";\n");
-                        if let Some(free_call) = free_expr {
-                            let payload_tags: Vec<u32> =
-                                ENUM_PAYLOAD_TAGS_REGISTRY.with(|r| {
-                                    r.borrow()
-                                        .get(enum_name)
-                                        .cloned()
-                                        .unwrap_or_default()
-                                });
-                            if !payload_tags.is_empty() {
-                                let cases: Vec<String> = payload_tags
-                                    .iter()
-                                    .map(|t| format!("case {}", t))
-                                    .collect();
-                                out.push_str(&format!(
-                                    "    switch ({}.tag) {{ {}: {}; break; default: break; }}\n",
-                                    local_name(name),
-                                    cases.join(": "),
-                                    free_call
-                                ));
-                            }
-                        }
+                        // 2026-12-31: the enum's own drop (mixed payloads, Box
+                        // chains); the local copy handled only one `.payload`.
+                        emit_enum_value_drop(&local_name(name), enum_name, out);
                         out.push_str("    ");
                         out.push_str(&local_name(name));
                         out.push_str(" = ");
@@ -15577,45 +15582,10 @@ return __intent_ret; }}\n",
                     }
                 }
                 Type::Enum(enum_name) => {
-                    // Closure #148: assigning a payloaded-enum-
-                    // typed field must free the previous
-                    // payload heap. Same shape as the Reassign
-                    // enum case.
-                    let payload_ty = ENUM_PAYLOAD_REGISTRY
-                        .with(|r| r.borrow().get(enum_name).cloned());
-                    let free_expr: Option<String> = match &payload_ty {
-                        Some(Type::OwnedStr) => Some(format!(
-                            "free((void*){}.payload)",
-                            lvalue
-                        )),
-                        Some(Type::Vec(element)) => Some(format!(
-                            "{}({}.payload)",
-                            vec_helper(element, "free"),
-                            lvalue
-                        )),
-                        _ => None,
-                    };
-                    if let Some(free_call) = free_expr {
-                        let payload_tags: Vec<u32> =
-                            ENUM_PAYLOAD_TAGS_REGISTRY.with(|r| {
-                                r.borrow()
-                                    .get(enum_name)
-                                    .cloned()
-                                    .unwrap_or_default()
-                            });
-                        if !payload_tags.is_empty() {
-                            let cases: Vec<String> = payload_tags
-                                .iter()
-                                .map(|t| format!("case {}", t))
-                                .collect();
-                            out.push_str(&format!(
-                                "  switch ({}.tag) {{ {}: {}; break; default: break; }}\n",
-                                lvalue,
-                                cases.join(": "),
-                                free_call
-                            ));
-                        }
-                    }
+                    // Closure #148: assigning a payloaded-enum-typed field
+                    // frees the previous payload -- via the enum's own drop
+                    // (2026-12-31: mixed payloads and Box chains too).
+                    emit_enum_value_drop(&lvalue, enum_name, out);
                 }
                 _ => {}
             }
@@ -16466,6 +16436,17 @@ fn emit_enum_box_drop_helpers(program: &TypedProgram, body: &mut String) {
             }
         }
     }
+    // 2026-12-31: a Box<Enum> struct field too (the hidden struct of a
+    // multi-field variant such as `Node(i64, Box<List>)`).
+    for sd in &program.structs {
+        for (_, fty) in &sd.fields {
+            if let Type::Box(inner) = fty {
+                if let Type::Enum(n) = &**inner {
+                    boxed.insert(n.clone());
+                }
+            }
+        }
+    }
     if boxed.is_empty() {
         return;
     }
@@ -16707,6 +16688,16 @@ fn emit_struct_field_drops(
                         out.push_str(");\n");
                     }
                 }
+                // 2026-12-31: Box<Enum> field (`enum List { Node(i64,
+                // Box<List>) }`'s hidden struct): drop the boxed enum too,
+                // via the worklist helper -- this freed only the box,
+                // leaking every node after the first.
+                Type::Enum(_) => {
+                    let field_path = format!("{}.{}", path, field_name);
+                    out.push_str("  ");
+                    out.push_str(&box_payload_free_expr(&field_path, box_inner));
+                    out.push_str(";\n");
+                }
                 _ => {
                     out.push_str("  free(");
                     out.push_str(path);
@@ -16908,32 +16899,8 @@ fn emit_index_assign_leaf_free_c(lv: &str, lty: &Type, out: &mut String) {
                 emit_struct_field_drops(lv, struct_name, &fields, &empty, out);
             }
         }
-        Type::Enum(enum_name) => {
-            let payload_ty = ENUM_PAYLOAD_REGISTRY.with(|r| r.borrow().get(enum_name).cloned());
-            let free_expr: Option<String> = match &payload_ty {
-                Some(Type::OwnedStr) => Some(format!("free((void*){}.payload)", lv)),
-                Some(Type::Vec(element)) => Some(format!(
-                    "{}({}.payload)",
-                    vec_helper(element, "free"),
-                    lv
-                )),
-                _ => None,
-            };
-            if let Some(free_call) = free_expr {
-                let payload_tags: Vec<u32> = ENUM_PAYLOAD_TAGS_REGISTRY
-                    .with(|r| r.borrow().get(enum_name).cloned().unwrap_or_default());
-                if !payload_tags.is_empty() {
-                    let cases: Vec<String> =
-                        payload_tags.iter().map(|t| format!("case {}", t)).collect();
-                    out.push_str(&format!(
-                        "  switch ({}.tag) {{ {}: {}; break; default: break; }}\n",
-                        lv,
-                        cases.join(": "),
-                        free_call
-                    ));
-                }
-            }
-        }
+        // 2026-12-31: the enum's own drop (mixed payloads, Box chains).
+        Type::Enum(enum_name) => emit_enum_value_drop(lv, enum_name, out),
         // BUG-216 follow-up: `Box<T>` and every Level-4 builtin
         // type (see `c_element_drop_old`'s identical arms for the
         // full rationale) never had leaf-overwrite coverage at all.
@@ -17292,7 +17259,12 @@ fn array_init_rhs(e: &TypedExpr) -> String {
         unreachable!("array_init_rhs called on a non-array-typed expr: {:?}", e.ty);
     };
     if let TypedExprKind::ArrayLit { elements } = &e.kind {
-        let parts: Vec<String> = elements.iter().map(emit_expr).collect();
+        // 2026-12-31: inner arrays as nested braces too (`[[9, 9], [9, 1]]`
+        // was `{ ((int64_t[2]){..}), .. }`, which C rejects).
+        let parts: Vec<String> = elements
+            .iter()
+            .map(|x| if matches!(x.ty, Type::Array { .. }) { array_init_rhs(x) } else { emit_expr(x) })
+            .collect();
         return format!("{{ {} }}", parts.join(", "));
     }
     let src = emit_expr(e);
@@ -17465,8 +17437,22 @@ fn emit_expr(expr: &TypedExpr) -> String {
             // `vec_ty.is_any_ref()` test `RefField`/`RefMutField`
             // already use just below for the same reason.
             let idx_expr = emit_expr(index);
+            // 2026-12-31: bounds-checked like every other index (LLVM
+            // already was, BUG-108); and owned fixed arrays.
+            if let Type::Array { length, element } = vec_ty.deref() {
+                // A `mut ref [U; M]` is spelled as a `U*` in C, so an
+                // array element is its row itself (it decays), not `&row`.
+                let amp = if matches!(**element, Type::Array { .. }) { "" } else { "&" };
+                return format!(
+                    "({}{}[intent_check_bounds((int64_t)({}), (int64_t){})])",
+                    amp, local_name(vec), idx_expr, length
+                );
+            }
             let sep = if vec_ty.is_any_ref() { "->" } else { "." };
-            format!("(&{}{}data[{}])", local_name(vec), sep, idx_expr)
+            format!(
+                "(&{v}{s}data[intent_check_bounds((int64_t)({i}), (int64_t){v}{s}len)])",
+                v = local_name(vec), s = sep, i = idx_expr
+            )
         }
         TypedExprKind::RefField { object, field, object_ty, .. }
         | TypedExprKind::RefMutField { object, field, object_ty, .. } => {
@@ -18244,45 +18230,16 @@ fn emit_expr(expr: &TypedExpr) -> String {
                             }
                         }
                         Type::Enum(enum_name) => {
-                            // Closure #193: parallel to the
-                            // Struct arm. Block-expr Drop for
-                            // a payloaded enum needs to switch
-                            // on the active tag and free the
-                            // heap payload — otherwise the
-                            // unchosen branch's payload leaks.
-                            let payload_ty = ENUM_PAYLOAD_REGISTRY
-                                .with(|r| r.borrow().get(enum_name).cloned());
-                            let free_expr: Option<String> = match &payload_ty {
-                                Some(Type::OwnedStr) => Some(format!(
-                                    "free((void*){}.payload)",
-                                    local_name(name)
-                                )),
-                                Some(Type::Vec(element)) => Some(format!(
-                                    "{}({}.payload)",
-                                    vec_helper(element, "free"),
-                                    local_name(name)
-                                )),
-                                _ => None,
-                            };
-                            if let Some(free_call) = free_expr {
-                                let payload_tags: Vec<u32> =
-                                    ENUM_PAYLOAD_TAGS_REGISTRY.with(|r| {
-                                        r.borrow()
-                                            .get(enum_name)
-                                            .cloned()
-                                            .unwrap_or_default()
-                                    });
-                                if !payload_tags.is_empty() {
-                                    let cases: Vec<String> = payload_tags
-                                        .iter()
-                                        .map(|t| format!("case {}", t))
-                                        .collect();
-                                    body.push_str(&format!(
-                                        "switch ({}.tag) {{ {}: {}; break; default: break; }} ",
-                                        local_name(name),
-                                        cases.join(": "),
-                                        free_call,
-                                    ));
+                            // Closure #193: block-expression Drop of a payloaded
+                            // enum, via the enum's own drop (2026-12-31: mixed
+                            // payloads and Box chains too).
+                            let mut tmp = String::new();
+                            emit_enum_value_drop(&local_name(name), enum_name, &mut tmp);
+                            for line in tmp.lines() {
+                                let trimmed = line.trim_start();
+                                if !trimmed.is_empty() {
+                                    body.push_str(trimmed);
+                                    body.push(' ');
                                 }
                             }
                         }
@@ -21713,6 +21670,26 @@ fn emit_call(name: &str, args: &[TypedExpr], result_ty: &Type) -> String {
         // the exact-width unsigned type is what makes this genuinely
         // well-defined wraparound rather than relying on signed
         // overflow being UB-but-usually-fine.
+        "saturating_add" | "saturating_sub" | "saturating_mul" => {
+            // 2026-12-31: exact result in 128 bits, then clamp to the type.
+            let sty = c_scalar_type(result_ty);
+            let (_, _, signed, _) = crate::backend_llvm::int_type_bounds(result_ty);
+            let wide = if signed { "__int128" } else { "unsigned __int128" };
+            let op = match name { "saturating_add" => "+", "saturating_sub" => "-", _ => "*" };
+            let (lo, hi) = int_c_bounds(result_ty);
+            if !signed && name == "saturating_sub" {
+                format!(
+                    "({{ {t} __sa = ({a}); {t} __sb = ({b}); __sa < __sb ? ({t})0 : ({t})(__sa - __sb); }})",
+                    t = sty, a = emit_expr(&args[0]), b = emit_expr(&args[1]),
+                )
+            } else {
+                format!(
+                    "({{ {w} __sr = ({w})({a}) {op} ({w})({b}); __sr > ({w}){hi} ? ({t}){hi} : (__sr < ({w}){lo} ? ({t}){lo} : ({t})__sr); }})",
+                    w = wide, t = sty, op = op, lo = lo, hi = hi,
+                    a = emit_expr(&args[0]), b = emit_expr(&args[1]),
+                )
+            }
+        }
         "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
             let sty = c_scalar_type(result_ty);
             let uty = c_unsigned_scalar_type(result_ty);

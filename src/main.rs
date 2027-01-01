@@ -5476,10 +5476,34 @@ fn size_t_abi_32(ll: String) -> String {
 /// so without `--mtriple` opt optimizes under the HOST's layout (64-bit
 /// pointers, x86-64 alignments) while llc then lowers for the cross
 /// target. With it, opt adopts the target's datalayout.
+/// The host's target triple (`cc -dumpmachine`), once per process.
+fn host_triple() -> Option<String> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let cc = cc.split_whitespace().next().unwrap_or("cc").to_string();
+        Command::new(cc)
+            .arg("-dumpmachine")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|t| !t.is_empty())
+    })
+    .clone()
+}
+
 fn opt_target_args(target: Option<&str>, mcpu: Option<&str>) -> Vec<String> {
     let mut args = vec!["-O3".to_string()];
     if let Some(triple) = target {
         args.push(format!("--mtriple={}", llvm_cross_triple(triple)));
+    } else if let Some(host) = host_triple() {
+        // 2026-12-31: a host build needs the host triple too. Without any
+        // triple or datalayout opt folds sizes and field offsets under
+        // LLVM's default layout (i64 aligned to 4 bytes), and llc then lays
+        // the same structs out for x86-64: `struct { a: u8, b: i64, c: u8 }`
+        // in a Box read garbage and overran its allocation.
+        args.push(format!("--mtriple={}", host));
     }
     if let Some(cpu_name) = mcpu {
         args.push(format!("--mcpu={}", cpu_name));
@@ -5799,7 +5823,11 @@ mod tests {
             vec!["-O3", "--mtriple=armv6-none-eabi", "--mcpu=arm1176jzf-s"]
         );
         // Host build: no triple (opt uses the host's), CPU native.
-        assert_eq!(opt_target_args(None, Some("native")), vec!["-O3", "--mcpu=native"]);
+        // a host build also names the host triple (when cc reports one)
+        let host = opt_target_args(None, Some("native"));
+        assert_eq!(host.first().map(|s| s.as_str()), Some("-O3"));
+        assert_eq!(host.last().map(|s| s.as_str()), Some("--mcpu=native"));
+        assert!(host.len() == 2 || host[1].starts_with("--mtriple="), "{:?}", host);
         assert_eq!(llvm_cross_triple("arm-unknown-linux-gnueabihf"), "armv7-unknown-linux-gnueabihf");
         assert_eq!(llvm_cross_triple("armv6-unknown-linux-gnueabihf"), "armv6-unknown-linux-gnueabihf");
         assert_eq!(linux_abi_llc_args("riscv64-unknown-linux-gnu"), vec!["-mattr=+m,+a,+f,+d,+c", "-target-abi=lp64d"]);

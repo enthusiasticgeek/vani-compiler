@@ -4249,27 +4249,30 @@ impl Parser {
         if !matches!(self.current().kind, TokenKind::Ident(_)) {
             return false;
         }
-        // Scan past a single `[ ... ]` (matching brackets) and check for `=`.
+        // Scan past one or more `[ ... ]` groups (matching brackets) and
+        // check for `=`; `g[i][j] = v` is a nested index assignment.
         let mut i = self.pos + 1;
         if !matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::LBracket)) {
             return false;
         }
-        let mut depth: i32 = 1;
-        i += 1;
-        while let Some(tok) = self.tokens.get(i) {
-            match tok.kind {
-                TokenKind::LBracket => depth += 1,
-                TokenKind::RBracket => {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                TokenKind::Eof => return false,
-                _ => {}
-            }
+        while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::LBracket)) {
+            let mut depth: i32 = 1;
             i += 1;
+            while let Some(tok) = self.tokens.get(i) {
+                match tok.kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
         }
         matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Equal))
     }
@@ -4278,19 +4281,65 @@ impl Parser {
         let name_token = self.expect_ident()?;
         let name_span = name_token.span;
         let name = ident_text(name_token);
-        self.expect_keyword("'['", |kind| matches!(kind, TokenKind::LBracket))?;
-        let index = self.parse_expr()?;
-        self.expect_keyword("']'", |kind| matches!(kind, TokenKind::RBracket))?;
+        let mut indexes: Vec<Expr> = Vec::new();
+        while matches!(self.current().kind, TokenKind::LBracket) {
+            self.bump();
+            indexes.push(self.parse_expr()?);
+            self.expect_keyword("']'", |kind| matches!(kind, TokenKind::RBracket))?;
+        }
         self.expect_keyword("'='", |kind| matches!(kind, TokenKind::Equal))?;
         let value = self.parse_expr()?;
         let semi = self.expect_keyword("';'", |kind| matches!(kind, TokenKind::Semicolon))?;
-        Ok(Stmt::IndexAssign {
-            name,
-            index,
+        let span = name_span.merge(semi.span);
+        if indexes.len() == 1 {
+            return Ok(Stmt::IndexAssign {
+                name,
+                index: indexes.pop().unwrap(),
+                field_path: Vec::new(),
+                value,
+                span,
+            });
+        }
+        // 2026-12-31: `g[i][j] = v` (any depth). Evaluate v and every index
+        // first, then write through a chain of `mut ref`s inside a block, so
+        // the borrows end with the statement:
+        //   { let __v = v; let __i0 = i; let __i1 = j;
+        //     let __r0 = mut ref g[__i0]; __r0[__i1] = __v; }
+        let n = name_span.start;
+        let var = |s: &str| Expr { kind: ExprKind::Var(s.to_string()), span };
+        let vn = format!("__intent_nv_{}", n);
+        let mut stmts = vec![Stmt::Let { name: vn.clone(), annotation: None, expr: value, span }];
+        let inames: Vec<String> = (0..indexes.len()).map(|k| format!("__intent_ni_{}_{}", n, k)).collect();
+        for (k, ix) in indexes.into_iter().enumerate() {
+            stmts.push(Stmt::Let { name: inames[k].clone(), annotation: None, expr: ix, span });
+        }
+        let mut base = name;
+        for k in 0..inames.len() - 1 {
+            let rn = format!("__intent_nr_{}_{}", n, k);
+            stmts.push(Stmt::Let {
+                name: rn.clone(),
+                annotation: None,
+                expr: Expr {
+                    kind: ExprKind::RefMut {
+                        inner: Box::new(Expr {
+                            kind: ExprKind::Index { array: Box::new(var(&base)), index: Box::new(var(&inames[k])) },
+                            span,
+                        }),
+                    },
+                    span,
+                },
+                span,
+            });
+            base = rn;
+        }
+        stmts.push(Stmt::IndexAssign {
+            name: base,
+            index: var(inames.last().unwrap()),
             field_path: Vec::new(),
-            value,
-            span: name_span.merge(semi.span),
-        })
+            value: var(&vn),
+            span,
+        });
+        Ok(Stmt::If { cond: Expr { kind: ExprKind::Bool(true), span: Span { start: span.start, end: span.start } }, then_body: stmts, else_body: Vec::new(), span })
     }
 
     /// Parse `<ident>[<index>].<field>(.<field>)* = <expr>;`
@@ -4361,7 +4410,15 @@ impl Parser {
         let start = self.expect_keyword("'match'", |k| matches!(k, TokenKind::Match))?.span;
         let scrutinee = self.parse_expr()?;
         self.expect_keyword("'{'", |k| matches!(k, TokenKind::LBrace))?;
-        let tmp = format!("__intent_ms_{}", MS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        // 2026-12-31: a plain variable is matched directly. Copying it into
+        // a temporary made a second owner of a value that may only be a
+        // view (`for m in ref ms { match m { .. } }`), freeing the payload
+        // twice.
+        let direct_var = if let ExprKind::Var(v) = &scrutinee.kind { Some(v.clone()) } else { None };
+        let tmp = match &direct_var {
+            Some(v) => v.clone(),
+            None => format!("__intent_ms_{}", MS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+        };
         let tmp_var = |span: Span| Expr { kind: ExprKind::Var(tmp.clone()), span };
         // (pattern-or-literal, body)
         enum ArmPat { Pat(Pattern, Span), Lit(Expr), Wild }
@@ -4394,6 +4451,31 @@ impl Parser {
         let span = start.merge(end);
         // Build the chain from the last arm backwards.
         let mut else_body: Vec<Stmt> = Vec::new();
+        // 2026-12-31: with no `_` arm, end the chain in a marker listing the
+        // variants the arms cover. The checker treats it as unreachable (the
+        // match terminates when every arm does) if they cover the enum, and
+        // as a no-op otherwise -- so `match d { A then { return 1; } B then
+        // { return 2; } }` satisfies "must return".
+        let has_wild = arms.iter().any(|(p, _)| matches!(p, ArmPat::Wild));
+        let all_variants = !arms.is_empty() && arms.iter().all(|(p, _)| matches!(p,
+            ArmPat::Pat(Pattern::Variant { .. } | Pattern::VariantWithBinding { .. }, _)));
+        if !has_wild && all_variants {
+            let mut margs = vec![tmp_var(span)];
+            for (p, _) in &arms {
+                if let ArmPat::Pat(Pattern::Variant { variant, .. } | Pattern::VariantWithBinding { variant, .. }, _) = p {
+                    margs.push(Expr { kind: ExprKind::Str(variant.clone()), span });
+                }
+            }
+            else_body = vec![Stmt::Let {
+                name: "_".to_string(),
+                annotation: None,
+                expr: Expr {
+                    kind: ExprKind::Call { name: "__intent_match_end".to_string(), name_span: span, args: margs },
+                    span,
+                },
+                span,
+            }];
+        }
         for (pat, body) in arms.into_iter().rev() {
             else_body = match pat {
                 ArmPat::Wild => body,
@@ -4416,11 +4498,16 @@ impl Parser {
                 }],
             };
         }
-        let mut out = vec![Stmt::Let { name: tmp.clone(), annotation: None, expr: scrutinee, span }];
+        let mut out = if direct_var.is_some() {
+            Vec::new()
+        } else {
+            vec![Stmt::Let { name: tmp.clone(), annotation: None, expr: scrutinee, span }]
+        };
         out.extend(else_body);
-        // A bare block keeps the temporary scoped to the statement.
+        // A bare block keeps the temporary scoped to the statement. (The
+        // zero-width span marks it as a wrapper for termination analysis.)
         Ok(Stmt::If {
-            cond: Expr { kind: ExprKind::Bool(true), span },
+            cond: Expr { kind: ExprKind::Bool(true), span: Span { start: span.start, end: span.start } },
             then_body: out,
             else_body: Vec::new(),
             span,

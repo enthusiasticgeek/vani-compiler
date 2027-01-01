@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+### Added (2026-12-31)
+
+- `saturating_add`, `saturating_sub`, `saturating_mul` for every integer
+  width (`i8`..`u64`): the result is clamped to the type's range instead of
+  trapping.
+- Nested index assignment `g[i][j] = v` (any depth) on arrays of arrays and
+  `Vec<Vec<T>>`; reading `v[i][j]` from a `Vec<Vec<T>>` (or `t.0[i]`) when the
+  chain starts at a variable.
+- `mut ref a[i]` on a fixed array (owned or through a `mut ref`).
+- A statement `match` whose arms cover every variant of the enum counts as
+  returning when every arm returns (no `_` arm or trailing `return` needed);
+  if no arm matches at run time it traps.
+
+### Changed (2026-12-31)
+
+- A folded shift or bitwise literal (`1 << 4`, `15 << 4`, `0xF0 | 0x0F`)
+  takes the type of the value it is combined with, like a single literal:
+  `status_u32 | (3 << 4)` was rejected ("got i64"). Arithmetic folds
+  (`x_u32 * (1000 * 1000)`) still stay `i64`.
+- `~` on a literal takes the target width: `let m: u32 = ~(15 << 4);` is
+  `0xFFFFFF0F` (was rejected as -241).
+
+### Fixed (2026-12-31)
+
+- `if let` / statement `match` through a `ref` to an enum dropped the
+  borrowed payload (a use-after-free or double free); with a named-variable
+  scrutinee, an early `return` inside an arm freed the payload twice.
+- A multi-field variant holding a `Box<Self>` (`Node(i64, Box<List>)`):
+  the field binds as `ref List` (the C spelling did not match), and dropping
+  frees the whole chain on both backends (it leaked every node after the
+  first).
+- An interface method using a generic type (`fn next(..) -> Option<i64>`)
+  was rejected against an identical impl, a default method using one failed
+  with "unknown type 'Option'", and an instantiation named only in an impl or
+  interface signature was never created.
+- C: a local `[[T; M]; N]` (and such a struct field) failed to compile, and
+  reassigning one or initialising it from a nested literal emitted invalid C.
+- C: `mut ref v[i]` was not bounds-checked.
+- LLVM: reading `v[i][j]` from a `Vec<Vec<T>>` freed the row (double free).
+
 ### Fixed (2026-12-28)
 
 - A generic call infers `T` from a struct-literal argument
