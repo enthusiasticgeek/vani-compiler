@@ -248,11 +248,30 @@ fn bitnot_and_shift_literals() {
 "#, "240 240 240 4294967055\n");
 }
 
+// clone() deep-copies enums with mixed, Vec, Box and recursive payloads
+// (it used to be rejected; before that it was shallow).
 #[test]
-fn clone_of_mixed_enum_vec_rejected() {
-    rejects("clone_of_mixed_enum_vec_rejected", r#"enum M { S(OwnedStr), N(i64) }
-fn main() -> i64 { let v: Vec<M> = vec(M.N(1)); let c = clone(v); return 0; }
-"#, "clone() cannot copy");
+fn clone_deep_copies_every_enum_shape() {
+    run_both("clone_deep_enums", r#"
+enum M { S(OwnedStr), N(i64), V(Vec<i64>), P(i64, OwnedStr) }
+enum L { End, Node(i64, Box<L>) }
+fn show(m: ref M) -> i64 { match m { M.S(s) then { return len(s) as i64; } M.N(n) then { return n; } M.V(v) then { return vec_sum(ref v); } M.P(a, t) then { return a + (len(t) as i64); } } }
+fn sum(l: ref L) -> i64 { match l { L.End then { return 0; } L.Node(v, rest) then { return v + sum(rest); } } }
+fn main() -> i64 {
+  let a: Vec<M> = vec(M.S("abc" + ""), M.N(4), M.V(vec(1, 2, 3)), M.P(10, "xy" + ""));
+  let b = clone(a);
+  a[0] = M.N(100);
+  clear(mut ref a);
+  let t: i64 = 0;
+  for m in ref b { t = t + show(ref m); }
+  print t, len(a), len(b);
+  let ls: Vec<L> = vec(L.Node(1, box(L.Node(2, box(L.End)))), L.End);
+  let ls2 = clone(ls);
+  ls[0] = L.End;
+  print sum(ref ls2[0]), sum(ref ls[0]);
+  return 0;
+}
+"#, "25 0 4\n3 0\n");
 }
 
 #[test]
@@ -271,4 +290,100 @@ fn main() -> i64 {
   return 0;
 }
 "#, "non-Copy by value");
+}
+
+
+fn big_o(tag: &str, src: &str) -> String {
+    let path = std::env::temp_dir().join(format!("vani-bo-{}-{}.vani", tag, std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_intentc")).arg("check").arg("--big-o=force").arg(&path).output().expect("check");
+    let _ = std::fs::remove_file(&path);
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+// Big-O analyser sweep (2026-12-31): calls inside print / conditions /
+// loop bounds / tasks count; callers of recursive fns are recursive (was
+// O(n^99)); dyn and function-pointer calls are unknown; halving and
+// doubling loops are O(log n).
+#[test]
+fn big_o_sweep_shapes() {
+    let r = big_o("b08_recursive_caller", r#"fn f(n: i64) -> i64 { if n < 2 { return n; } return f(n - 1) + f(n - 2); }
+fn main() -> i64 { print f(10); return 0; }
+"#);
+    assert!(r.contains("fn main: O(recursive)"), "b08_recursive_caller: {r}");
+    let r = big_o("b09_recursive_in_loop", r#"fn f(n: i64) -> i64 { if n < 2 { return n; } return f(n - 1); }
+fn main() -> i64 { let t: i64 = 0; for i from 0 to 10 { t = t + f(i); } print t; return 0; }
+"#);
+    assert!(r.contains("fn main: O(recursive)"), "b09_recursive_in_loop: {r}");
+    let r = big_o("b16_mutual_rec", r#"fn ev(n: i64) -> bool { if n == 0 { return true; } return od(n - 1); }
+fn od(n: i64) -> bool { if n == 0 { return false; } return ev(n - 1); }
+fn main() -> i64 { print ev(10); return 0; }
+"#);
+    assert!(r.contains("fn main: O(recursive)"), "b16_mutual_rec: {r}");
+    let r = big_o("b19_dyn_loop", r#"interface W { fn work(self: ref Self) -> i64; }
+struct A { n: i64 }
+implement W for A { fn work(self: ref A) -> i64 { let t: i64 = 0; for i from 0 to self.n { t = t + i; } return t; } }
+fn main() -> i64 { let v: Vec<dyn W> = vec(A { n: 3 }); let t: i64 = 0; for x in ref v { t = t + x.work(); } print t; return 0; }
+"#);
+    assert!(r.contains("fn main: O(?)"), "b19_dyn_loop: {r}");
+    let r = big_o("b21_quad_call_chain", r#"fn inner(n: i64) -> i64 { let t: i64 = 0; for i from 0 to n { t = t + i; } return t; }
+fn mid(n: i64) -> i64 { let t: i64 = 0; for i from 0 to n { t = t + inner(n); } return t; }
+fn main() -> i64 { print mid(5); return 0; }
+"#);
+    assert!(r.contains("fn main: O(n²)"), "b21_quad_call_chain: {r}");
+    let r = big_o("b23_fnptr_loop", r#"fn g(n: i64) -> i64 { let t: i64 = 0; for i from 0 to n { t = t + i; } return t; }
+fn main() -> i64 { let f: fn(i64) -> i64 = g; let t: i64 = 0; for i from 0 to 10 { t = t + f(i); } print t; return 0; }
+"#);
+    assert!(r.contains("fn main: O(?)"), "b23_fnptr_loop: {r}");
+    let r = big_o("b25_task", r#"fn work(n: i64) -> i64 { let t: i64 = 0; for i from 0 to n { t = t + i; } return t; }
+fn main() -> i64 { let a: Task<i64> = task work(10); print join a; return 0; }
+"#);
+    assert!(r.contains("fn main: O(n)"), "b25_task: {r}");
+    let r = big_o("b05_while_halving", r#"fn main() -> i64 { let n: i64 = 1024; let c: i64 = 0; while n > 1 { n = n / 2; c = c + 1; } print c; return 0; }
+"#);
+    assert!(r.contains("fn main: O(log n)"), "b05_while_halving: {r}");
+    let r = big_o("b28_doubling", r#"fn f(n: i64) -> i64 { let i: i64 = 1; let c: i64 = 0; while i < n { i = i * 2; c = c + 1; } return c; }
+fn main() -> i64 { print f(100); return 0; }
+"#);
+    assert!(r.contains("fn f: O(log n)"), "b28_doubling: {r}");
+    let r = big_o("b29_halving_nested_bad", r#"fn f(n: i64) -> i64 { let i: i64 = n; let c: i64 = 0; while i > 1 { i = i / 2; if c < 3 { i = i + 1; } c = c + 1; } return c; }
+fn main() -> i64 { print f(100); return 0; }
+"#);
+    assert!(r.contains("fn f: O(n)"), "b29_halving_nested_bad: {r}");
+    let r = big_o("b30_log_in_loop", r#"fn f(n: i64) -> i64 { let t: i64 = 0; for k from 0 to n { let i: i64 = n; while i > 1 { i = i >> 1; t = t + 1; } } return t; }
+fn main() -> i64 { print f(64); return 0; }
+"#);
+    assert!(r.contains("fn f: O(n log n)"), "b30_log_in_loop: {r}");
+    let r = big_o("b33_recursion_in_print", r#"fn f(n: i64) -> i64 { if n < 1 { return 0; } print f(n - 1); return n; }
+fn main() -> i64 { print f(3); return 0; }
+"#);
+    assert!(r.contains("fn f: O(recursive)"), "b33_recursion_in_print: {r}");
+    let r = big_o("b34_loop_in_cond", r#"fn big(n: i64) -> i64 { let t: i64 = 0; for i from 0 to n { t = t + i; } return t; }
+fn main() -> i64 { let n: i64 = 3; if big(n) > 2 { print 1; } return 0; }
+"#);
+    assert!(r.contains("fn main: O(n)"), "b34_loop_in_cond: {r}");
+    let r = big_o("b35_while_cond_call", r#"fn big(n: i64) -> i64 { let t: i64 = 0; for i from 0 to n { t = t + i; } return t; }
+fn f(n: i64) -> i64 { let k: i64 = 0; while big(k) < n { k = k + 1; } return k; }
+fn main() -> i64 { print f(10); return 0; }
+"#);
+    assert!(r.contains("fn f: O(n²)"), "b35_while_cond_call: {r}");
+}
+
+// `ref v[i]`: a shared borrow of a Vec / array element.
+#[test]
+fn ref_of_indexed_element() {
+    run_both("ref_index", r#"struct P { x: i64, s: OwnedStr }
+fn sum(v: ref Vec<i64>) -> i64 { return vec_sum(v); }
+fn px(p: ref P) -> i64 { return p.x + (len(p.s) as i64); }
+fn first(a: ref [i64; 3]) -> i64 { return a[0]; }
+fn main() -> i64 {
+  let rows: Vec<Vec<i64>> = vec(vec(1, 2), vec(3, 4, 5));
+  print sum(ref rows[1]);
+  let ps: Vec<P> = vec(P { x: 1, s: "ab" + "" }, P { x: 7, s: "xyz" + "" });
+  print px(ref ps[1]);
+  let g: [[i64; 3]; 2] = [[1, 2, 3], [4, 5, 6]];
+  print first(ref g[1]);
+  return 0;
+}
+"#, "12\n10\n4\n");
 }

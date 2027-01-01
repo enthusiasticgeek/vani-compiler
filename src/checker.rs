@@ -23924,6 +23924,11 @@ fn check_expr_inner(
             check_index(array, index, env, signatures, expr.span, diagnostics)
         }
         ExprKind::Len { array } => check_len(array, env, signatures, expr.span, diagnostics),
+        // 2026-12-31: `ref v[i]` -- a shared borrow of one element of a Vec
+        // or array (only `mut ref v[i]` existed).
+        ExprKind::Ref { inner } if matches!(&inner.kind, ExprKind::Index { array, .. } if matches!(array.kind, ExprKind::Var(_))) => {
+            check_ref_index(inner, env, signatures, expr.span, diagnostics)
+        }
         ExprKind::Ref { inner } => check_ref(inner, env, expr.span, diagnostics),
         ExprKind::RefMut { inner } => check_ref_mut(inner, env, signatures, expr.span, diagnostics),
         ExprKind::Tuple(elements) => {
@@ -25982,6 +25987,50 @@ fn check_ref_mut(
         span,
     )
     .with_binding_decl_span(decl_span)
+}
+
+/// `ref v[i]`: a read-only pointer to one element (same lowering as
+/// `mut ref v[i]`, which is bounds-checked on both backends).
+fn check_ref_index(
+    inner: &Expr,
+    env: &mut Env,
+    signatures: &HashMap<String, Signature>,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
+    let ExprKind::Index { array, index, .. } = &inner.kind else { unreachable!() };
+    let ExprKind::Var(name) = &array.kind else { unreachable!() };
+    let Some(info) = env.lookup(name).cloned() else {
+        diagnostics.push(Diagnostic::new(array.span, format!("unknown variable '{}'", name)));
+        return CheckedExpr::fallback_integer(span);
+    };
+    let element_ty = match info.ty.deref() {
+        Type::Vec(e) => (**e).clone(),
+        Type::Array { element, .. } => (**element).clone(),
+        other => {
+            diagnostics.push(Diagnostic::new(
+                array.span,
+                format!("`ref {}[…]` requires '{}' to be a Vec or an array; got {}", name, name, other),
+            ));
+            return CheckedExpr::fallback_integer(span);
+        }
+    };
+    if info.moved.is_some() {
+        diagnostics.push(Diagnostic::new(array.span, format!("cannot borrow an element of '{}' after it was moved", name)));
+    }
+    let idx = check_expr(index, env, signatures, diagnostics);
+    let idx = coerce_checked(idx, &Type::I64, index.span, "index", diagnostics);
+    CheckedExpr::new(
+        TypedExprKind::RefMutIndex {
+            vec: name.clone(),
+            index: Box::new(idx.expr),
+            element_ty: element_ty.clone(),
+            vec_ty: info.ty.clone(),
+        },
+        Type::Ref(Box::new(element_ty)),
+        None,
+        span,
+    )
 }
 
 fn check_ref(
@@ -40351,33 +40400,6 @@ fn check_clone_builtin(
             return CheckedExpr::fallback(Type::Vec(Box::new(Type::I64)), span);
         }
     };
-
-    // 2026-12-31: elements that are enums with a heap payload other than a
-    // single OwnedStr (a Vec, a Box, or several payload types) cannot be
-    // deep-copied yet; the copy used to be shallow (a double free) or did not
-    // compile. Reject it here instead.
-    fn unclonable_enum(t: &Type, env: &Env) -> Option<String> {
-        match t {
-            Type::Vec(i) => unclonable_enum(i, env),
-            Type::Enum(n) => {
-                let info = env.lookup_enum(n)?;
-                let heap: Vec<&Type> = info.payload_types.iter().flatten().filter(|p| !p.is_copy()).collect();
-                let all: Vec<&Type> = info.payload_types.iter().flatten().collect();
-                let simple = heap.is_empty() || (all.iter().all(|p| **p == Type::OwnedStr));
-                if simple { None } else { Some(n.clone()) }
-            }
-            _ => None,
-        }
-    }
-    if let Some(en) = unclonable_enum(xs.ty().deref(), env) {
-        diagnostics.push(Diagnostic::new(
-            args[0].span,
-            format!(
-                "clone() cannot copy elements of enum '{}' yet: it has a variant holding a Vec, a Box or several payload types. Build the copy with a loop that reconstructs each element.",
-                en
-            ),
-        ));
-    }
 
     // clone deliberately does NOT consume its argument.
 

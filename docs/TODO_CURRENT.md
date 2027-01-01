@@ -59,6 +59,15 @@ Last updated: 2026-07-31
 
 ## Language gaps found in the 2026-12-27 audit
 
+- [ ] (2026-12-31 big-O sweep) A non-capturing `fn(x: i64) -> i64 { .. }` literal
+  passed where a `Closure(i64) -> i64` is expected is rejected ("got fn(i64)");
+  only a capturing lambda becomes a closure. Needs an empty-environment
+  closure when the target type is a Closure (lambda lifting decides by captures
+  alone, before types are known).
+- [ ] (2026-12-31 big-O sweep) An `if` expression whose branches contain
+  statements (`let x = if c { let t = ..; for .. { } t } else { 0 };`) does not
+  parse; only expression-valued branches do.
+
 - [x] `try` / `?` on `Result<T, E>` (done 2026-12-27).
 - [x] Recursive enums through `Box` (done 2026-12-27).
 - [x] Multi-field enum variants with owned fields (done 2026-12-27; field

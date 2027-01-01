@@ -27999,6 +27999,143 @@ fn register_enum_box_drop(en: &str) {
 }
 
 thread_local! {
+    /// 2026-12-31: enums deep-copied through `@__enum_clone_<m>`.
+    static LLVM_ENUM_CLONES: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        std::cell::RefCell::new(std::collections::BTreeSet::new());
+}
+
+fn llvm_enum_has_heap_payload(en: &str) -> bool {
+    LLVM_ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| {
+        r.borrow().get(en).map_or(false, |v| v.iter().any(|(_, p)| p.as_ref().map_or(false, |t| !t.is_copy())))
+    })
+}
+
+/// Emit IR computing a deep copy of the value `v` of type `ty`; returns
+/// the result operand. Temporaries are `%dc<N>`; a nested enum goes
+/// through a generated `@__enum_clone_<m>` helper (so recursive types
+/// do not expand forever).
+fn llvm_deep_clone(v: &str, ty: &Type, c: &mut usize, out: &mut String) -> String {
+    let mut fresh = |c: &mut usize| { let n = format!("%dc{}", *c); *c += 1; n };
+    // A `dyn` element of a Vec owns its heap copy (is_copy() says Copy
+    // because the fat pointer itself is plain data).
+    if let Type::Object(iface) = ty {
+        let r = fresh(c);
+        out.push_str(&format!("  {} = call %intent_dyn_{i} @intent_dyn_clone_{i}(%intent_dyn_{i} {})\n", r, v, i = iface));
+        return r;
+    }
+    if ty.is_copy() {
+        return v.to_string();
+    }
+    match ty {
+        Type::OwnedStr => {
+            let e = fresh(c);
+            let r = fresh(c);
+            out.push_str(&format!("  {} = getelementptr [1 x i8], [1 x i8]* @.empty_str_clone, i64 0, i64 0\n", e));
+            out.push_str(&format!("  {} = call i8* @intent_str_concat(i8* {}, i32 0, i8* {}, i32 0)\n", r, v, e));
+            r
+        }
+        Type::Vec(el) => {
+            let st = vec_struct_name(el);
+            let r = fresh(c);
+            out.push_str(&format!("  {} = call {st} @intent_vec_{}__clone({st} {})\n", r, vec_struct_tag(el), v, st = st));
+            r
+        }
+        Type::Struct(n) => {
+            let fields = LLVM_STRUCT_FIELDS_REGISTRY.with(|r| r.borrow().get(n).cloned()).unwrap_or_default();
+            let st = format!("%Struct_{}", llvm_mangle_ident(n));
+            let mut acc = v.to_string();
+            for (i, (_, fty)) in fields.iter().enumerate() {
+                if fty.is_copy() {
+                    continue;
+                }
+                let f = fresh(c);
+                out.push_str(&format!("  {} = extractvalue {} {}, {}\n", f, st, v, i));
+                let cf = llvm_deep_clone(&f, fty, c, out);
+                let na = fresh(c);
+                out.push_str(&format!("  {} = insertvalue {} {}, {} {}, {}\n", na, st, acc, llvm_type_string(fty), cf, i));
+                acc = na;
+            }
+            acc
+        }
+        Type::Enum(n) if llvm_enum_has_heap_payload(n) => {
+            LLVM_ENUM_CLONES.with(|r| r.borrow_mut().insert(n.clone()));
+            let m = llvm_mangle_ident(n);
+            let r = fresh(c);
+            out.push_str(&format!("  {} = call %Enum_{m} @__enum_clone_{m}(%Enum_{m} {})\n", r, v, m = m));
+            r
+        }
+        Type::Box(inner) => match &**inner {
+            Type::Object(iface) => {
+                let r = fresh(c);
+                out.push_str(&format!("  {} = call %intent_dyn_{i} @intent_dyn_clone_{i}(%intent_dyn_{i} {})\n", r, v, i = iface));
+                r
+            }
+            _ => {
+                let it = llvm_type_string(inner);
+                let old = fresh(c);
+                out.push_str(&format!("  {} = load {it}, {it}* {}\n", old, v, it = it));
+                let cv = llvm_deep_clone(&old, inner, c, out);
+                let raw = fresh(c);
+                out.push_str(&format!("  {} = call i8* @malloc(i64 ptrtoint ({it}* getelementptr ({it}, {it}* null, i32 1) to i64))\n", raw, it = it));
+                let p = fresh(c);
+                out.push_str(&format!("  {} = bitcast i8* {} to {}*\n", p, raw, it));
+                out.push_str(&format!("  store {it} {}, {it}* {}\n", cv, p, it = it));
+                p
+            }
+        },
+        _ => v.to_string(),
+    }
+}
+
+fn emit_enum_clone_fns(out: &mut String) {
+    let mut done: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        let pending: Vec<String> = LLVM_ENUM_CLONES.with(|r| r.borrow().iter().filter(|e| !done.contains(*e)).cloned().collect());
+        if pending.is_empty() {
+            break;
+        }
+        for en in pending {
+            done.insert(en.clone());
+            let m = llvm_mangle_ident(&en);
+            let variants = LLVM_ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(&en).cloned()).unwrap_or_default();
+            let e = format!("%Enum_{}", m);
+            let payloads: Vec<&Type> = variants.iter().filter_map(|(_, p)| p.as_ref()).collect();
+            let mixed = payloads.len() >= 2 && payloads[1..].iter().any(|t| *t != payloads[0]);
+            let field_ty = if mixed {
+                format!("[{} x i8]", llvm_enum_payload_buffer_size_by_name(&en))
+            } else {
+                payloads.first().map(|t| llvm_type_string(t)).unwrap_or_else(|| "i64".to_string())
+            };
+            let mut f = format!(
+                "define internal {e} @__enum_clone_{m}({e} %s) {{\nentry:\n  %slot = alloca {e}\n  store {e} %s, {e}* %slot\n  %tag = extractvalue {e} %s, 0\n  %pp = getelementptr {e}, {e}* %slot, i32 0, i32 1\n  switch i32 %tag, label %end [",
+                e = e, m = m
+            );
+            let mut bodies = String::new();
+            let mut c: usize = 0;
+            for (tag, (_v, p)) in variants.iter().enumerate() {
+                let Some(p) = p else { continue };
+                if p.is_copy() {
+                    continue;
+                }
+                f.push_str(&format!(" i32 {t}, label %v{t}", t = tag));
+                let pt = llvm_type_string(p);
+                bodies.push_str(&format!("v{t}:\n", t = tag));
+                let tp = format!("%tp{}", tag);
+                bodies.push_str(&format!("  {} = bitcast {}* %pp to {}*\n", tp, field_ty, pt));
+                let old = format!("%old{}", tag);
+                bodies.push_str(&format!("  {} = load {pt}, {pt}* {}\n", old, tp, pt = pt));
+                let cv = llvm_deep_clone(&old, p, &mut c, &mut bodies);
+                bodies.push_str(&format!("  store {pt} {}, {pt}* {}\n  br label %end\n", cv, tp, pt = pt));
+            }
+            f.push_str(" ]\n");
+            f.push_str(&bodies);
+            f.push_str(&format!("end:\n  %r = load {e}, {e}* %slot\n  ret {e} %r\n}}\n", e = e));
+            out.push_str(&f);
+        }
+    }
+}
+
+thread_local! {
     /// 2026-12-31: enums whose values are dropped through
     /// `@__enum_value_drop_<m>(%Enum_<m>*)` (Vec<Enum> element drops).
     static LLVM_ENUM_VALUE_DROPS: std::cell::RefCell<std::collections::BTreeSet<String>> =
@@ -28048,6 +28185,7 @@ fn emit_enum_value_drop_fns(out: &mut String) {
 }
 
 pub(crate) fn with_ck_helpers(mut out: String) -> String {
+    emit_enum_clone_fns(&mut out);
     emit_enum_value_drop_fns(&mut out);
     let drops = LLVM_ENUM_BOX_DROPS.with(|r| std::mem::take(&mut *r.borrow_mut()));
     for (m, spec) in drops {
@@ -47662,13 +47800,7 @@ fn emit_vec_helpers_inner(element: &Type, out: &mut String) {
         // predecessor matches the actual last block.
         // (must match the clone arm below: only an enum whose payloads are
         // all OwnedStr gets the branching clone; mixed ones trap)
-        let enum_payloaded = matches!(element, Type::Enum(name)
-            if LLVM_ENUM_PAYLOAD_REGISTRY.with(|r| r.borrow().contains_key(name))
-                && matches!(
-                    LLVM_ENUM_PAYLOAD_REGISTRY.with(|r| r.borrow().get(name).cloned()),
-                    Some(Type::OwnedStr)
-                )
-                && LLVM_ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(name).map_or(true, |v| v.iter().filter_map(|(_, p)| p.as_ref()).all(|p| *p == Type::OwnedStr))));
+        let enum_payloaded = false;
         let back_pred = if enum_payloaded { "%cln_join" } else { "%cln_body" };
         out.push_str("  br label %cln_check\n");
         out.push_str("cln_check:\n");
@@ -47687,201 +47819,11 @@ fn emit_vec_helpers_inner(element: &Type, out: &mut String) {
             "  %src_v = load {}, {}* %src_p\n",
             elt_ty, elt_ty
         ));
-        let cloned_value: String = match element {
-            Type::Object(iface) => {
-                out.push_str(&format!(
-                    "  %cloned = call {e} @intent_dyn_clone_{i}({e} %src_v)\n",
-                    e = elt_ty,
-                    i = iface
-                ));
-                "%cloned".to_string()
-            }
-            Type::Vec(inner) => {
-                let inner_clone =
-                    format!("@intent_vec_{}__clone", vec_struct_tag(inner));
-                out.push_str(&format!(
-                    "  %cloned = call {} {}({} %src_v)\n",
-                    elt_ty, inner_clone, elt_ty
-                ));
-                "%cloned".to_string()
-            }
-            Type::OwnedStr => {
-                // Closure #152: deep clone via
-                // intent_str_concat with empty literal.
-                out.push_str(
-                    "  %empty_p = getelementptr [1 x i8], [1 x i8]* @.empty_str_clone, i64 0, i64 0\n",
-                );
-                out.push_str(
-                    "  %cloned = call i8* @intent_str_concat(i8* %src_v, i32 0, i8* %empty_p, i32 0)\n",
-                );
-                "%cloned".to_string()
-            }
-            Type::Enum(name)
-                if LLVM_ENUM_PAYLOAD_REGISTRY
-                    .with(|r| r.borrow().contains_key(name)) =>
-            {
-                // Tag-switched payload clone for payloaded
-                // enums. Only OwnedStr payload supported in
-                // v1; other payload kinds fall through to a
-                // shallow copy.
-                let payload_ty = LLVM_ENUM_PAYLOAD_REGISTRY
-                    .with(|r| r.borrow().get(name).cloned());
-                // 2026-12-31: mixed / Vec / Box payloads have no deep copy yet
-                // (the checker rejects clone() on them); trap if reached
-                // instead of emitting IR that reads the payload as a string.
-                let variants = LLVM_ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(name).cloned()).unwrap_or_default();
-                let all: Vec<Type> = variants.iter().filter_map(|(_, p)| p.clone()).collect();
-                let deep_ok = all.iter().all(|p| p.is_copy()) || all.iter().all(|p| *p == Type::OwnedStr);
-                if !deep_ok {
-                    out.push_str("  call void @exit(i32 3)\n");
-                    "%src_v".to_string()
-                } else if matches!(payload_ty, Some(Type::OwnedStr)) {
-                    let payload_tags: Vec<u32> = LLVM_ENUM_PAYLOAD_TAGS_REGISTRY
-                        .with(|r| r.borrow().get(name).cloned().unwrap_or_default());
-                    out.push_str(&format!(
-                        "  %src_tag = extractvalue {} %src_v, 0\n",
-                        elt_ty
-                    ));
-                    out.push_str(&format!(
-                        "  %src_payload = extractvalue {} %src_v, 1\n",
-                        elt_ty
-                    ));
-                    let mut prev = "i1 false".to_string();
-                    for (idx, t) in payload_tags.iter().enumerate() {
-                        out.push_str(&format!(
-                            "  %tg{} = icmp eq i32 %src_tag, {}\n",
-                            idx, t
-                        ));
-                        out.push_str(&format!(
-                            "  %or{} = or {}, %tg{}\n",
-                            idx, prev, idx
-                        ));
-                        prev = format!("i1 %or{}", idx);
-                    }
-                    let cond = prev.trim_start_matches("i1 ").to_string();
-                    out.push_str(&format!(
-                        "  br i1 {}, label %cln_payloaded, label %cln_taggy\n",
-                        cond
-                    ));
-                    out.push_str("cln_payloaded:\n");
-                    out.push_str(
-                        "  %empty_p = getelementptr [1 x i8], [1 x i8]* @.empty_str_clone, i64 0, i64 0\n",
-                    );
-                    out.push_str(
-                        "  %payload_cloned = call i8* @intent_str_concat(i8* %src_payload, i32 0, i8* %empty_p, i32 0)\n",
-                    );
-                    out.push_str(&format!(
-                        "  %enum_p1 = insertvalue {} undef, i32 %src_tag, 0\n",
-                        elt_ty
-                    ));
-                    out.push_str(&format!(
-                        "  %enum_p2 = insertvalue {} %enum_p1, i8* %payload_cloned, 1\n",
-                        elt_ty
-                    ));
-                    out.push_str("  br label %cln_join\n");
-                    out.push_str("cln_taggy:\n");
-                    out.push_str("  br label %cln_join\n");
-                    out.push_str("cln_join:\n");
-                    out.push_str(&format!(
-                        "  %cloned = phi {} [ %enum_p2, %cln_payloaded ], [ %src_v, %cln_taggy ]\n",
-                        elt_ty
-                    ));
-                    "%cloned".to_string()
-                } else {
-                    // Shallow copy fallback for non-OwnedStr
-                    // enum payloads (Vec / Struct payloads
-                    // still pending).
-                    "%src_v".to_string()
-                }
-            }
-            Type::Struct(name) => {
-                // Closure #153 LLVM: deep-clone each owning
-                // field via the same shape as the OwnedStr
-                // arm. For v1 we support OwnedStr fields
-                // (the common case). Other heap field types
-                // fall through to a shallow copy and would
-                // need follow-up work.
-                let fields = LLVM_STRUCT_FIELDS_REGISTRY
-                    .with(|r| r.borrow().get(name).cloned())
-                    .unwrap_or_default();
-                let has_owning = fields.iter().any(|(_, ty)| !ty.is_copy());
-                if !has_owning {
-                    "%src_v".to_string()
-                } else {
-                    let s_ty = format!("%Struct_{}", llvm_mangle_ident(name));
-                    let mut acc = "undef".to_string();
-                    for (idx, (_, fty)) in fields.iter().enumerate() {
-                        let f_src = format!("%f_src_{}", idx);
-                        let f_lty = llvm_type_string(fty);
-                        out.push_str(&format!(
-                            "  {} = extractvalue {} %src_v, {}\n",
-                            f_src, s_ty, idx
-                        ));
-                        let f_cloned = match fty {
-                            Type::OwnedStr => {
-                                out.push_str(
-                                    "  %f_empty_p = getelementptr [1 x i8], [1 x i8]* @.empty_str_clone, i64 0, i64 0\n",
-                                );
-                                let cloned = format!("%f_cloned_{}", idx);
-                                out.push_str(&format!(
-                                    "  {} = call i8* @intent_str_concat(i8* {}, i32 0, i8* %f_empty_p, i32 0)\n",
-                                    cloned, f_src
-                                ));
-                                cloned
-                            }
-                            // BUG-37 (2026-07-29): this per-field
-                            // clone dispatch only special-cased
-                            // OwnedStr — any OTHER non-Copy field
-                            // (starting with the extremely common
-                            // `Vec<T>` field, e.g. `struct Node {
-                            // value: i64, children: Vec<i64> }`)
-                            // fell through to the `_` arm below,
-                            // which is a bare shallow copy of the
-                            // field's handle (extractvalue, no
-                            // clone call) — the cloned struct's
-                            // Vec field then ALIASES the same heap
-                            // buffer as the original still sitting
-                            // in the source Vec. Both eventually
-                            // free that buffer independently
-                            // (double-free / heap corruption) —
-                            // confirmed as a real, silent crash
-                            // (JIT process aborts with no output)
-                            // via `clone_at` on a `Vec<Node>` where
-                            // `Node` has a `Vec<i64>` field, the
-                            // canonical tree/graph-node shape
-                            // several tutorials use. The C backend
-                            // was never affected — it already calls
-                            // the field's own `__clone` helper
-                            // unconditionally, mirroring what the
-                            // OUTER `Type::Vec(inner)` arm a few
-                            // lines above this match already does
-                            // correctly for a bare `Vec<Vec<T>>`.
-                            // This mirrors that same fix into the
-                            // struct-field case.
-                            Type::Vec(inner) => {
-                                let inner_clone =
-                                    format!("@intent_vec_{}__clone", vec_struct_tag(inner));
-                                let cloned = format!("%f_cloned_{}", idx);
-                                out.push_str(&format!(
-                                    "  {} = call {} {}({} {})\n",
-                                    cloned, f_lty, inner_clone, f_lty, f_src
-                                ));
-                                cloned
-                            }
-                            _ => f_src.clone(),
-                        };
-                        let next = format!("%struct_acc_{}", idx);
-                        out.push_str(&format!(
-                            "  {} = insertvalue {} {}, {} {}, {}\n",
-                            next, s_ty, acc, f_lty, f_cloned, idx
-                        ));
-                        acc = next;
-                    }
-                    acc
-                }
-            }
-            _ => "%src_v".to_string(),
-        };
+        // 2026-12-31: one deep-clone emitter for every non-Copy element
+        // (the per-type arms copied some payloads and struct fields
+        // shallowly, a double free, and could not clone mixed enums).
+        let mut dc_counter: usize = 0;
+        let cloned_value: String = llvm_deep_clone("%src_v", element, &mut dc_counter, out);
         out.push_str(&format!(
             "  %dst_p = getelementptr {}, {}* %new_data, i64 %ci\n",
             elt_ty, elt_ty

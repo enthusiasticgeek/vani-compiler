@@ -1724,6 +1724,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
             "typedef struct { int64_t* data; size_t len; size_t capacity; } intent_region;\nstatic void intent_region_drop(intent_region* p);\n",
         );
     }
+    emit_enum_clone_fns(program, true, &mut body);
     for element in &element_types {
         // Skip Vec bundles already emitted in the pre-struct
         // pass for fields like `struct Bag { contents: Vec<i64> }`.
@@ -2127,6 +2128,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
     body.push_str(&prototypes);
     body.push('\n');
 
+    emit_enum_clone_fns(program, false, &mut body);
     emit_dyn_iface_vtables(&mut body, &used_dyn_ifaces);
 
     // Splice outlines between prototypes and function bodies.
@@ -13716,6 +13718,48 @@ pub(crate) fn c_element_drop_old(slot: &str, ty: &Type) -> String {
 /// values the original is returned (memcpy semantics are
 /// correct). For `Vec<U>` we route through the inner Vec's
 /// `__clone`. New for #7.
+/// Does enum `name` have a variant whose payload owns heap memory?
+fn enum_has_heap_payload(name: &str) -> bool {
+    ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| {
+        r.borrow().get(name).map_or(false, |v| v.iter().any(|(_, p)| p.as_ref().map_or(false, |t| !t.is_copy())))
+    })
+}
+
+/// Prototypes (`declare = true`) or definitions of `__enum_clone_<E>`
+/// for every enum with a heap payload: copy the value, then replace the
+/// active variant's payload with a deep copy.
+fn emit_enum_clone_fns(program: &TypedProgram, declare: bool, out: &mut String) {
+    for decl in &program.enums {
+        if !enum_has_heap_payload(&decl.name) {
+            continue;
+        }
+        let ec = enum_c_name(&decl.name);
+        if declare {
+            out.push_str(&format!("static INTENT_UNUSED {ec} __enum_clone_{ec}({ec} __s);\n", ec = ec));
+            continue;
+        }
+        let variants = ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(&decl.name).cloned()).unwrap_or_default();
+        let payloads: Vec<&Type> = variants.iter().filter_map(|(_, p)| p.as_ref()).collect();
+        let mixed = payloads.len() >= 2 && payloads[1..].iter().any(|t| *t != payloads[0]);
+        let mut cases = String::new();
+        for (tag, (vname, pty)) in variants.iter().enumerate() {
+            let Some(pty) = pty else { continue };
+            if pty.is_copy() {
+                continue;
+            }
+            let member = if mixed { format!("__c.u.{}", enum_variant_member(vname)) } else { "__c.payload".to_string() };
+            cases.push_str(&format!(
+                "\n    case {}: {} = {}; break;",
+                tag, member, c_element_deep_clone(&member, pty)
+            ));
+        }
+        out.push_str(&format!(
+            "static INTENT_UNUSED {ec} __enum_clone_{ec}({ec} __s) {{\n  {ec} __c = __s;\n  switch (__c.tag) {{{cases}\n    default: break;\n  }}\n  return __c;\n}}\n",
+            ec = ec, cases = cases
+        ));
+    }
+}
+
 pub(crate) fn c_element_deep_clone(slot: &str, ty: &Type) -> String {
     match ty {
         Type::Object(_) => format!("INTENT_DYN_CLONE({})", slot),
@@ -13763,61 +13807,28 @@ pub(crate) fn c_element_deep_clone(slot: &str, ty: &Type) -> String {
                 parts.join(", ")
             );
         }
-        // Enum with OwnedStr payload: tag-switched ternary
-        // — for payloaded tags, reconstruct the enum
-        // struct with a deep-cloned payload; otherwise
-        // keep the struct as-is.
+        // 2026-12-31: every enum with a heap payload has a generated
+        // `__enum_clone_<E>` (emit_enum_clone_fns): mixed payloads, Vec,
+        // Box (a fresh allocation), recursion through Box<Self>.
         Type::Enum(name) => {
-            let payload_ty = ENUM_PAYLOAD_REGISTRY
-                .with(|r| r.borrow().get(name).cloned());
-            let payload_tags: Vec<u32> = ENUM_PAYLOAD_TAGS_REGISTRY
-                .with(|r| r.borrow().get(name).cloned().unwrap_or_default());
-            // 2026-12-31: an enum whose payloads are not a single OwnedStr
-            // (mixed, Vec, Box) has no deep copy yet; the checker rejects
-            // clone() on it, so this helper body only has to compile.
-            let variants = ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(name).cloned()).unwrap_or_default();
-            let all: Vec<&Type> = variants.iter().filter_map(|(_, p)| p.as_ref()).collect();
-            let deep_ok = all.iter().all(|p| p.is_copy()) || all.iter().all(|p| **p == Type::OwnedStr);
-            if !deep_ok {
-                // Mixed payloads: copy, then deep-clone the active
-                // variant's payload. A Box payload has no deep copy yet.
-                let mut cases = String::new();
-                for (tag, (vname, pty)) in variants.iter().enumerate() {
-                    let Some(pty) = pty else { continue };
-                    if pty.is_copy() {
-                        continue;
-                    }
-                    let member = format!("__c.u.{}", enum_variant_member(vname));
-                    let body = if matches!(pty, Type::Box(_)) {
-                        format!("fprintf(stderr, \"clone: enum {n} variant {v} holds a Box\\n\"); fflush(stdout); exit(3);", n = name, v = vname)
-                    } else {
-                        format!("{m} = {c};", m = member, c = c_element_deep_clone(&member, pty))
-                    };
-                    cases.push_str(&format!(" case {}: {} break;", tag, body));
-                }
-                return format!(
-                    "({{ {et} __c = ({s}); switch (__c.tag) {{{cases} default: break; }} __c; }})",
-                    et = enum_c_name(name), s = slot, cases = cases
-                );
-            }
-            match (&payload_ty, payload_tags.is_empty()) {
-                (Some(Type::OwnedStr), false) => {
-                    let mut cond = String::from("0");
-                    for t in &payload_tags {
-                        cond = format!("({} || {}.tag == {})", cond, slot, t);
-                    }
-                    format!(
-                        "(({}) ? (({}){{ .tag = ({}).tag, .payload = intent_str_concat(({}).payload, 0, \"\", 0) }}) : ({}))",
-                        cond,
-                        enum_c_name(name),
-                        slot,
-                        slot,
-                        slot
-                    )
-                }
-                _ => slot.to_string(),
+            if enum_has_heap_payload(name) {
+                format!("__enum_clone_{}({})", enum_c_name(name), slot)
+            } else {
+                slot.to_string()
             }
         }
+        // A Box owns its value: allocate a new one holding a deep copy.
+        Type::Box(inner) => match &**inner {
+            Type::Object(_) => format!("INTENT_DYN_CLONE({})", slot),
+            _ => {
+                let ct = c_element_storage(inner);
+                format!(
+                    "({{ {ct}* __bb = ({ct}*)malloc(sizeof({ct}) ? sizeof({ct}) : 1); if (!__bb) intent_oom(); *__bb = {d}; __bb; }})",
+                    ct = ct,
+                    d = c_element_deep_clone(&format!("(*({}))", slot), inner)
+                )
+            }
+        },
         _ => slot.to_string(),
     }
 }

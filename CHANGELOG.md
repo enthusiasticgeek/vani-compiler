@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Added (2027-01-01)
+
+- `clone()` deep-copies every enum: mixed payloads, `Vec`, `Box` (a new
+  allocation) and recursive `Box<Self>` chains, on both backends (it was
+  rejected since 2026-12-31, and shallow before that).
+- `ref v[i]`: a shared, bounds-checked borrow of one element of a Vec or array.
+- `--big-o`: loops that halve or double their condition variable
+  (`n = n / 2`, `i = i * 2`, shifts) are O(log n).
+
+### Fixed (2027-01-01)
+
+- `--big-o` ignored calls inside `print`, `if`/`while` conditions, loop
+  bounds, index expressions, block expressions and spawned tasks; a caller
+  of a recursive function was reported as O(n^99); calls through `dyn`,
+  function pointers and closures counted as O(1) (now "unknown").
+- LLVM: cloning a `Vec<dyn Iface>` shared the elements (double free).
+
 ### Added (2026-12-31)
 
 - `saturating_add`, `saturating_sub`, `saturating_mul` for every integer

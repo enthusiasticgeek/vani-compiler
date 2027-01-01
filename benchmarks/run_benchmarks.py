@@ -309,23 +309,49 @@ def compile_rust(src: Path, out: Path, compilers: Dict) -> Tuple[bool, str]:
 # Timing
 # ---------------------------------------------------------------------------
 
-def time_run(exe: Path, runs: int) -> Tuple[float, str, bool]:
+# Energy (2026-12-31): Intel RAPL package counter, read before and after each
+# run. Needs read access to energy_uj (root-only by default; see
+# benchmarks/README.md, "Energy"). ENERGY maps (bench id, tag) -> median J.
+RAPL = Path("/sys/class/powercap/intel-rapl:0")
+MEASURE_ENERGY = False
+ENERGY: Dict[Tuple[str, str], float] = {}
+
+
+def _rapl_uj() -> int:
+    return int((RAPL / "energy_uj").read_text().strip())
+
+
+def _rapl_range() -> int:
+    return int((RAPL / "max_energy_range_uj").read_text().strip())
+
+
+def time_run(exe: Path, runs: int, energy_key: Optional[Tuple[str, str]] = None) -> Tuple[float, str, bool]:
     """Return (median_seconds, last_stdout, success)."""
     times = []
+    joules = []
     last_out = ""
     for _ in range(runs):
+        e0 = _rapl_uj() if MEASURE_ENERGY else 0
         t0 = time.perf_counter()
         try:
             r = subprocess.run(
                 [str(exe)], capture_output=True, text=True, timeout=600
             )
             t1 = time.perf_counter()
+            e1 = _rapl_uj() if MEASURE_ENERGY else 0
             if r.returncode != 0:
                 return 0.0, r.stderr.strip(), False
             times.append(t1 - t0)
+            if MEASURE_ENERGY:
+                d = e1 - e0
+                if d < 0:  # counter wrapped
+                    d += _rapl_range()
+                joules.append(d / 1e6)
             last_out = r.stdout.strip()
         except subprocess.TimeoutExpired:
             return 0.0, "timed out", False
+    if MEASURE_ENERGY and energy_key is not None and joules:
+        ENERGY[energy_key] = statistics.median(joules)
     return statistics.median(times), last_out, True
 
 
@@ -431,7 +457,7 @@ def run_benchmark(bench: Dict, bench_path: Path, compilers: Dict,
             continue
 
         # Time
-        med, out, run_ok = time_run(exe, runs)
+        med, out, run_ok = time_run(exe, runs, (bench["id"], tag))
 
         # Verify expected output
         expected = bench.get("expected")
@@ -444,6 +470,23 @@ def run_benchmark(bench: Dict, bench_path: Path, compilers: Dict,
         results.append(Result(tag, label, med, out, True, msg, run_ok))
 
     return results
+
+
+def energy_section(all_results: Dict[str, List["Result"]], benchmarks: List[Dict]) -> str:
+    """Median package energy per run (J) for each benchmark and language."""
+    tags = ["vani", "c", "cpp", "rs"]
+    lines = ["", "## Energy (package, Intel RAPL)", "",
+             "Median joules per run for the whole CPU package, idle power included.",
+             "Lower is better. Ratio is relative to C.", "",
+             "| Benchmark | vani | c | cpp | rs | vani / c |", "|---|---|---|---|---|---|"]
+    for b in benchmarks:
+        row = [ENERGY.get((b["id"], t)) for t in tags]
+        if all(v is None for v in row):
+            continue
+        cells = [f"{v:.3f} J" if v is not None else "—" for v in row]
+        ratio = f"{row[0] / row[1]:.2f}" if row[0] and row[1] else "—"
+        lines.append(f"| {b['name']} | " + " | ".join(cells) + f" | {ratio} |")
+    return "\n".join(lines) + "\n"
 
 
 def generate_report(all_results: Dict[str, List[Result]], benchmarks: List[Dict],
@@ -574,6 +617,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output", type=str,
                    default=str(BENCH_DIR / "results" / "RESULTS.md"),
                    help="output markdown file")
+    p.add_argument("--energy", action="store_true",
+                   help="also measure package energy (Intel RAPL; needs read access to energy_uj)")
     p.add_argument("--list",   action="store_true",
                    help="list benchmarks and exit")
     return p.parse_args()
@@ -593,6 +638,13 @@ def main() -> None:
         print(f"  {k:<8s}: {v or '(not found)'}")
     print()
 
+    if args.energy:
+        global MEASURE_ENERGY
+        try:
+            _rapl_uj()
+        except (OSError, ValueError) as exc:
+            sys.exit(f"--energy: cannot read {RAPL}/energy_uj ({exc}). See benchmarks/README.md, 'Energy'.")
+        MEASURE_ENERGY = True
     lang_filter = [l.strip() for l in args.langs.split(",")] if args.langs else None
     bench_filter = args.bench
 
@@ -622,6 +674,8 @@ def main() -> None:
             print()
 
     report = generate_report(all_results, benches, args.runs, compilers)
+    if ENERGY:
+        report += energy_section(all_results, benches)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)

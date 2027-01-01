@@ -174,6 +174,15 @@ fn analyze_function_with_callees(
         return BigO::Recursive;
     }
 
+    let mut fp = std::collections::HashSet::new();
+    for p in &func.params {
+        if matches!(p.ty, Type::FnPtr(..) | Type::Closure(..)) {
+            fp.insert(p.name.clone());
+        }
+    }
+    collect_fnptr_locals(&func.body, &mut fp);
+    FNPTR_LOCALS.with(|l| *l.borrow_mut() = fp);
+
     // Pass 2: walk the body collecting loop depth + builtin /
     // callee complexity contributions per level.
     let summary = walk_body_with_callees(&func.body, 0, callees);
@@ -196,6 +205,157 @@ struct Summary {
     has_n_at_top: bool,
     has_sort_inside_loop: bool,
     has_logn_inside_loop: bool,
+    /// 2026-12-31: calls a recursive (or unknown-bound) function. The
+    /// caller's bound is then also recursive; this used to be a "+99
+    /// depth" sentinel that no later pass turned back, so `main` calling
+    /// `fib` was reported as O(n^99).
+    calls_recursive: bool,
+    /// 2026-12-31: calls something whose cost is not known statically (a
+    /// `dyn` method, a function pointer or closure variable).
+    calls_unknown: Option<String>,
+}
+
+/// Every expression a statement evaluates directly (not those inside its
+/// child bodies). The walkers used to list only some statement kinds, so
+/// a call inside `print`, a condition or a loop bound was never counted.
+/// Variables read by `cond` whose only updates in `body` (top level) scale
+/// them by a constant factor >= 2 (`/`, `*`, `>>`, `<<`).
+fn halving_or_doubling_loop(cond: &TypedExpr, body: &[TypedStmt]) -> bool {
+    use crate::ast::BinaryOp;
+    fn vars(e: &TypedExpr, out: &mut Vec<String>) {
+        match &e.kind {
+            TypedExprKind::Var(n) => out.push(n.clone()),
+            TypedExprKind::Binary { left, right, .. } => { vars(left, out); vars(right, out); }
+            TypedExprKind::Unary { expr, .. } | TypedExprKind::Cast { expr, .. } => vars(expr, out),
+            _ => {}
+        }
+    }
+    let mut cv = Vec::new();
+    vars(cond, &mut cv);
+    let scales = |name: &str, e: &TypedExpr| -> bool {
+        let TypedExprKind::Binary { op, left, right, .. } = &e.kind else { return false };
+        let same = matches!(&left.kind, TypedExprKind::Var(v) if v == name);
+        let k = match right.constant { Some(crate::ir::TypedConst::Int(k)) => k, _ => return false };
+        same && match op {
+            BinaryOp::Div | BinaryOp::Mul => k >= 2,
+            BinaryOp::Shr | BinaryOp::Shl => k >= 1,
+            _ => false,
+        }
+    };
+    // Every update anywhere in the body (nested ifs and loops too) must
+    // scale; one `i = i - 1` in a branch makes the count unknown.
+    fn scan(body: &[TypedStmt], name: &str, scales: &dyn Fn(&str, &TypedExpr) -> bool, updates: &mut u32, ok: &mut bool) {
+        for st in body {
+            match st {
+                TypedStmt::Reassign { name: n, expr, .. } if n == name => {
+                    *updates += 1;
+                    *ok &= scales(name, expr);
+                }
+                TypedStmt::Let { name: n, .. } if n == name => *ok = false,
+                TypedStmt::If { then_body, else_body, .. } => {
+                    scan(then_body, name, scales, updates, ok);
+                    scan(else_body, name, scales, updates, ok);
+                }
+                TypedStmt::While { body, .. } | TypedStmt::For { body, .. } | TypedStmt::ForIter { body, .. }
+                | TypedStmt::UnsafeBlock { body, .. } => scan(body, name, scales, updates, ok),
+                _ => {}
+            }
+        }
+    }
+    cv.iter().any(|name| {
+        let mut updates = 0;
+        let mut ok = true;
+        scan(body, name, &scales, &mut updates, &mut ok);
+        updates >= 1 && ok
+    })
+}
+
+fn stmt_exprs(stmt: &TypedStmt) -> Vec<&TypedExpr> {
+    match stmt {
+        TypedStmt::Let { expr, .. }
+        | TypedStmt::Reassign { expr, .. }
+        | TypedStmt::Discard { expr }
+        | TypedStmt::Return { expr }
+        | TypedStmt::Assert { expr, .. }
+        | TypedStmt::Prove { expr } => vec![expr],
+        TypedStmt::Print { items } | TypedStmt::EPrint { items } => items
+            .iter()
+            .filter_map(|i| if let crate::ir::TypedPrintItem::Expr(e, _) = i { Some(e) } else { None })
+            .collect(),
+        TypedStmt::If { cond, .. } | TypedStmt::While { cond, .. } => vec![cond],
+        TypedStmt::For { start, end, step, .. } => vec![start, end, step],
+        TypedStmt::IndexAssign { index, value, .. } => vec![index, value],
+        TypedStmt::FieldAssign { object, value, .. } => vec![object, value],
+        _ => Vec::new(),
+    }
+}
+
+thread_local! {
+    /// Locals and parameters of the function being analysed whose type is
+    /// a function pointer or closure: a call through one has unknown cost.
+    static FNPTR_LOCALS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn collect_fnptr_locals(body: &[TypedStmt], out: &mut std::collections::HashSet<String>) {
+    for st in body {
+        if let TypedStmt::Let { name, ty, .. } = st {
+            if matches!(ty, Type::FnPtr(..) | Type::Closure(..)) {
+                out.insert(name.clone());
+            }
+        }
+        match st {
+            TypedStmt::If { then_body, else_body, .. } => {
+                collect_fnptr_locals(then_body, out);
+                collect_fnptr_locals(else_body, out);
+            }
+            TypedStmt::While { body, .. } | TypedStmt::For { body, .. } | TypedStmt::ForIter { body, .. }
+            | TypedStmt::TaskSpawn { body, .. } | TypedStmt::UnsafeBlock { body, .. } => collect_fnptr_locals(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Block expressions (`{ stmts; tail }`) reachable in `expr` without
+/// entering another block: their statements are walked like a body.
+fn visit_blocks_in_expr<'a>(expr: &'a TypedExpr, f: &mut impl FnMut(&'a [TypedStmt])) {
+    match &expr.kind {
+        TypedExprKind::Block { stmts, tail } => {
+            f(stmts);
+            visit_blocks_in_expr(tail, f);
+        }
+        TypedExprKind::Call { args, .. } | TypedExprKind::TaskSpawnCall { args, .. } => {
+            for a in args { visit_blocks_in_expr(a, f); }
+        }
+        TypedExprKind::CallIndirect { callee, args, .. } => {
+            visit_blocks_in_expr(callee, f);
+            for a in args { visit_blocks_in_expr(a, f); }
+        }
+        TypedExprKind::DynDispatch { receiver, args, .. } => {
+            visit_blocks_in_expr(receiver, f);
+            for a in args { visit_blocks_in_expr(a, f); }
+        }
+        TypedExprKind::Binary { left, right, .. } => { visit_blocks_in_expr(left, f); visit_blocks_in_expr(right, f); }
+        TypedExprKind::Unary { expr, .. } | TypedExprKind::Cast { expr, .. } => visit_blocks_in_expr(expr, f),
+        TypedExprKind::FieldAccess { object, .. } => visit_blocks_in_expr(object, f),
+        TypedExprKind::Index { array, index, .. } => { visit_blocks_in_expr(array, f); visit_blocks_in_expr(index, f); }
+        TypedExprKind::TupleAccess { tuple, .. } => visit_blocks_in_expr(tuple, f),
+        TypedExprKind::ArrayLit { elements } | TypedExprKind::Tuple { elements } => {
+            for e in elements { visit_blocks_in_expr(e, f); }
+        }
+        TypedExprKind::StructLit { fields, .. } => { for (_, v) in fields { visit_blocks_in_expr(v, f); } }
+        TypedExprKind::Match { scrutinee, arms } => {
+            visit_blocks_in_expr(scrutinee, f);
+            for a in arms { visit_blocks_in_expr(&a.body, f); }
+        }
+        TypedExprKind::IfExpr { cond, then_value, else_value, .. } => {
+            visit_blocks_in_expr(cond, f);
+            visit_blocks_in_expr(then_value, f);
+            visit_blocks_in_expr(else_value, f);
+        }
+        TypedExprKind::Len { array, .. } => visit_blocks_in_expr(array, f),
+        _ => {}
+    }
 }
 
 fn walk_body(body: &[TypedStmt], depth: u32) -> Summary {
@@ -227,22 +387,26 @@ fn walk_stmt_with_callees(
 ) -> Summary {
     let mut s = Summary::default();
     s.max_depth = depth;
+    // Expressions the statement evaluates. A `while` condition runs once
+    // per iteration, so it counts one level deeper.
+    let expr_depth = if matches!(stmt, TypedStmt::While { .. }) { depth + 1 } else { depth };
+    for e in stmt_exprs(stmt) {
+        merge_with_expr_and_callees(&mut s, e, expr_depth, callees);
+    }
     match stmt {
-        TypedStmt::Let { expr, .. } => merge_with_expr_and_callees(&mut s, expr, depth, callees),
-        TypedStmt::Reassign { expr, .. } => merge_with_expr_and_callees(&mut s, expr, depth, callees),
-        TypedStmt::Discard { expr, .. } => merge_with_expr_and_callees(&mut s, expr, depth, callees),
-        TypedStmt::Return { expr, .. } => merge_with_expr_and_callees(&mut s, expr, depth, callees),
-        TypedStmt::FieldAssign { value, .. } => merge_with_expr_and_callees(&mut s, value, depth, callees),
-        TypedStmt::IndexAssign { value, .. } => merge_with_expr_and_callees(&mut s, value, depth, callees),
-        TypedStmt::Assert { expr, .. } | TypedStmt::Prove { expr } => {
-            merge_with_expr_and_callees(&mut s, expr, depth, callees)
-        }
-        TypedStmt::While { body, .. } => {
-            // `while` has no static iteration count — always
-            // counts as a depth bump. The compiler doesn't try
-            // to prove termination of arbitrary while loops.
-            let inner = walk_body_with_callees(body, depth + 1, callees);
-            merge_summary(&mut s, &inner);
+        TypedStmt::While { cond, body, .. } => {
+            // 2026-12-31: a loop whose condition variable is divided or
+            // multiplied by a constant >= 2 each pass (`while n > 1 { n =
+            // n / 2; }`, `while i < n { i = i * 2; }`) runs O(log n) times.
+            if halving_or_doubling_loop(cond, body) {
+                let inner = walk_body_with_callees(body, depth, callees);
+                merge_summary(&mut s, &inner);
+                if depth > 0 { s.has_logn_inside_loop = true; } else { s.has_logn_at_top = true; }
+            } else {
+                // Otherwise no static iteration count: one depth level.
+                let inner = walk_body_with_callees(body, depth + 1, callees);
+                merge_summary(&mut s, &inner);
+            }
         }
         TypedStmt::For { start, end, body, .. } => {
             // L4 (D) refinement (2026-06-09): bounded-loop
@@ -296,7 +460,25 @@ fn merge_with_expr_and_callees(
     depth: u32,
     callees: &std::collections::HashMap<String, BigO>,
 ) {
+    let mut blocks: Vec<&[TypedStmt]> = Vec::new();
+    visit_blocks_in_expr(expr, &mut |b| blocks.push(b));
+    for b in blocks {
+        let inner = walk_body_with_callees(b, depth, callees);
+        merge_summary(s, &inner);
+    }
     visit_calls_in_expr(expr, &mut |name| {
+        if name == "__indirect_call__" {
+            s.calls_unknown.get_or_insert_with(|| "calls through a function pointer or closure".to_string());
+            return;
+        }
+        if name == "__dyn_dispatch__" {
+            s.calls_unknown.get_or_insert_with(|| "calls a dyn method".to_string());
+            return;
+        }
+        if FNPTR_LOCALS.with(|l| l.borrow().contains(name)) {
+            s.calls_unknown.get_or_insert_with(|| format!("calls through '{}'", name));
+            return;
+        }
         // Builtin asymptotics take priority — they're hardcoded
         // and don't change across the call graph.
         if is_superlinear_builtin_sort(name) {
@@ -384,14 +566,11 @@ fn propagate_callee_into_summary(s: &mut Summary, callee: &BigO, depth: u32) {
                 s.has_logn_at_top = true;
             }
         }
-        BigO::Recursive | BigO::Unknown(_) => {
-            // Best we can do without a recurrence solver: the
-            // caller inherits the unknown bound. Use a huge depth
-            // to make the final classification land on the upper
-            // end of Polynomial; the program-level walker
-            // post-processes this to Recursive when we want a
-            // sentinel.
-            s.max_depth = s.max_depth.max(depth + 99);
+        // Without a recurrence solver the caller inherits the callee's
+        // unknown bound.
+        BigO::Recursive => s.calls_recursive = true,
+        BigO::Unknown(r) => {
+            s.calls_unknown.get_or_insert_with(|| r.clone());
         }
     }
 }
@@ -403,9 +582,19 @@ fn merge_summary(dst: &mut Summary, src: &Summary) {
     dst.has_n_at_top |= src.has_n_at_top;
     dst.has_sort_inside_loop |= src.has_sort_inside_loop;
     dst.has_logn_inside_loop |= src.has_logn_inside_loop;
+    dst.calls_recursive |= src.calls_recursive;
+    if dst.calls_unknown.is_none() {
+        dst.calls_unknown = src.calls_unknown.clone();
+    }
 }
 
 fn classify(s: Summary) -> BigO {
+    if s.calls_recursive {
+        return BigO::Recursive;
+    }
+    if let Some(reason) = s.calls_unknown.clone() {
+        return BigO::Unknown(reason);
+    }
     match s.max_depth {
         0 => {
             // No loops, no recursion (caught earlier).
@@ -529,28 +718,18 @@ fn visit_calls(body: &[TypedStmt], f: &mut impl FnMut(&str)) {
 }
 
 fn visit_calls_in_stmt(stmt: &TypedStmt, f: &mut impl FnMut(&str)) {
+    for e in stmt_exprs(stmt) {
+        visit_calls_in_expr(e, f);
+    }
     match stmt {
-        TypedStmt::Let { expr, .. }
-        | TypedStmt::Reassign { expr, .. }
-        | TypedStmt::Discard { expr, .. }
-        | TypedStmt::Return { expr, .. } => visit_calls_in_expr(expr, f),
-        TypedStmt::FieldAssign { value, .. } => visit_calls_in_expr(value, f),
-        TypedStmt::IndexAssign { value, .. } => visit_calls_in_expr(value, f),
-        TypedStmt::Assert { expr, .. } | TypedStmt::Prove { expr } => {
-            visit_calls_in_expr(expr, f)
-        }
-        TypedStmt::While { cond, body, .. } => {
-            visit_calls_in_expr(cond, f);
-            visit_calls(body, f);
-        }
-        TypedStmt::For { body, .. } | TypedStmt::ForIter { body, .. } => visit_calls(body, f),
-        TypedStmt::If { cond, then_body, else_body, .. } => {
-            visit_calls_in_expr(cond, f);
+        TypedStmt::While { body, .. }
+        | TypedStmt::For { body, .. }
+        | TypedStmt::ForIter { body, .. }
+        | TypedStmt::TaskSpawn { body, .. }
+        | TypedStmt::UnsafeBlock { body, .. } => visit_calls(body, f),
+        TypedStmt::If { then_body, else_body, .. } => {
             visit_calls(then_body, f);
             visit_calls(else_body, f);
-        }
-        TypedStmt::TaskSpawn { body, .. } | TypedStmt::UnsafeBlock { body, .. } => {
-            visit_calls(body, f)
         }
         _ => {}
     }
@@ -600,6 +779,24 @@ fn visit_calls_in_expr(expr: &TypedExpr, f: &mut impl FnMut(&str)) {
             visit_calls_in_expr(else_value, f);
         }
         TypedExprKind::Len { array, .. } => visit_calls_in_expr(array, f),
+        TypedExprKind::Block { stmts, tail } => {
+            visit_calls(stmts, f);
+            visit_calls_in_expr(tail, f);
+        }
+        TypedExprKind::TaskSpawnCall { callee, args, .. } => {
+            f(callee);
+            for a in args { visit_calls_in_expr(a, f); }
+        }
+        TypedExprKind::CallIndirect { callee, args, .. } => {
+            f("__indirect_call__");
+            visit_calls_in_expr(callee, f);
+            for a in args { visit_calls_in_expr(a, f); }
+        }
+        TypedExprKind::DynDispatch { receiver, args, .. } => {
+            f("__dyn_dispatch__");
+            visit_calls_in_expr(receiver, f);
+            for a in args { visit_calls_in_expr(a, f); }
+        }
         _ => {}
     }
 }
