@@ -45719,10 +45719,10 @@ função main() -> i64 {
         "#;
         let ll2 = crate::backend_llvm::LlvmBackend
             .emit(&compile(enum_source).expect("enum reassign compiles").ir);
-        // Enum reassign emits a `reassign_enum_free` label
-        // (per the tag-branch design).
+        // Enum reassign drops the old value through the enum's value-drop
+        // helper (2027-01-01; was an inline `reassign_enum_free` branch).
         assert!(
-            ll2.contains("reassign_enum_free"),
+            ll2.contains("@__enum_value_drop_"),
             "expected `reassign_enum_free` branch label in enum reassign:\n{}",
             ll2
         );

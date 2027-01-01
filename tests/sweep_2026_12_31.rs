@@ -387,3 +387,209 @@ fn main() -> i64 {
 }
 "#, "12\n10\n4\n");
 }
+
+
+// 2027-01-01 feature-combination fuzzing round 1.
+#[test]
+fn generic_ctor_in_every_position() {
+    run_both("generic_ctor_in_every_position", r#"fn f(o: Option<i64>) -> i64 { return option_unwrap_or(o, 0); }
+struct H { tag: Option<i64> }
+fn g() -> Option<i64> { return Option.None; }
+fn main() -> i64 {
+  let _m: HashMap<i64, OwnedStr> = hashmap_new();
+  let h: H = H { tag: Option.None };
+  h.tag = Option.Some(5);
+  let v: Vec<Option<i64>> = vec(Option.Some(1));
+  v[0] = Option.None;
+  push(mut ref v, Option.Some(9));
+  let o: Option<i64> = Option.None;
+  o = Option.Some(7);
+  print f(Option.Some(3)) + f(Option.None), option_unwrap_or(h.tag, 0), option_unwrap_or(v[0], 0) + option_unwrap_or(v[1], 0), option_unwrap_or(o, 0), option_unwrap_or(g(), 4);
+  return 0;
+}
+"#, "3 5 9 7 4\n");
+}
+
+#[test]
+fn try_in_loops_and_branches() {
+    run_both("try_in_loops_and_branches", r#"fn chk(x: i64) -> Result<i64, OwnedStr> {
+  if x < 0 { return Result.Err("neg " + i64_to_str(x)); }
+  return Result.Ok(x * 2);
+}
+fn sum_all(xs: ref Vec<i64>) -> Result<i64, OwnedStr> {
+  let t: i64 = 0;
+  for x in ref xs {
+    if x == 99 { continue; }
+    let v = try chk(x);
+    if v > 100 { break; }
+    t = t + v;
+  }
+  return Result.Ok(t);
+}
+fn first_pos(xs: ref Vec<i64>) -> Option<i64> {
+  let i: i64 = 0;
+  while i < (len(xs) as i64) {
+    let v = try vec_first(xs);
+    if v > 0 { return Option.Some(v + i); }
+    i = i + 1;
+  }
+  return Option.None;
+}
+fn branchy(x: i64) -> Result<i64, OwnedStr> {
+  if x > 5 {
+    let a = try chk(x - 10);
+    let b = try chk(a);
+    return Result.Ok(a + b);
+  }
+  return Result.Ok(0);
+}
+fn main() -> i64 {
+  match sum_all(ref vec(1, 99, 2, 3)) { Result.Ok(v) then { print "ok", v; } Result.Err(e) then { print "err", e; } }
+  match sum_all(ref vec(1, -4, 3)) { Result.Ok(v) then { print "ok", v; } Result.Err(e) then { print "err", e; } }
+  print option_unwrap_or(first_pos(ref vec(3, 4)), 0 - 1);
+  let empty: Vec<i64> = vec_with_capacity(0);
+  print option_unwrap_or(first_pos(ref vec(0, 0)), 0 - 1);
+  match branchy(12) { Result.Ok(v) then { print "ok", v; } Result.Err(e) then { print "err", e; } }
+  match branchy(7) { Result.Ok(v) then { print "ok", v; } Result.Err(e) then { print "err", e; } }
+  return 0;
+}
+"#, "ok 12\nerr neg -4\n3\n-1\nok 12\nerr neg -3\n");
+}
+
+#[test]
+fn match_on_fields_and_elements() {
+    run_both("match_on_fields_and_elements", r#"enum T { Nil, Txt(OwnedStr) }
+struct R { id: i64, tag: T }
+fn main() -> i64 {
+  let v: Vec<R> = vec(R { id: 1, tag: T.Txt("ab" + "") }, R { id: 2, tag: T.Nil });
+  let t: i64 = 0;
+  for x in ref v { match x.tag { T.Nil then { t = t + 100; } T.Txt(q) then { t = t + (len(q) as i64); } } }
+  let r: R = R { id: 3, tag: T.Txt("xyz" + "") };
+  match r.tag { T.Nil then { } T.Txt(q) then { t = t + (len(q) as i64) * 10; } }
+  match v[0].tag { T.Nil then { } T.Txt(q) then { t = t + 1000; } }
+  print t, r.id;
+  return 0;
+}
+"#, "1132 3\n");
+}
+
+#[test]
+fn struct_enum_fields_drop_and_assign() {
+    run_both("struct_enum_fields_drop_and_assign", r#"enum T { Nil, Txt(OwnedStr), V(Vec<i64>) }
+struct R { id: i64, tag: T }
+struct W { r: R, n: OwnedStr }
+fn mk(i: i64) -> R { return R { id: i, tag: T.Txt("r" + i64_to_str(i)) }; }
+fn main() -> i64 {
+  let r: R = mk(1);
+  let w: W = W { r: mk(2), n: "w" + "" };
+  w.r.tag = T.V(vec(1, 2));
+  let moved: R = r;
+  let v: Vec<R> = vec(mk(3), mk(4));
+  v[0] = mk(5);
+  match moved.tag { T.Txt(s) then { print s; } T.Nil then { } T.V(x) then { } }
+  print w.r.id, len(v);
+  return 0;
+}
+"#, "r1\n2 2\n");
+}
+
+#[test]
+fn reassign_mixed_enum() {
+    run_both("reassign_mixed_enum", r#"enum T { Nil, Txt(OwnedStr), V(Vec<i64>) }
+fn main() -> i64 { let t: T = T.Txt("a" + ""); t = T.V(vec(1)); t = T.Nil; t = T.Txt("b" + ""); match t { T.Txt(s) then { print s; } T.Nil then { } T.V(x) then { } } return 0; }
+"#, "b\n");
+}
+
+#[test]
+fn vec_dyn_index_assign_clone_clear() {
+    run_both("vec_dyn_index_assign_clone_clear", r#"interface I { fn val(self: ref Self) -> i64; }
+struct A { n: i64 }
+struct B { s: OwnedStr, k: i64 }
+implement I for A { fn val(self: ref A) -> i64 { return self.n; } }
+implement I for B { fn val(self: ref B) -> i64 { return self.k + (len(self.s) as i64); } }
+fn main() -> i64 {
+  let v: Vec<dyn I> = vec(A { n: 1 }, B { s: "xy" + "", k: 3 });
+  let c = clone(v);
+  v[0] = B { s: "q" + "", k: 9 };
+  let t: i64 = 0;
+  for x in ref v { t = t + x.val(); }
+  clear(mut ref v);
+  for x in ref c { t = t + x.val() * 100; }
+  print t, len(v);
+  return 0;
+}
+"#, "615 0\n");
+}
+
+#[test]
+fn vec_of_closures_index() {
+    run_both("vec_of_closures_index", r#"fn mk(a: i64) -> Closure(i64) -> i64 { return fn(x: i64) -> i64 { return x + a; }; }
+fn main() -> i64 { let fs: Vec<Closure(i64) -> i64> = vec_with_capacity(0); push(mut ref fs, mk(3)); let g = fs[0]; print g(1); return 0; }
+"#, "4\n");
+}
+
+#[test]
+fn generic_ctor_without_context_is_ambiguous() {
+    rejects("ambig_none", r#"fn main() -> i64 { let m: HashMap<i64, OwnedStr> = hashmap_new(); let x = Option.None; print option_is_some(x); return 0; }
+"#, "is ambiguous");
+}
+
+// LLVM sized Vec<Closure> elements as 8 bytes (they are 16): heap overrun.
+#[test]
+fn vec_of_closures_grows() {
+    run_both("vec_closures_grow", r#"fn mk(a: i64) -> Closure(i64) -> i64 { return fn(x: i64) -> i64 { return x + a; }; }
+fn main() -> i64 { let fs: Vec<Closure(i64) -> i64> = vec(mk(1), mk(2), mk(3)); for i from 0 to 20 { push(mut ref fs, mk(i)); } let t: i64 = 0; for f in ref fs { t = t + f(1); } print t, len(fs); return 0; }
+"#, "219 23\n");
+}
+
+// HashMap<i64 | OwnedStr, V> for any V that fits in an Option: Vec, Box of
+// an owning enum / struct, Copy structs, f64 (2027-01-01; only integer,
+// bool and OwnedStr values were accepted).
+#[test]
+fn hashmap_generic_values() {
+    run_both("hashmap_generic_v", r#"enum G { One(i64), Many(Vec<i64>) }
+struct P { x: i64, name: OwnedStr }
+struct Q { a: i64, b: i64 }
+fn main() -> i64 {
+  let m: HashMap<i64, Vec<i64>> = hashmap_new();
+  let _ = hashmap_insert(mut ref m, 1, vec(2, 3));
+  let _ = hashmap_insert(mut ref m, 2, vec(9));
+  match hashmap_insert(mut ref m, 1, vec(4, 5, 6)) { Option.Some(old) then { print "old len", len(old); } Option.None then { } }
+  print hashmap_contains_key(ref m, 1), hashmap_len(ref m);
+  match hashmap_get(ref m, 1) { Option.Some(v) then { print "sum", vec_sum(ref v); } Option.None then { } }
+  match hashmap_remove(mut ref m, 2) { Option.Some(v) then { print "removed", v[0]; } Option.None then { } }
+  let g: HashMap<OwnedStr, Box<G>> = hashmap_new();
+  let _ = hashmap_insert(mut ref g, "a" + "", box(G.Many(vec(1, 2))));
+  let _ = hashmap_insert(mut ref g, "b" + "", box(G.One(7)));
+  match hashmap_get(ref g, "a" + "") { Option.Some(x) then { match x { G.One(n) then { print n; } G.Many(v) then { print "many", len(v); } } } Option.None then { } }
+  let ps: HashMap<i64, Box<P>> = hashmap_new();
+  for i from 0 to 20 { let _ = hashmap_insert(mut ref ps, i, box(P { x: i * 2, name: "p" + i64_to_str(i) })); }
+  let t: i64 = 0;
+  for i from 0 to 20 { match hashmap_get(ref ps, i) { Option.Some(p) then { t = t + p.x + (len(p.name) as i64); } Option.None then { } } }
+  print t, hashmap_len(ref ps);
+  let _ = hashmap_clear(mut ref ps);
+  let qs: HashMap<OwnedStr, Q> = hashmap_new();
+  let _ = hashmap_insert(mut ref qs, "q" + "", Q { a: 3, b: 4 });
+  match hashmap_get(ref qs, "q" + "") { Option.Some(q) then { print q.a * q.b; } Option.None then { } }
+  let f: HashMap<i64, f64> = hashmap_new();
+  let _ = hashmap_insert(mut ref f, 3, 2.5);
+  print option_unwrap_or_f64(hashmap_get(ref f, 3), 0.0);
+  return 0;
+}
+"#, "old len 2\ntrue 2\nsum 15\nremoved 9\nmany 2\n430 20\n12\n2.5\n");
+}
+
+// Moving a pattern binding (a view) into a variable freed its payload twice.
+#[test]
+fn moving_a_view_binding_is_rejected() {
+    rejects("view_move", r#"enum G { One(i64), Many(Vec<i64>) }
+fn main() -> i64 {
+  let m: HashMap<i64, Vec<G>> = hashmap_new();
+  let _ = hashmap_insert(mut ref m, 1, vec(G.One(1), G.Many(vec(2, 3))));
+  let cur: Vec<G> = vec_with_capacity(0);
+  match hashmap_remove(mut ref m, 1) { Option.Some(old) then { cur = old; } Option.None then { } }
+  print len(cur);
+  return 0;
+}
+"#, "is a view into the matched value");
+}

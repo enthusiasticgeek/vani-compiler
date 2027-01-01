@@ -4415,6 +4415,40 @@ impl Parser {
         // view (`for m in ref ms { match m { .. } }`), freeing the payload
         // twice.
         let direct_var = if let ExprKind::Var(v) = &scrutinee.kind { Some(v.clone()) } else { None };
+        // 2027-01-01: a place that is not a plain variable (`x.tag`,
+        // `v[i]`) is matched through a borrow: copying it into the
+        // temporary moved the field out of its owner ("cannot move 'x.tag'
+        // out of 'x'" for a view, a partial move otherwise). The bindings
+        // are views either way.
+        // `v[i].f`: borrow the element first (`let __r = ref v[i];`), then
+        // the field through it.
+        let mut place_prefix: Vec<Stmt> = Vec::new();
+        let scrutinee = match &scrutinee.kind {
+            ExprKind::FieldAccess { object, field } if matches!(object.kind, ExprKind::Index { .. }) => {
+                let sp = scrutinee.span;
+                let r = format!("__intent_mr_{}", MS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                place_prefix.push(Stmt::Let {
+                    name: r.clone(),
+                    annotation: None,
+                    expr: Expr { kind: ExprKind::Ref { inner: object.clone() }, span: sp },
+                    span: sp,
+                });
+                Expr {
+                    kind: ExprKind::Ref {
+                        inner: Box::new(Expr {
+                            kind: ExprKind::FieldAccess { object: Box::new(Expr { kind: ExprKind::Var(r), span: sp }), field: field.clone() },
+                            span: sp,
+                        }),
+                    },
+                    span: sp,
+                }
+            }
+            ExprKind::FieldAccess { .. } | ExprKind::Index { .. } => {
+                let sp = scrutinee.span;
+                Expr { kind: ExprKind::Ref { inner: Box::new(scrutinee) }, span: sp }
+            }
+            _ => scrutinee,
+        };
         let tmp = match &direct_var {
             Some(v) => v.clone(),
             None => format!("__intent_ms_{}", MS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -4498,11 +4532,10 @@ impl Parser {
                 }],
             };
         }
-        let mut out = if direct_var.is_some() {
-            Vec::new()
-        } else {
-            vec![Stmt::Let { name: tmp.clone(), annotation: None, expr: scrutinee, span }]
-        };
+        let mut out = place_prefix;
+        if direct_var.is_none() {
+            out.push(Stmt::Let { name: tmp.clone(), annotation: None, expr: scrutinee, span });
+        }
         out.extend(else_body);
         // A bare block keeps the temporary scoped to the statement. (The
         // zero-width span marks it as a wrapper for termination analysis.)

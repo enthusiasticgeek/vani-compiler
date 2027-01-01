@@ -4,6 +4,21 @@
 
 ### Added (2027-01-01)
 
+- `HashMap<i64 | OwnedStr, V>` for any V that fits in an `Option`: `Vec`,
+  `Box` (so also owning structs and enums, boxed), Copy structs, tuples,
+  `f64`. insert takes ownership of the value, get returns a deep copy, remove
+  moves it out. Only integer / bool / OwnedStr values worked before (the docs
+  wrongly said the full matrix had shipped).
+- `try` works anywhere: in loop bodies, branches and before control flow
+  (it needed a statement list ending in `return`); an OwnedStr error is
+  forwarded as an owned copy.
+- A generic enum constructor picks its instantiation from the payload
+  (`Option.Some(3)`) or the target type (`Option.None` as an argument, field,
+  element, assignment or return) when the program uses several
+  instantiations; it was "unknown variable 'Option'" outside an annotated
+  `let` / `return`.
+- `match x.field` / `match v[i]` / `match v[i].field` match through a borrow.
+
 - `clone()` deep-copies every enum: mixed payloads, `Vec`, `Box` (a new
   allocation) and recursive `Box<Self>` chains, on both backends (it was
   rejected since 2026-12-31, and shallow before that).
@@ -12,6 +27,18 @@
   (`n = n / 2`, `i = i * 2`, shifts) are O(log n).
 
 ### Fixed (2027-01-01)
+
+- Moving a pattern binding (a view) into a variable, field, element or map
+  (`Option.Some(old) then { cur = old; }`) freed its payload twice; it is now
+  an error suggesting a copy.
+- LLVM: `Vec<Closure(..)>` elements were sized as 8 bytes (they are 16):
+  heap overrun on growth; indexing one crashed the compiler.
+- LLVM: dropping, clearing, overwriting and reassigning enums with mixed
+  payloads or `Box` payloads, enum fields of structs, `Box<Enum>` payloads,
+  and `Vec<dyn>` elements leaked or used invalid IR; now one enum value-drop
+  helper. `v[i] = S { .. }` on a `Vec<dyn>` stored a pointer to a stack
+  temporary (both backends).
+- C: `Vec<E>` helpers for an enum E were emitted before E was complete.
 
 - `--big-o` ignored calls inside `print`, `if`/`while` conditions, loop
   bounds, index expressions, block expressions and spawned tasks; a caller

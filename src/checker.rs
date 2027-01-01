@@ -305,6 +305,14 @@ impl Env {
     // `Result<…>` use-site. Multiple instantiations require
     // the user to spell out the mangled name (or the future
     // expected-type threading; see TODO).
+    /// Monomorphic instantiations of a generic enum (`Option__i64`, ..).
+    fn enum_instantiations(&self, name: &str) -> Vec<String> {
+        let prefix = format!("{}__", name);
+        let mut v: Vec<String> = self.enums.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        v.sort();
+        v
+    }
+
     fn resolve_enum_name(&self, name: &str) -> Option<String> {
         if self.enums.contains_key(name) {
             return Some(name.to_string());
@@ -7441,6 +7449,19 @@ fn resolve_enum_types_in_type(
             }
             resolve_enum_types_in_type(ret, enums);
         }
+        // 2027-01-01: collection arguments too -- `HashMap<i64, Box<G>>`
+        // with an enum G kept G as a struct name, so inserting a G value
+        // failed with "must be assignable to Box<G>, got Box<G>".
+        Type::HashMap(k, v) | Type::BTreeMap(k, v) => {
+            resolve_enum_types_in_type(k, enums);
+            resolve_enum_types_in_type(v, enums);
+        }
+        Type::HashSet(e) | Type::BTreeSet(e) | Type::Deque(e) | Type::BinaryHeap(e) => resolve_enum_types_in_type(e, enums),
+        Type::Apply { args, .. } => {
+            for a in args {
+                resolve_enum_types_in_type(a, enums);
+            }
+        }
         _ => {}
     }
 }
@@ -8748,6 +8769,15 @@ fn desugar_try_let_in_program(
             .map(|e| (e.name.clone(), e))
             .collect();
     let mut counter: usize = 0;
+    TRY_FN_RETURNS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        for f in program.functions.iter() {
+            if f.type_params.is_empty() {
+                m.insert(f.name.clone(), f.return_type.clone());
+            }
+        }
+    });
     for function in program.functions.iter_mut() {
         // Closure #232: rewrite `if cond { return X; }`
         // guards into tail match expressions BEFORE the
@@ -8999,11 +9029,156 @@ fn try_rewrite_stmt_list(
                 try_rewrite_stmt_list(
                     inner, return_type, enum_by_name, counter, diagnostics,
                 );
+                // 2027-01-01: a loop body never ends in `return`, so the
+                // expression-form desugar below never fires there; use the
+                // statement form, which works in any statement list.
+                try_rewrite_general(inner, return_type, enum_by_name, counter, diagnostics);
             }
             _ => {}
         }
     }
-    try_rewrite_at_top(body, return_type, enum_by_name, counter, diagnostics);
+    // 2027-01-01: every `try` uses the statement form. The expression form
+    // (try_rewrite_at_top, kept for reference) built the forwarded error
+    // from a view of a match temporary that was never dropped (an OwnedStr
+    // error leaked) and only applied to lists ending in `return`.
+    let _ = try_rewrite_at_top as fn(&mut Vec<Stmt>, &Type, &std::collections::HashMap<String, crate::ast::EnumDecl>, &mut usize, &mut Vec<Diagnostic>);
+    try_rewrite_general(body, return_type, enum_by_name, counter, diagnostics);
+}
+
+/// Statement-form `try` (2027-01-01), valid in any statement list:
+///   let v = try E;  rest..
+/// becomes
+///   let __try_s_N = E;
+///   if let Enum.Ok(v) = __try_s_N { rest.. }
+///   else { if let Enum.Err(__try_e_N) = __try_s_N { return Enum.Err(<copy>); } }
+/// (Option-like: `else { return Enum.None; }`). `rest` is rewritten the
+/// same way, so several trys nest. `break`/`continue` in `rest` still
+/// refer to the enclosing loop.
+fn try_rewrite_general(
+    body: &mut Vec<Stmt>,
+    return_type: &Type,
+    enum_by_name: &std::collections::HashMap<String, crate::ast::EnumDecl>,
+    counter: &mut usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    use crate::ast::Pattern;
+    let Some(i) = body.iter().position(|s| matches!(s, Stmt::Let { expr, .. } if matches!(expr.kind, ExprKind::Try { .. }))) else {
+        return;
+    };
+    let (name, inner, span) = match &body[i] {
+        Stmt::Let { name, expr, span, .. } => match &expr.kind {
+            ExprKind::Try { inner } => (name.clone(), (**inner).clone(), *span),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    let (enum_name, args) = match return_type {
+        Type::Enum(n) => (n.clone(), Vec::new()),
+        Type::Apply { name, args } => (name.clone(), args.clone()),
+        _ => {
+            diagnostics.push(Diagnostic::new(span, format!("`try` requires the enclosing function's return type to be an enum; got {}", return_type)));
+            return;
+        }
+    };
+    let Some(decl) = enum_by_name.get(&enum_name).or_else(|| enum_by_name.get(enum_name.split("__").next().unwrap_or(""))) else {
+        diagnostics.push(Diagnostic::new(span, format!("`try`: unknown enum '{}'", enum_name)));
+        return;
+    };
+    let base = decl.name.clone();
+    let payloaded: Vec<&crate::ast::EnumVariant> = decl.variants.iter().filter(|v| !v.payload.is_empty()).collect();
+    let result_shaped = decl.variants.len() == 2 && payloaded.len() == 2;
+    let option_shaped = decl.variants.len() == 2 && payloaded.len() == 1;
+    if !result_shaped && !option_shaped {
+        diagnostics.push(Diagnostic::new(span, format!("`try` needs an Option- or Result-shaped enum; '{}' is neither", base)));
+        return;
+    }
+    let n = *counter;
+    *counter += 1;
+    let tmp = format!("__try_s_{}", n);
+    let var = |v: &str| Expr { kind: ExprKind::Var(v.to_string()), span };
+    let mut rest: Vec<Stmt> = body.drain(i + 1..).collect();
+    try_rewrite_general(&mut rest, return_type, enum_by_name, counter, diagnostics);
+    // A Copy success value gets its type spelled out (`let v: i64 = ..`):
+    // the generic-call inference pre-pass only reads annotated bindings,
+    // and `let w = try wrap(v)` with a generic `wrap` needs it.
+    let mut bind_name = name.clone();
+    if let ExprKind::Call { name: callee, .. } = &inner.kind {
+        let succ = TRY_FN_RETURNS.with(|m| m.borrow().get(callee).cloned()).and_then(|rt| match rt {
+            Type::Apply { args, .. } if !args.is_empty() => Some(args[0].clone()),
+            _ => None,
+        });
+        if let Some(t) = succ.filter(|t| matches!(t, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool)) {
+            let p = format!("__try_p_{}", n);
+            rest.insert(0, Stmt::Let { name: name.clone(), annotation: Some(t), expr: var(&p), span });
+            bind_name = p;
+        }
+    }
+    let (ok_v, fail_v) = if result_shaped {
+        (decl.variants[0].name.clone(), decl.variants[1].name.clone())
+    } else {
+        let some = payloaded[0].name.clone();
+        let none = decl.variants.iter().find(|v| v.payload.is_empty()).unwrap().name.clone();
+        (some, none)
+    };
+    let fail_body: Vec<Stmt> = if result_shaped {
+        let err = format!("__try_e_{}", n);
+        // The error payload's type: from `Result<T, E>`'s E, else the decl.
+        let e_ty = if args.len() == 2 { args[1].clone() } else { decl.variants[1].payload[0].clone() };
+        let forwarded = match &e_ty {
+            Type::OwnedStr => Expr {
+                kind: ExprKind::Binary { op: crate::ast::BinaryOp::Add, left: Box::new(var(&err)), right: Box::new(Expr { kind: ExprKind::Str(String::new()), span }) },
+                span,
+            },
+            t if t.is_copy() || *t == Type::Str => var(&err),
+            other => {
+                diagnostics.push(Diagnostic::new(span, format!("`try` inside a loop or branch cannot forward an error of type {} yet; match the result instead", other)));
+                return;
+            }
+        };
+        vec![Stmt::IfLet {
+            pattern: Pattern::VariantWithBinding { enum_name: base.clone(), variant: fail_v.clone(), binding: err.clone() },
+            pattern_span: span,
+            scrutinee: var(&tmp),
+            then_body: vec![Stmt::Return {
+                expr: Expr {
+                    kind: ExprKind::MethodCall { receiver: Box::new(var(&base)), method: fail_v.clone(), method_span: span, args: vec![forwarded] },
+                    span,
+                },
+                span,
+            }],
+            // The two variants are exhaustive: mark the fall-through as
+            // unreachable so a function ending in a `try` still "returns".
+            else_body: vec![Stmt::Let {
+                name: "_".to_string(),
+                annotation: None,
+                expr: Expr {
+                    kind: ExprKind::Call {
+                        name: "__intent_match_end".to_string(),
+                        name_span: span,
+                        args: vec![
+                            var(&tmp),
+                            Expr { kind: ExprKind::Str(ok_v.clone()), span },
+                            Expr { kind: ExprKind::Str(fail_v.clone()), span },
+                        ],
+                    },
+                    span,
+                },
+                span,
+            }],
+            span,
+        }]
+    } else {
+        vec![Stmt::Return { expr: Expr { kind: ExprKind::FieldAccess { object: Box::new(var(&base)), field: fail_v.clone() }, span }, span }]
+    };
+    body[i] = Stmt::Let { name: tmp.clone(), annotation: None, expr: inner, span };
+    body.push(Stmt::IfLet {
+        pattern: Pattern::VariantWithBinding { enum_name: base.clone(), variant: ok_v, binding: bind_name },
+        pattern_span: span,
+        scrutinee: var(&tmp),
+        then_body: rest,
+        else_body: fail_body,
+        span,
+    });
 }
 
 /// Check whether `body` contains any Let(try) and rewrite all
@@ -9053,22 +9228,8 @@ fn try_rewrite_at_top(
         )
     });
     if !intermediate_ok {
-        let first_try_span = body[0..last_idx]
-            .iter()
-            .find(|s| matches!(
-                s,
-                Stmt::Let { expr: e, .. }
-                    if matches!(e.kind, ExprKind::Try { .. })
-            ))
-            .map(|s| s.span())
-            .unwrap_or_else(crate::span::Span::default);
-        diagnostics.push(Diagnostic::new(
-            first_try_span,
-            "`try` desugar in v1 requires only `let`, `print`, and \
-             reassignment statements between the `try`-let and the final \
-             `return`; control flow (if/while/for) isn't supported yet \
-             (T2.6 phase 2 follow-up)",
-        ).with_elaboration(crate::diagnostic_elaborations::try_desugar_restricted()));
+        // 2027-01-01: control flow between the try and the return is handled
+        // by the statement-form desugar (try_rewrite_general) instead.
         return;
     }
     // Resolve the early-return enum's variants.
@@ -9156,6 +9317,13 @@ fn try_rewrite_at_top(
         (payloaded[0].name.clone(), payloadless[0].name.clone())
     };
     TRY_ERR_HAS_PAYLOAD.with(|f| f.set(result_shaped));
+    // 2027-01-01: an OwnedStr error payload is bound as a Str view of the
+    // matched value; forward an owned copy (`e + ""`), as Result.Err needs.
+    let e_owned = result_shaped && match return_type {
+        Type::Apply { args, .. } if args.len() == 2 => args[1] == Type::OwnedStr,
+        _ => enum_decl.variants.get(1).and_then(|v| v.payload.first()).map_or(false, |t| *t == Type::OwnedStr),
+    };
+    TRY_ERR_OWNED_STR.with(|f| f.set(e_owned));
     // Extract the trailing Return's expr; the recursive
     // rewriter operates on (stmts, tail_expr).
     let return_expr = match &body[last_idx] {
@@ -9190,6 +9358,9 @@ thread_local! {
     /// Set by the try desugar for the function being rewritten: the
     /// early-return variant carries a payload (Result's `Err(e)`).
     static TRY_ERR_HAS_PAYLOAD: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static TRY_ERR_OWNED_STR: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// Declared return types of non-generic functions (try desugar).
+    static TRY_FN_RETURNS: std::cell::RefCell<std::collections::HashMap<String, Type>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// preceded the first try plus the new tail expression.
@@ -9269,7 +9440,21 @@ fn try_rewrite_block_stmts(
                 }),
                 method: none_variant.to_string(),
                 method_span: try_span,
-                args: vec![Expr { kind: ExprKind::Var(err_binding.clone()), span: try_span }],
+                args: vec![{
+                    let e = Expr { kind: ExprKind::Var(err_binding.clone()), span: try_span };
+                    if TRY_ERR_OWNED_STR.with(|f| f.get()) {
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: crate::ast::BinaryOp::Add,
+                                left: Box::new(e),
+                                right: Box::new(Expr { kind: ExprKind::Str(String::new()), span: try_span }),
+                            },
+                            span: try_span,
+                        }
+                    } else {
+                        e
+                    }
+                }],
             },
             span: try_span,
         }
@@ -10504,6 +10689,13 @@ fn monomorphize_type_decls_in_program(
                         | Type::U8 | Type::U16 | Type::U32 | Type::U64
                         | Type::F32 | Type::F64 | Type::Bool
                         | Type::Str | Type::OwnedStr
+                ) || (
+                    // 2027-01-01: generic-V maps (i64 / OwnedStr keys) return
+                    // Option<V> for any V.
+                    matches!(ty, Type::HashMap(..))
+                        && matches!(k.as_ref(), Type::I64 | Type::OwnedStr)
+                        && !matches!(v.as_ref(), Type::Ref(_) | Type::RefMut(_) | Type::Param(_))
+                        && generic_map_value_admitted(v)
                 );
                 if v_ok_for_option {
                     let key = ("Option".to_string(), vec![(**v).clone()]);
@@ -10884,6 +11076,13 @@ fn monomorphize_type_decls_in_program(
             Type::Vec(i) | Type::Ref(i) | Type::RefMut(i)
             | Type::Atomic(i) | Type::Mutex(i) | Type::Guard(i)
             | Type::Box(i) => {
+                normalize_one(i, st, en, all_enum_names);
+            }
+            Type::HashMap(k, v) | Type::BTreeMap(k, v) => {
+                normalize_one(k, st, en, all_enum_names);
+                normalize_one(v, st, en, all_enum_names);
+            }
+            Type::HashSet(i) | Type::BTreeSet(i) | Type::Deque(i) | Type::BinaryHeap(i) => {
                 normalize_one(i, st, en, all_enum_names);
             }
             Type::Array { element, .. } => normalize_one(element, st, en, all_enum_names),
@@ -12273,6 +12472,12 @@ fn collect_apply_in_stmt(
                             | Type::U8 | Type::U16 | Type::U32 | Type::U64
                             | Type::F32 | Type::F64 | Type::Bool
                             | Type::Str | Type::OwnedStr
+                    ) || (
+                        // 2027-01-01: generic-V maps (see the prologue walker).
+                        matches!(ty, Type::HashMap(..))
+                            && matches!(k.as_ref(), Type::I64 | Type::OwnedStr)
+                            && !matches!(v.as_ref(), Type::Ref(_) | Type::RefMut(_) | Type::Param(_))
+                        && generic_map_value_admitted(v)
                     );
                     if v_ok {
                         let key = ("Option".to_string(), vec![(**v).clone()]);
@@ -15689,6 +15894,7 @@ fn check_one_stmt(
                 ).with_elaboration(crate::diagnostic_elaborations::move_nested_field()));
             }
 
+            reject_view_move(expr, &checked, env, diagnostics);
             consume_if_moved_var(expr, &checked, env, diagnostics);
 
             // BUG-155: `let x = some_fn(...);` where `some_fn` returns
@@ -15743,6 +15949,16 @@ fn check_one_stmt(
             }
 
             let var_ty = checked.ty().clone();
+            // 2027-01-01: a provisional generic variant (`let x = Option.None;`
+            // with several Option instantiations) has no type to take.
+            if let Type::Enum(en) = &var_ty {
+                if !env.enums.contains_key(en) && !env.enum_instantiations(en).is_empty() {
+                    diagnostics.push(Diagnostic::new(
+                        *span,
+                        format!("the type of '{}' is ambiguous: the program uses several {}<..> types; annotate it (e.g. `let {}: {}<i64> = ..`)", name, en, name, en),
+                    ));
+                }
+            }
             // BUG-33 fix: captured here (before `var_ty` gets moved
             // into the TypedStmt below) for the scalar-let SMT fact
             // added further down in this match arm.
@@ -16160,6 +16376,7 @@ fn check_one_stmt(
             // a bounds check on `zs[2]`, producing a silent OOB read
             // on the C backend).
             drop_facts_for_mut_ref_call_args(expr, smt_facts, env);
+            reject_view_move(expr, &coerced, env, diagnostics);
             consume_if_moved_var(expr, &coerced, env, diagnostics);
             // BUG-36 fix (2026-08-02): `x = ...;` writes directly to
             // `x`'s own storage -- if `x` is NOT itself a ref binding
@@ -17477,6 +17694,7 @@ fn check_one_stmt(
                 diagnostics,
             );
             diagnose_partial_then_whole_move(value, &value_coerced, env, diagnostics);
+            reject_view_move(value, &value_coerced, env, diagnostics);
             consume_if_moved_var(value, &value_coerced, env, diagnostics);
 
             // Compile-time bounds-check elision for owned-array case only.
@@ -17780,6 +17998,7 @@ fn check_one_stmt(
             // and double-free the heap now owned by the
             // struct's field. Closure #166.
             reject_affine_closure_into_struct_field(value, field_ty, field, diagnostics);
+            reject_view_move(value, &value_coerced, env, diagnostics);
             consume_if_moved_var(value, &value_coerced, env, diagnostics);
             // L4 (B) Phase 2 (2026-06-08) — scope-escape check
             // for FieldAssign. When the RHS contains a `ref X`
@@ -21393,6 +21612,33 @@ fn inject_branch_drops(expr: &mut TypedExpr) {
     }
 }
 
+/// 2027-01-01: a pattern binding (`Option.Some(old) then { cur = old; }`)
+/// is a view into the matched value, which still owns and drops it; moving
+/// the binding itself into a variable, a field or a collection freed the
+/// payload twice (both backends). Returning it directly stays allowed (the
+/// match then gives up its ownership, M5).
+fn reject_view_move(source: &Expr, checked: &CheckedExpr, env: &Env, diagnostics: &mut Vec<Diagnostic>) {
+    if checked.ty().is_copy() || matches!(checked.ty(), Type::Str) {
+        return;
+    }
+    if let ExprKind::Var(name) = &source.kind {
+        if name.starts_with("__") || name == "self" {
+            return;
+        }
+        if let Some(info) = env.lookup(name) {
+            if info.no_drop && !matches!(info.ty, Type::Ref(_) | Type::RefMut(_)) {
+                diagnostics.push(Diagnostic::new(
+                    source.span,
+                    format!(
+                        "cannot move '{}': it is a view into the matched value, which still owns it -- copy it (`clone({})` for a Vec, `{} + \"\"` for a string) or return it directly from the arm",
+                        name, name, name
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 fn consume_if_moved_var(
     source: &Expr,
     checked: &CheckedExpr,
@@ -22889,6 +23135,45 @@ fn check_expr_inner(
         ExprKind::TaskJoinExpr { name, .. } => {
             check_task_join_expr(name, env, expr.span, diagnostics)
         }
+        // 2027-01-01: `Option.Some(3)` when the program has several
+        // instantiations of the generic enum (`Option__i64`,
+        // `Option__OwnedStr`, ..): the base name alone is ambiguous, so pick
+        // the one whose variant payload matches the argument's type (when
+        // exactly one does). It was "unknown variable 'Option'" everywhere
+        // but a `let`/`return` with an annotation.
+        ExprKind::MethodCall { receiver, method, args, .. }
+            if args.len() == 1
+                && matches!(&receiver.kind, ExprKind::Var(n) if env.lookup_enum(n).is_none() && env.enum_instantiations(n).len() >= 2) =>
+        {
+            let ExprKind::Var(base) = &receiver.kind else { unreachable!() };
+            let mut probe_env = env.clone();
+            let mut scratch: Vec<Diagnostic> = Vec::new();
+            let arg_ty = check_expr(&args[0], &mut probe_env, signatures, &mut scratch).ty().clone();
+            let matching: Vec<String> = env
+                .enum_instantiations(base)
+                .into_iter()
+                .filter(|cand| {
+                    lookup_enum_variant_payload(env, cand, method).map_or(false, |p| {
+                        p == arg_ty
+                    })
+                })
+                .collect();
+            if matching.len() == 1 {
+                let mut e2 = expr.clone();
+                if let ExprKind::MethodCall { receiver, .. } = &mut e2.kind {
+                    receiver.kind = ExprKind::Var(matching[0].clone());
+                }
+                return check_expr(&e2, env, signatures, diagnostics);
+            }
+            diagnostics.push(Diagnostic::new(
+                expr.span,
+                format!(
+                    "'{}.{}(..)' is ambiguous here: the program uses several {}<..> types; give the value a type (e.g. `let x: {}<T> = ..`)",
+                    base, method, base, base
+                ),
+            ));
+            CheckedExpr::fallback_integer(expr.span)
+        }
         ExprKind::MethodCall { receiver, method, method_span, args } => {
             // T1.3 phase 2b: `EnumName.Variant(payload)` is the
             // payloaded enum constructor syntax. Parser routes it
@@ -24176,6 +24461,32 @@ fn check_expr_inner(
                 None,
                 expr.span,
             )
+        }
+        // 2027-01-01: `Option.None` when several instantiations of the
+        // generic enum exist: typed provisionally as the generic base; the
+        // surrounding coercion (argument, assignment, field, return, ..)
+        // picks the instantiation from its target type (coerce_checked).
+        // A value that never meets a typed target is reported ambiguous.
+        ExprKind::FieldAccess { object, field }
+            if matches!(&object.kind, ExprKind::Var(n) if env.lookup(n).is_none() && env.lookup_enum(n).is_none() && env.enum_instantiations(n).len() >= 2) =>
+        {
+            let ExprKind::Var(base) = &object.kind else { unreachable!() };
+            let insts = env.enum_instantiations(base);
+            let tag = insts.iter().find_map(|c| {
+                env.enums.get(c).and_then(|info| info.variants.iter().position(|v| v == field))
+            });
+            match tag {
+                Some(tag) => CheckedExpr::new(
+                    TypedExprKind::EnumVariant { enum_name: base.clone(), variant: field.clone(), tag: tag as u32 },
+                    Type::Enum(base.clone()),
+                    None,
+                    expr.span,
+                ),
+                None => {
+                    diagnostics.push(Diagnostic::new(expr.span, format!("enum '{}' has no variant named '{}'", base, field)));
+                    CheckedExpr::fallback_integer(expr.span)
+                }
+            }
         }
         ExprKind::FieldAccess { object, field } => {
             // Special case: `EnumName.Variant` looks like a
@@ -38791,6 +39102,18 @@ fn check_epoll_builtin(
 ///
 /// `hashmap_remove` deferred (needs tombstone-or-rebuild
 /// logic).
+/// 2027-01-01: value types a generic-V HashMap can hold: the types an
+/// `Option<V>` payload admits (get/insert/remove return Option<V>). A
+/// non-Copy struct or enum needs `Box<V>`.
+fn generic_map_value_admitted(v: &Type) -> bool {
+    if matches!(v, Type::Vec128(_) | Type::Vec256(_) | Type::Vec512(_)) {
+        return false; // SIMD vectors stay rejected (no map bundle for them)
+    }
+    v.is_copy()
+        || matches!(v, Type::OwnedStr | Type::Vec(_) | Type::Box(_))
+        || matches!(v, Type::Array { element, .. } if element.is_copy())
+}
+
 fn check_hashmap_builtin(
     name: &str,
     args: &[Expr],
@@ -38938,7 +39261,13 @@ fn check_hashmap_builtin(
     // on top of the OwnedStr K bundle (drop walks both axes).
     let v_is_owned_str_compatible_k = matches!(v_ty, Type::OwnedStr)
         && matches!(k_ty, Type::I64 | Type::OwnedStr);
-    let v_is_scalar = v_is_scalar_int || v_is_owned_str_compatible_k;
+    // 2027-01-01: i64 / OwnedStr keys take any value type (a generic-V
+    // bundle deep-copies and drops values); `HashMap<i64, Vec<T>>` was
+    // rejected by every hashmap builtin.
+    let v_generic_ok = matches!(k_ty, Type::I64 | Type::OwnedStr)
+        && !matches!(v_ty, Type::Ref(_) | Type::RefMut(_) | Type::Str | Type::Param(_))
+        && generic_map_value_admitted(&v_ty);
+    let v_is_scalar = v_is_scalar_int || v_is_owned_str_compatible_k || v_generic_ok;
     // ARC 1.7: allow struct K when both `implement Hash for K`
     // and `implement Eq for K` are in scope. The Hash bound was
     // checked earlier (in `validate_array_element_type` via ARC
@@ -38995,7 +39324,7 @@ fn check_hashmap_builtin(
         diagnostics.push(Diagnostic::new(
             args[0].span,
             format!(
-                "{}() supports scalar V in v1, got HashMap<{}, {}>",
+                "{}() needs a value type that fits in an Option (Copy types, OwnedStr, Vec, Box, arrays) with `i64` or `OwnedStr` keys, or an integer / bool value for other keys; got HashMap<{}, {}> -- wrap a struct or enum that owns memory in `Box<..>`",
                 name, k_ty, v_ty
             ),
         ).with_elaboration(crate::diagnostic_elaborations::builtin_wrong_arg_type()));
@@ -39048,6 +39377,13 @@ fn check_hashmap_builtin(
             "hashmap value",
             diagnostics,
         );
+        // 2027-01-01: a generic-V map takes ownership of the value (like
+        // `push`): a named variable is moved, a temporary is not dropped by
+        // the caller, and the bundle stores it without copying.
+        if matches!(k_ty, Type::I64 | Type::OwnedStr) && !v_ty.is_copy() && !matches!(v_ty, Type::OwnedStr) {
+            reject_view_move(&args[2], &v, env, diagnostics);
+            consume_if_moved_var(&args[2], &v, env, diagnostics);
+        }
         typed_args.push(v.expr);
     }
     let ret_ty = match name {
@@ -40663,6 +40999,18 @@ fn coerce_checked(
 ) -> CheckedExpr {
     if checked.ty() == target {
         return checked;
+    }
+    // A provisional generic variant (`Option.None` with several Option
+    // instantiations) takes the target's instantiation.
+    if let (TypedExprKind::EnumVariant { enum_name, variant, tag }, Type::Enum(t)) = (&checked.expr.kind, target) {
+        if t.starts_with(&format!("{}__", enum_name)) {
+            return CheckedExpr::new(
+                TypedExprKind::EnumVariant { enum_name: t.clone(), variant: variant.clone(), tag: *tag },
+                target.clone(),
+                None,
+                checked.expr.span,
+            );
+        }
     }
     // 2026-12-27: `ref Box<T>` where `ref T` is wanted -- borrow the boxed
     // value (one pointer load). This is how a recursive enum is walked:

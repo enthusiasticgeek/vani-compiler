@@ -2473,6 +2473,10 @@ pub fn emit_llvm(program: &TypedProgram) -> String {
             if matches!(p.key, Type::I64) && matches!(p.value, Type::I64) {
                 continue;
             }
+            if matches!(p.key, Type::I64 | Type::OwnedStr) && crate::backend_c::hashmap_value_is_generic(&p.value) {
+                emit_hashmap_generic_v_llvm(&mut out, &p.key, &p.value);
+                continue;
+            }
             let (v_llvm, v_mangle, v_tag, v_size): (&str, &str, &str, u64) = match &p.value {
                 Type::I8 => ("i8", "i8", "int8_t", 1),
                 Type::I16 => ("i16", "i16", "int16_t", 2),
@@ -4041,87 +4045,11 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                         );
                     }
                     Type::Enum(enum_name) => {
-                        // Closure #169 (continued): same shape
-                        // for payloaded-enum bindings. Load
-                        // the OLD tagged-union from the alloca,
-                        // branch on the tag, free the heap
-                        // payload if the variant is payloaded.
-                        // Mirrors the Drop handler's Enum arm.
-                        let payload_ty = LLVM_ENUM_PAYLOAD_REGISTRY
-                            .with(|r| r.borrow().get(enum_name).cloned());
-                        let heap_kind = match &payload_ty {
-                            Some(Type::OwnedStr) => Some("owned_str"),
-                            Some(Type::Vec(_)) => Some("vec"),
-                            _ => None,
-                        };
-                        if let Some(kind) = heap_kind {
-                            let payload_tags: Vec<u32> = LLVM_ENUM_PAYLOAD_TAGS_REGISTRY
-                                .with(|r| r.borrow().get(enum_name).cloned().unwrap_or_default());
-                            if !payload_tags.is_empty() {
-                                let s_ty = format!("%Enum_{}", llvm_mangle_ident(enum_name));
-                                let loaded = ctx.fresh_tmp();
-                                out.push_str(&format!(
-                                    "  {} = load {}, {}* {}\n",
-                                    loaded, s_ty, s_ty, addr
-                                ));
-                                let tag = ctx.fresh_tmp();
-                                out.push_str(&format!(
-                                    "  {} = extractvalue {} {}, 0\n",
-                                    tag, s_ty, loaded
-                                ));
-                                let payload = ctx.fresh_tmp();
-                                out.push_str(&format!(
-                                    "  {} = extractvalue {} {}, 1\n",
-                                    payload, s_ty, loaded
-                                ));
-                                let free_lbl = ctx.fresh_label("reassign_enum_free");
-                                let done_lbl = ctx.fresh_label("reassign_enum_done");
-                                let mut prev = "i1 false".to_string();
-                                for t in &payload_tags {
-                                    let cmp = ctx.fresh_tmp();
-                                    out.push_str(&format!(
-                                        "  {} = icmp eq i32 {}, {}\n",
-                                        cmp, tag, t
-                                    ));
-                                    let or_v = ctx.fresh_tmp();
-                                    out.push_str(&format!(
-                                        "  {} = or {}, {}\n",
-                                        or_v, prev, cmp
-                                    ));
-                                    prev = format!("i1 {}", or_v);
-                                }
-                                let cond = prev.trim_start_matches("i1 ").to_string();
-                                out.push_str(&format!(
-                                    "  br i1 {}, label %{}, label %{}\n",
-                                    cond, free_lbl, done_lbl
-                                ));
-                                out.push_str(&format!("{}:\n", free_lbl));
-                                match kind {
-                                    "owned_str" => {
-                                        out.push_str(&format!(
-                                            "  call void @free(i8* {})\n",
-                                            payload
-                                        ));
-                                    }
-                                    "vec" => {
-                                        if let Some(Type::Vec(element)) = &payload_ty {
-                                            let free_name = format!(
-                                                "@intent_vec_{}__free",
-                                                vec_struct_tag(element)
-                                            );
-                                            let v_struct = vec_struct_name(element);
-                                            out.push_str(&format!(
-                                                "  call void {}({} {})\n",
-                                                free_name, v_struct, payload
-                                            ));
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                out.push_str(&format!("  br label %{}\n", done_lbl));
-                                out.push_str(&format!("{}:\n", done_lbl));
-                                ctx.current_block = done_lbl;
-                            }
+                        // 2027-01-01: drop the old value with the enum's own
+                        // drop (mixed payloads and Box chains too).
+                        if llvm_enum_has_heap_payload(enum_name) {
+                            let f = enum_value_drop_fn(enum_name);
+                            out.push_str(&format!("  call void {}(%Enum_{}* {})\n", f, llvm_mangle_ident(enum_name), addr));
                         }
                     }
                     _ => {}
@@ -4931,10 +4859,10 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                                         // chain with an iterative helper; it used
                                         // to free only this box, leaking every
                                         // nested node.
-                                        Type::Enum(en) if matches!(
-                                            LLVM_ENUM_PAYLOAD_REGISTRY.with(|r| r.borrow().get(en).cloned()),
-                                            Some(Type::Box(ref b)) if matches!(**b, Type::Enum(ref e2) if e2 == en)
-                                        ) => {
+                                        // 2027-01-01: any Box<Enum> (not only Box<Self>):
+                                        // the helper frees the boxed enum's payload and
+                                        // the box; `Option<Box<G>>` leaked G's Vec.
+                                        Type::Enum(en) => {
                                             let m = llvm_mangle_ident(en);
                                             register_enum_box_drop(en);
                                             out.push_str(&format!(
@@ -5831,85 +5759,12 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                     }
                 }
                 Type::Enum(enum_name) => {
-                    // Same shape as Reassign drop_old for
-                    // Enum (closure #169): load OLD tagged-
-                    // union, OR-chain on payloaded tags,
-                    // free heap payload if active.
-                    let payload_ty = LLVM_ENUM_PAYLOAD_REGISTRY
-                        .with(|r| r.borrow().get(enum_name).cloned());
-                    let heap_kind = match &payload_ty {
-                        Some(Type::OwnedStr) => Some("owned_str"),
-                        Some(Type::Vec(_)) => Some("vec"),
-                        _ => None,
-                    };
-                    if let Some(kind) = heap_kind {
-                        let payload_tags: Vec<u32> = LLVM_ENUM_PAYLOAD_TAGS_REGISTRY
-                            .with(|r| r.borrow().get(enum_name).cloned().unwrap_or_default());
-                        if !payload_tags.is_empty() {
-                            let s_ty = format!("%Enum_{}", llvm_mangle_ident(enum_name));
-                            let loaded = ctx.fresh_tmp();
-                            out.push_str(&format!(
-                                "  {} = load {}, {}* {}\n",
-                                loaded, s_ty, s_ty, elem_p
-                            ));
-                            let tag = ctx.fresh_tmp();
-                            out.push_str(&format!(
-                                "  {} = extractvalue {} {}, 0\n",
-                                tag, s_ty, loaded
-                            ));
-                            let payload = ctx.fresh_tmp();
-                            out.push_str(&format!(
-                                "  {} = extractvalue {} {}, 1\n",
-                                payload, s_ty, loaded
-                            ));
-                            let free_lbl = ctx.fresh_label("field_enum_free");
-                            let done_lbl = ctx.fresh_label("field_enum_done");
-                            let mut prev = "i1 false".to_string();
-                            for t in &payload_tags {
-                                let cmp = ctx.fresh_tmp();
-                                out.push_str(&format!(
-                                    "  {} = icmp eq i32 {}, {}\n",
-                                    cmp, tag, t
-                                ));
-                                let or_v = ctx.fresh_tmp();
-                                out.push_str(&format!(
-                                    "  {} = or {}, {}\n",
-                                    or_v, prev, cmp
-                                ));
-                                prev = format!("i1 {}", or_v);
-                            }
-                            let cond = prev.trim_start_matches("i1 ").to_string();
-                            out.push_str(&format!(
-                                "  br i1 {}, label %{}, label %{}\n",
-                                cond, free_lbl, done_lbl
-                            ));
-                            out.push_str(&format!("{}:\n", free_lbl));
-                            match kind {
-                                "owned_str" => {
-                                    out.push_str(&format!(
-                                        "  call void @free(i8* {})\n",
-                                        payload
-                                    ));
-                                }
-                                "vec" => {
-                                    if let Some(Type::Vec(element)) = &payload_ty {
-                                        let free_name = format!(
-                                            "@intent_vec_{}__free",
-                                            vec_struct_tag(element)
-                                        );
-                                        let v_struct = vec_struct_name(element);
-                                        out.push_str(&format!(
-                                            "  call void {}({} {})\n",
-                                            free_name, v_struct, payload
-                                        ));
-                                    }
-                                }
-                                _ => {}
-                            }
-                            out.push_str(&format!("  br label %{}\n", done_lbl));
-                            out.push_str(&format!("{}:\n", done_lbl));
-                            ctx.current_block = done_lbl;
-                        }
+                    // 2027-01-01: the enum's own drop (single or mixed
+                    // payloads, Box chains); the inline copy read a mixed
+                    // enum's payload buffer as a single value (invalid IR).
+                    if llvm_enum_has_heap_payload(enum_name) {
+                        let f = enum_value_drop_fn(enum_name);
+                        out.push_str(&format!("  call void {}(%Enum_{}* {})\n", f, llvm_mangle_ident(enum_name), elem_p));
                     }
                 }
                 _ => {}
@@ -6019,7 +5874,17 @@ fn emit_stmt(stmt: &TypedStmt, ctx: &mut FnCtx, out: &mut String) {
                     }
                 }
                 let store_ty = llvm_type_string(&value.ty);
-                let val_v = emit_expr(value, ctx, out);
+                let mut val_v = emit_expr(value, ctx, out);
+                // 2027-01-01: a Vec<dyn> owns a heap copy of each element;
+                // `v[i] = S { .. }` stored a pointer to a stack temporary.
+                if let Type::Object(iface) = &value.ty {
+                    let owned = ctx.fresh_tmp();
+                    out.push_str(&format!(
+                        "  {o} = call %intent_dyn_{i} @intent_dyn_own_{i}(%intent_dyn_{i} {v})\n",
+                        o = owned, i = iface, v = val_v
+                    ));
+                    val_v = owned;
+                }
                 emit_leaf_overwrite_drop(&value.ty, field_path, &p, ctx, out);
                 out.push_str(&format!("  store {} {}, {}* {}\n", store_ty, val_v, store_ty, p));
                 return;
@@ -32430,6 +32295,110 @@ fn emit_intent_btreeset_i64_helpers_llvm(out: &mut String, has_option_i64: bool,
 ///   `v_tag`    — C-leaf style for the bundle prefix, e.g. "uint32_t"
 ///   `v_size`   — byte width for malloc sizes (1, 2, 4, or 8)
 ///   `has_option_v` — gates get/insert/remove emission
+/// 2027-01-01: drop the value of type `ty` stored at `ptr` (a `T*`), for
+/// generic-V hashmaps. Temporaries are `%hd<N>` / `%fd<N>`.
+fn llvm_drop_value_at(ptr: &str, ty: &Type, c: &mut usize, out: &mut String) {
+    let mut fresh = |c: &mut usize| { let n = format!("%hd{}", *c); *c += 1; n };
+    match ty {
+        Type::OwnedStr => {
+            let v = fresh(c);
+            out.push_str(&format!("  {} = load i8*, i8** {}\n  call void @free(i8* {})\n", v, ptr, v));
+        }
+        Type::Vec(el) => {
+            let st = vec_struct_name(el);
+            let v = fresh(c);
+            out.push_str(&format!("  {v} = load {st}, {st}* {p}\n  call void @intent_vec_{t}__free({st} {v})\n", v = v, st = st, p = ptr, t = vec_struct_tag(el)));
+        }
+        Type::Object(i) => {
+            let v = fresh(c);
+            out.push_str(&format!("  {v} = load %intent_dyn_{i}, %intent_dyn_{i}* {p}\n  call void @intent_dyn_drop_{i}(%intent_dyn_{i} {v})\n", v = v, i = i, p = ptr));
+        }
+        Type::Enum(n) if llvm_enum_has_heap_payload(n) => {
+            let f = enum_value_drop_fn(n);
+            out.push_str(&format!("  call void {}(%Enum_{}* {})\n", f, llvm_mangle_ident(n), ptr));
+        }
+        Type::Struct(n) => {
+            let fields = LLVM_STRUCT_FIELDS_REGISTRY.with(|r| r.borrow().get(n).cloned()).unwrap_or_default();
+            if fields.iter().any(|(_, t)| !t.is_copy()) {
+                let mut fc = *c + 10000;
+                emit_vec_element_struct_drop(&format!("%Struct_{}", llvm_mangle_ident(n)), ptr, &fields, &mut fc, out);
+                *c = fc;
+            }
+        }
+        Type::Box(inner) => {
+            let it = llvm_type_string(inner);
+            let b = fresh(c);
+            out.push_str(&format!("  {} = load {it}*, {it}** {}\n", b, ptr, it = it));
+            if let Type::Enum(en) = &**inner {
+                let m = llvm_mangle_ident(en);
+                register_enum_box_drop(en);
+                out.push_str(&format!("  call void @__enum_box_drop_{m}(%Enum_{m}* {})\n", b, m = m));
+            } else {
+                llvm_drop_value_at(&b, inner, c, out);
+                let raw = fresh(c);
+                out.push_str(&format!("  {} = bitcast {}* {} to i8*\n  call void @free(i8* {})\n", raw, it, b, raw));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 2027-01-01: LLVM mirror of the C generic-V hashmap bundle
+/// (`emit_hashmap_generic_v_c`): `HashMap<i64 | OwnedStr, V>` for any V that
+/// fits in an Option. insert takes ownership of the value and returns the
+/// replaced one; get returns a deep copy; remove moves the value out;
+/// clear / drop free every value (and every OwnedStr key).
+fn emit_hashmap_generic_v_llvm(out: &mut String, k: &Type, v: &Type) {
+    let (prefix, kt, vt, opt) = hashmap_llvm_dispatch_with_k(k, v);
+    let p = prefix;
+    let str_key = matches!(k, Type::OwnedStr);
+    let szk = format!("ptrtoint ({kt}* getelementptr ({kt}, {kt}* null, i32 1) to i64)", kt = kt);
+    let szv = format!("ptrtoint ({vt}* getelementptr ({vt}, {vt}* null, i32 1) to i64)", vt = vt);
+    let mut f = String::new();
+    f.push_str(&format!("%{p} = type {{ {kt}*, {vt}*, i8*, i64, i64, i64 }}\n", p = p, kt = kt, vt = vt));
+    f.push_str(&format!("define internal %{p} @{p}_new() {{\n  ret %{p} zeroinitializer\n}}\n", p = p));
+    f.push_str(&format!("define internal i64 @{p}_len(%{p}* %m) {{\n  %lp = getelementptr %{p}, %{p}* %m, i32 0, i32 3\n  %l = load i64, i64* %lp\n  ret i64 %l\n}}\n", p = p));
+    // hash + eq
+    if str_key {
+        f.push_str(&format!("define internal i64 @{p}__hash(i8* %k) {{\nentry:\n  br label %lp\nlp:\n  %h = phi i64 [1469598103934665603, %entry], [%h2, %body]\n  %pp = phi i8* [%k, %entry], [%pn, %body]\n  %c = load i8, i8* %pp\n  %z = icmp eq i8 %c, 0\n  br i1 %z, label %done, label %body\nbody:\n  %cz = zext i8 %c to i64\n  %hx = xor i64 %h, %cz\n  %h2 = mul i64 %hx, 1099511628211\n  %pn = getelementptr i8, i8* %pp, i64 1\n  br label %lp\ndone:\n  ret i64 %h\n}}\n", p = p));
+        f.push_str(&format!("define internal i1 @{p}__eq(i8* %a, i8* %b) {{\n  %r = call i32 @strcmp(i8* %a, i8* %b)\n  %e = icmp eq i32 %r, 0\n  ret i1 %e\n}}\n", p = p));
+    } else {
+        f.push_str(&format!("define internal i64 @{p}__hash(i64 %k) {{\n  %a = lshr i64 %k, 30\n  %b = xor i64 %k, %a\n  %c = mul i64 %b, -4658895280553007687\n  %d = lshr i64 %c, 27\n  %e = xor i64 %c, %d\n  %g = mul i64 %e, -7723592293110705685\n  %h = lshr i64 %g, 31\n  %r = xor i64 %g, %h\n  ret i64 %r\n}}\n", p = p));
+        f.push_str(&format!("define internal i1 @{p}__eq(i64 %a, i64 %b) {{\n  %e = icmp eq i64 %a, %b\n  ret i1 %e\n}}\n", p = p));
+    }
+    // field pointers helper text
+    let fields = |m: &str, pre: &str| format!(
+        "  %{pre}kp = getelementptr %{p}, %{p}* {m}, i32 0, i32 0\n  %{pre}keys = load {kt}*, {kt}** %{pre}kp\n  %{pre}vp = getelementptr %{p}, %{p}* {m}, i32 0, i32 1\n  %{pre}vals = load {vt}*, {vt}** %{pre}vp\n  %{pre}op = getelementptr %{p}, %{p}* {m}, i32 0, i32 2\n  %{pre}occ = load i8*, i8** %{pre}op\n  %{pre}cp = getelementptr %{p}, %{p}* {m}, i32 0, i32 4\n  %{pre}cap = load i64, i64* %{pre}cp\n",
+        p = p, m = m, kt = kt, vt = vt, pre = pre);
+    // __find: slot index or -1
+    f.push_str(&format!("define internal i64 @{p}__find(%{p}* %m, {kt} %k) {{\nentry:\n{fl}  %empty = icmp eq i64 %cap, 0\n  br i1 %empty, label %miss, label %start\nstart:\n  %mask = sub i64 %cap, 1\n  %h = call i64 @{p}__hash({kt} %k)\n  %i0 = and i64 %h, %mask\n  br label %lp\nlp:\n  %i = phi i64 [%i0, %start], [%inext, %next]\n  %oip = getelementptr i8, i8* %occ, i64 %i\n  %oi = load i8, i8* %oip\n  %isz = icmp eq i8 %oi, 0\n  br i1 %isz, label %miss, label %chk\nchk:\n  %is1 = icmp eq i8 %oi, 1\n  br i1 %is1, label %cmp, label %next\ncmp:\n  %kip = getelementptr {kt}, {kt}* %keys, i64 %i\n  %ki = load {kt}, {kt}* %kip\n  %eq = call i1 @{p}__eq({kt} %ki, {kt} %k)\n  br i1 %eq, label %hit, label %next\nnext:\n  %i1 = add i64 %i, 1\n  %inext = and i64 %i1, %mask\n  br label %lp\nhit:\n  ret i64 %i\nmiss:\n  ret i64 -1\n}}\n", p = p, kt = kt, fl = fields("%m", "")));
+    // __grow
+    let mut gr = format!("define internal void @{p}__grow(%{p}* %m) {{\nentry:\n{fl}  %czero = icmp eq i64 %cap, 0\n  %c2 = shl i64 %cap, 1\n  %nc = select i1 %czero, i64 8, i64 %c2\n  %kb = mul i64 %nc, {szk}\n  %vb = mul i64 %nc, {szv}\n  %nk8 = call i8* @malloc(i64 %kb)\n  %nv8 = call i8* @malloc(i64 %vb)\n  %no = call i8* @calloc(i64 %nc, i64 1)\n  %nk = bitcast i8* %nk8 to {kt}*\n  %nv = bitcast i8* %nv8 to {vt}*\n  store {kt}* %nk, {kt}** %kp\n  store {vt}* %nv, {vt}** %vp\n  store i8* %no, i8** %op\n  store i64 %nc, i64* %cp\n  %lp3 = getelementptr %{p}, %{p}* %m, i32 0, i32 3\n  %tp = getelementptr %{p}, %{p}* %m, i32 0, i32 5\n  store i64 0, i64* %tp\n  %nmask = sub i64 %nc, 1\n  br label %olp\nolp:\n  %j = phi i64 [0, %entry], [%jn, %ocont]\n  %jdone = icmp uge i64 %j, %cap\n  br i1 %jdone, label %fin, label %obody\nobody:\n  %ojp = getelementptr i8, i8* %occ, i64 %j\n  %oj = load i8, i8* %ojp\n  %live = icmp eq i8 %oj, 1\n  br i1 %live, label %move, label %ocont\nmove:\n  %okp = getelementptr {kt}, {kt}* %keys, i64 %j\n  %ok = load {kt}, {kt}* %okp\n  %ovp = getelementptr {vt}, {vt}* %vals, i64 %j\n  %ov = load {vt}, {vt}* %ovp\n  %hh = call i64 @{p}__hash({kt} %ok)\n  %s0 = and i64 %hh, %nmask\n  br label %plp\nplp:\n  %s = phi i64 [%s0, %move], [%sn, %pnext]\n  %nsp = getelementptr i8, i8* %no, i64 %s\n  %ns = load i8, i8* %nsp\n  %free = icmp eq i8 %ns, 0\n  br i1 %free, label %put, label %pnext\npnext:\n  %s1 = add i64 %s, 1\n  %sn = and i64 %s1, %nmask\n  br label %plp\nput:\n  %dkp = getelementptr {kt}, {kt}* %nk, i64 %s\n  store {kt} %ok, {kt}* %dkp\n  %dvp = getelementptr {vt}, {vt}* %nv, i64 %s\n  store {vt} %ov, {vt}* %dvp\n  store i8 1, i8* %nsp\n  br label %ocont\nocont:\n  %jn = add i64 %j, 1\n  br label %olp\nfin:\n  %ok8 = bitcast {kt}* %keys to i8*\n  call void @free(i8* %ok8)\n  %ov8 = bitcast {vt}* %vals to i8*\n  call void @free(i8* %ov8)\n  call void @free(i8* %occ)\n  ret void\n}}\n", p = p, kt = kt, vt = vt, szk = szk, szv = szv, fl = fields("%m", ""));
+    let _ = &mut gr;
+    f.push_str(&gr);
+    // clear
+    let mut dc: usize = 0;
+    let mut drop_body = String::new();
+    llvm_drop_value_at("%cvp", v, &mut dc, &mut drop_body);
+    let key_free = if str_key { "  %ckp = getelementptr i8*, i8** %keys, i64 %j\n  %ck = load i8*, i8** %ckp\n  call void @free(i8* %ck)\n".to_string() } else { String::new() };
+    f.push_str(&format!("define internal i64 @{p}_clear(%{p}* %m) {{\nentry:\n{fl}  %lp3 = getelementptr %{p}, %{p}* %m, i32 0, i32 3\n  %prior = load i64, i64* %lp3\n  br label %clp\nclp:\n  %j = phi i64 [0, %entry], [%jn, %ccont]\n  %jdone = icmp uge i64 %j, %cap\n  br i1 %jdone, label %fin, label %cbody\ncbody:\n  %ojp = getelementptr i8, i8* %occ, i64 %j\n  %oj = load i8, i8* %ojp\n  %live = icmp eq i8 %oj, 1\n  br i1 %live, label %cdrop, label %ccont\ncdrop:\n  %cvp = getelementptr {vt}, {vt}* %vals, i64 %j\n{drop}{kf}  br label %ccont\nccont:\n  %jn = add i64 %j, 1\n  br label %clp\nfin:\n  %ok8 = bitcast {kt}* %keys to i8*\n  call void @free(i8* %ok8)\n  %ov8 = bitcast {vt}* %vals to i8*\n  call void @free(i8* %ov8)\n  call void @free(i8* %occ)\n  store %{p} zeroinitializer, %{p}* %m\n  ret i64 %prior\n}}\n", p = p, kt = kt, vt = vt, fl = fields("%m", ""), drop = drop_body, kf = key_free));
+    f.push_str(&format!("define internal void @{p}_drop(%{p}* %m) {{\n  %_r = call i64 @{p}_clear(%{p}* %m)\n  ret void\n}}\n", p = p));
+    f.push_str(&format!("define internal i1 @{p}_contains_key(%{p}* %m, {kt} %k) {{\n  %i = call i64 @{p}__find(%{p}* %m, {kt} %k)\n  %r = icmp sge i64 %i, 0\n  ret i1 %r\n}}\n", p = p, kt = kt));
+    let has_opt = !opt.is_empty();
+    if has_opt {
+        let mut cc: usize = 0;
+        let mut clone_body = String::new();
+        let cloned = llvm_deep_clone("%gv", v, &mut cc, &mut clone_body);
+        f.push_str(&format!("define internal %{o} @{p}_get(%{p}* %m, {kt} %k) {{\nentry:\n  %i = call i64 @{p}__find(%{p}* %m, {kt} %k)\n  %found = icmp sge i64 %i, 0\n  br i1 %found, label %hit, label %miss\nhit:\n{fl}  %gvp = getelementptr {vt}, {vt}* %vals, i64 %i\n  %gv = load {vt}, {vt}* %gvp\n{cb}  %r0 = insertvalue %{o} zeroinitializer, i32 0, 0\n  %r1 = insertvalue %{o} %r0, {vt} {cv}, 1\n  ret %{o} %r1\nmiss:\n  %n0 = insertvalue %{o} zeroinitializer, i32 1, 0\n  ret %{o} %n0\n}}\n", o = opt, p = p, kt = kt, vt = vt, fl = fields("%m", ""), cb = clone_body, cv = cloned));
+        let own_key = if str_key { "  %kl = call i64 @strlen(i8* %k)\n  %kl1 = add i64 %kl, 1\n  %kc = call i8* @malloc(i64 %kl1)\n  %_kc = call i8* @memcpy(i8* %kc, i8* %k, i64 %kl1)\n".to_string() } else { String::new() };
+        let kval = if str_key { "%kc" } else { "%k" };
+        f.push_str(&format!("define internal %{o} @{p}_insert(%{p}* %m, {kt} %k, {vt} %v) {{\nentry:\n  %i = call i64 @{p}__find(%{p}* %m, {kt} %k)\n  %found = icmp sge i64 %i, 0\n  br i1 %found, label %replace, label %add\nreplace:\n{fl}  %rvp = getelementptr {vt}, {vt}* %vals, i64 %i\n  %old = load {vt}, {vt}* %rvp\n  store {vt} %v, {vt}* %rvp\n  %r0 = insertvalue %{o} zeroinitializer, i32 0, 0\n  %r1 = insertvalue %{o} %r0, {vt} %old, 1\n  ret %{o} %r1\nadd:\n  %lp3 = getelementptr %{p}, %{p}* %m, i32 0, i32 3\n  %len = load i64, i64* %lp3\n  %tp = getelementptr %{p}, %{p}* %m, i32 0, i32 5\n  %tomb = load i64, i64* %tp\n  %cp0 = getelementptr %{p}, %{p}* %m, i32 0, i32 4\n  %cap0 = load i64, i64* %cp0\n  %used = add i64 %len, %tomb\n  %u4 = mul i64 %used, 4\n  %c3 = mul i64 %cap0, 3\n  %full = icmp uge i64 %u4, %c3\n  %z = icmp eq i64 %cap0, 0\n  %need = or i1 %z, %full\n  br i1 %need, label %grow, label %place\ngrow:\n  call void @{p}__grow(%{p}* %m)\n  br label %place\nplace:\n{fl2}  %mask = sub i64 %acap, 1\n  %h = call i64 @{p}__hash({kt} %k)\n  %s0 = and i64 %h, %mask\n  br label %plp\nplp:\n  %s = phi i64 [%s0, %place], [%sn, %pnext]\n  %osp = getelementptr i8, i8* %aocc, i64 %s\n  %os = load i8, i8* %osp\n  %taken = icmp eq i8 %os, 1\n  br i1 %taken, label %pnext, label %put\npnext:\n  %s1 = add i64 %s, 1\n  %sn = and i64 %s1, %mask\n  br label %plp\nput:\n  %wastomb = icmp eq i8 %os, 2\n  %tomb2 = load i64, i64* %tp\n  %tdec = sub i64 %tomb2, 1\n  %tnew = select i1 %wastomb, i64 %tdec, i64 %tomb2\n  store i64 %tnew, i64* %tp\n{ok}  %dkp = getelementptr {kt}, {kt}* %akeys, i64 %s\n  store {kt} {kv}, {kt}* %dkp\n  %dvp = getelementptr {vt}, {vt}* %avals, i64 %s\n  store {vt} %v, {vt}* %dvp\n  store i8 1, i8* %osp\n  %len2 = load i64, i64* %lp3\n  %len3 = add i64 %len2, 1\n  store i64 %len3, i64* %lp3\n  %n0 = insertvalue %{o} zeroinitializer, i32 1, 0\n  ret %{o} %n0\n}}\n", o = opt, p = p, kt = kt, vt = vt, fl = fields("%m", ""), fl2 = fields("%m", "a"), ok = own_key, kv = kval));
+        let rk = if str_key { "  %rkp = getelementptr i8*, i8** %keys, i64 %i\n  %rk = load i8*, i8** %rkp\n  call void @free(i8* %rk)\n".to_string() } else { String::new() };
+        f.push_str(&format!("define internal %{o} @{p}_remove(%{p}* %m, {kt} %k) {{\nentry:\n  %i = call i64 @{p}__find(%{p}* %m, {kt} %k)\n  %found = icmp sge i64 %i, 0\n  br i1 %found, label %hit, label %miss\nhit:\n{fl}  %rvp = getelementptr {vt}, {vt}* %vals, i64 %i\n  %old = load {vt}, {vt}* %rvp\n{rk}  %osp = getelementptr i8, i8* %occ, i64 %i\n  store i8 2, i8* %osp\n  %lp3 = getelementptr %{p}, %{p}* %m, i32 0, i32 3\n  %len = load i64, i64* %lp3\n  %len1 = sub i64 %len, 1\n  store i64 %len1, i64* %lp3\n  %tp = getelementptr %{p}, %{p}* %m, i32 0, i32 5\n  %tomb = load i64, i64* %tp\n  %tomb1 = add i64 %tomb, 1\n  store i64 %tomb1, i64* %tp\n  %r0 = insertvalue %{o} zeroinitializer, i32 0, 0\n  %r1 = insertvalue %{o} %r0, {vt} %old, 1\n  ret %{o} %r1\nmiss:\n  %n0 = insertvalue %{o} zeroinitializer, i32 1, 0\n  ret %{o} %n0\n}}\n", o = opt, p = p, kt = kt, vt = vt, fl = fields("%m", ""), rk = rk));
+    }
+    out.push_str(&f);
+}
+
 fn emit_intent_hashmap_pair_llvm(
     out: &mut String,
     v_llvm: &str,
@@ -44862,6 +44831,11 @@ fn emit_vec_helpers_inner(element: &Type, out: &mut String) {
                     out.push_str("  %cl_v = load i8*, i8** %cl_slot\n");
                     out.push_str("  call void @free(i8* %cl_v)\n");
                 }
+                // 2027-01-01: a Vec<dyn> owns each element's heap copy.
+                Type::Object(iface) => {
+                    out.push_str(&format!("  %cl_dv = load %intent_dyn_{i}, %intent_dyn_{i}* %cl_slot\n", i = iface));
+                    out.push_str(&format!("  call void @intent_dyn_drop_{i}(%intent_dyn_{i} %cl_dv)\n", i = iface));
+                }
                 // 2026-12-31: enum and struct elements were not dropped by
                 // clear (every element's heap payload leaked).
                 Type::Enum(name) => {
@@ -48444,7 +48418,18 @@ pub(crate) fn vec_element_size_expr(element: &Type) -> String {
                 s_ty, s_ty, s_ty
             )
         }
-        _ => format!("{}", vec_element_byte_size(element)),
+        // 2027-01-01: every other element type gets LLVM's own size for its
+        // in-buffer spelling. The byte-size guess fell back to 8 for any
+        // type without an arm -- a `Vec<Closure(..)>` (16-byte elements)
+        // overran its buffer on the second push (same class as BUG-216).
+        // Sizes that are certain stay literal (Box / dyn / fn / closure / scalars).
+        Type::Bool | Type::Box(_) | Type::Object(_) | Type::FnPtr(..) | Type::Closure(..) | Type::Str | Type::OwnedStr
+        | Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+        | Type::F32 | Type::F64 | Type::Ptr(_) | Type::PtrMut(_) | Type::Ref(_) | Type::RefMut(_) => format!("{}", vec_element_byte_size(element)),
+        _ => {
+            let t = vec_element_value_str(element);
+            format!("ptrtoint ({t}* getelementptr ({t}, {t}* null, i32 1) to i64)", t = t)
+        }
     }
 }
 
@@ -48491,6 +48476,8 @@ pub(crate) fn vec_element_byte_size(element: &Type) -> u64 {
         // Vtables Phase 4b: `dyn Iface` is a fat pointer
         // (vtable pointer + data pointer) — 16 bytes.
         Type::Object(_) => 16,
+        // 2027-01-01: a closure value is `{ env, call }` (two pointers).
+        Type::Closure(_, _) => 16,
         // Box<dyn Iface> stores the fat-ptr struct VALUE inline
         // (16 bytes). Box<T> for any other T stores a T* pointer
         // (8 bytes). Without this case the _ arm's bits() fallback
@@ -48825,6 +48812,12 @@ fn emit_leaf_overwrite_drop(
         // already points at the slot (the exact `T*` each `_drop`
         // expects), no load needed -- unlike OwnedStr/Vec above,
         // whose `_drop`/`_free` take the VALUE, not a pointer.
+        // 2027-01-01: `xs[i] = v` on a Vec<dyn>: drop the old element's copy.
+        Type::Object(iface) => {
+            let old = ctx.fresh_tmp();
+            out.push_str(&format!("  {} = load %intent_dyn_{i}, %intent_dyn_{i}* {}\n", old, p, i = iface));
+            out.push_str(&format!("  call void @intent_dyn_drop_{i}(%intent_dyn_{i} {o})\n", i = iface, o = old));
+        }
         // 2026-12-31: `xs[i] = v` on a Vec of enums or of owning structs
         // dropped nothing (the old element's heap payload leaked).
         Type::Enum(name) if LLVM_ENUM_VARIANT_PAYLOADS_REGISTRY.with(|r| r.borrow().get(name).map_or(false, |v| v.iter().any(|(_, t)| t.as_ref().map_or(false, |t| !t.is_copy())))) => {
@@ -48962,6 +48955,9 @@ pub(crate) fn vec_struct_tag(element: &Type) -> String {
         // same `<ret> (<params>)*` LLVM type so a single
         // tag works.
         Type::FnPtr(_, _) => "fnptr".to_string(),
+        // 2027-01-01: a closure value is `{ env, call }` for every signature;
+        // `Vec<Closure(..)>` indexing crashed the compiler here.
+        Type::Closure(_, _) => "closure".to_string(),
         // Vtables Phase 4b: `Vec<dyn Iface>` element tag is
         // the per-Iface fat-pointer typedef name. Without this
         // arm `llvm_type(Object)` panics ("use llvm_type_string
@@ -49259,6 +49255,17 @@ fn emit_llvm_struct_field_drops(
             //   Box<Copy T>:     free(box)
             // Mirrors the per-local Drop arm above and the C backend's
             // struct-field path.
+            // 2027-01-01: an enum field with a heap payload (`struct R { tag:
+            // T }` where `T` holds an OwnedStr) was never dropped on LLVM.
+            Type::Enum(en) if llvm_enum_has_heap_payload(en) => {
+                let fp = ctx.fresh_tmp();
+                out.push_str(&format!(
+                    "  {} = getelementptr {}, {}* {}, i64 0, i32 {}\n",
+                    fp, s_ty, s_ty, addr, idx
+                ));
+                let f = enum_value_drop_fn(en);
+                out.push_str(&format!("  call void {}(%Enum_{}* {})\n", f, llvm_mangle_ident(en), fp));
+            }
             Type::Box(inner) => match &**inner {
                 // 2026-12-31: Box<Enum> field (`Node(i64, Box<List>)`'s hidden
                 // struct): drop the boxed enum through its chain helper; it
@@ -51198,7 +51205,7 @@ fn is_scalar(ty: &Type) -> bool {
 /// Same as `hashmap_llvm_dispatch` but also returns K's LLVM
 /// type spelling — needed at call sites that pass the key.
 /// (`Struct_<name>` for struct K, plain `i64` for scalar K.)
-fn hashmap_llvm_dispatch_with_k(k: &Type, v: &Type) -> (String, String, &'static str, String) {
+fn hashmap_llvm_dispatch_with_k(k: &Type, v: &Type) -> (String, String, String, String) {
     let (prefix, v_llvm, opt) = hashmap_llvm_dispatch(k, v);
     let k_llvm = match k {
         Type::Struct(name) => format!("%Struct_{}", llvm_mangle_ident(name)),
@@ -51222,14 +51229,14 @@ fn hashmap_llvm_dispatch_with_k(k: &Type, v: &Type) -> (String, String, &'static
     (prefix, k_llvm, v_llvm, opt)
 }
 
-fn hashmap_llvm_dispatch_with_k_from_ty(ty: &Type) -> (String, String, &'static str, String) {
+fn hashmap_llvm_dispatch_with_k_from_ty(ty: &Type) -> (String, String, String, String) {
     match ty {
         Type::HashMap(k, v) => hashmap_llvm_dispatch_with_k(k, v),
         _ => hashmap_llvm_dispatch_with_k(&Type::I64, &Type::I64),
     }
 }
 
-fn hashmap_llvm_dispatch_with_k_from_recv(ty: &Type) -> (String, String, &'static str, String) {
+fn hashmap_llvm_dispatch_with_k_from_recv(ty: &Type) -> (String, String, String, String) {
     let inner = match ty {
         Type::Ref(inner) | Type::RefMut(inner) => inner.as_ref(),
         other => other,
@@ -51237,12 +51244,21 @@ fn hashmap_llvm_dispatch_with_k_from_recv(ty: &Type) -> (String, String, &'stati
     hashmap_llvm_dispatch_with_k_from_ty(inner)
 }
 
-fn hashmap_llvm_dispatch(k: &Type, v: &Type) -> (String, &'static str, String) {
+fn hashmap_llvm_dispatch(k: &Type, v: &Type) -> (String, String, String) {
+    // 2027-01-01: generic-V maps (i64 / OwnedStr keys, any value type).
+    if matches!(k, Type::I64 | Type::OwnedStr) && crate::backend_c::hashmap_value_is_generic(v) {
+        let kp = if matches!(k, Type::OwnedStr) { "owned_str" } else { "int64_t" };
+        let prefix = format!("intent_hashmap_{}_g_{}", kp, vec_struct_tag(v));
+        let opt = LLVM_ENUM_PAYLOAD_REGISTRY.with(|r| {
+            r.borrow().iter().find(|(n, t)| n.starts_with("Option__") && *t == v).map(|(n, _)| format!("Enum_{}", llvm_mangle_ident(n)))
+        }).unwrap_or_default();
+        return (prefix, llvm_type_string(v), opt);
+    }
     // Legacy (i64, i64) keeps the legacy prefix.
     if matches!(k, Type::I64) && matches!(v, Type::I64) {
         return (
             "intent_hashmap_i64_i64".to_string(),
-            "i64",
+            "i64".to_string(),
             "Enum_Option__i64".to_string(),
         );
     }
@@ -51301,19 +51317,19 @@ fn hashmap_llvm_dispatch(k: &Type, v: &Type) -> (String, &'static str, String) {
     };
     (
         prefix,
-        v_llvm,
+        v_llvm.to_string(),
         format!("Enum_Option__{}", v_mangle),
     )
 }
 
-fn hashmap_llvm_dispatch_from_ty(ty: &Type) -> (String, &'static str, String) {
+fn hashmap_llvm_dispatch_from_ty(ty: &Type) -> (String, String, String) {
     match ty {
         Type::HashMap(k, v) => hashmap_llvm_dispatch(k, v),
         _ => hashmap_llvm_dispatch(&Type::I64, &Type::I64),
     }
 }
 
-fn hashmap_llvm_dispatch_from_recv(ty: &Type) -> (String, &'static str, String) {
+fn hashmap_llvm_dispatch_from_recv(ty: &Type) -> (String, String, String) {
     let inner = match ty {
         Type::Ref(inner) | Type::RefMut(inner) => inner.as_ref(),
         other => other,

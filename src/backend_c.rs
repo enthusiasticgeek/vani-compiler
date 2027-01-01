@@ -330,6 +330,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
 
     let mut vec_elements = BTreeSet::<String>::new();
     NESTED_ARRAY_ELEMENTS.with(|v| v.borrow_mut().clear());
+    GENERIC_MAP_FNS.with(|g| g.borrow_mut().clear());
     let mut element_types: Vec<Type> = Vec::new();
     let mut channel_seen = BTreeSet::<String>::new();
     let mut channel_specs: Vec<(Type, u64)> = Vec::new();
@@ -730,6 +731,9 @@ pub fn emit_c(program: &TypedProgram) -> String {
             body.push_str(&format!("typedef struct {n} {n};\n", n = name));
         }
     }
+    // 2027-01-01: enum deep-clone prototypes right after the forward
+    // typedefs: Vec<E> helpers placed by the topo loop call them.
+    emit_enum_clone_fns(program, true, &mut body);
     if !program.structs.is_empty() {
         body.push('\n');
     }
@@ -1035,7 +1039,13 @@ pub fn emit_c(program: &TypedProgram) -> String {
             let element = vec_elements_by_tag.get(&tag).unwrap().clone();
             let mut deps: Vec<String> = Vec::new();
             struct_deps_in_ty(&element, &mut deps);
-            if deps.iter().all(|d| emitted_structs.contains(d) || !by_name.contains_key(d.as_str())) {
+            // 2027-01-01: an enum element's body must be out too (the
+            // helpers take sizeof(E)); `Vec<G>` needed by `Option<Vec<G>>`
+            // emitted its functions before `Enum_G` was complete.
+            let mut edeps: Vec<String> = Vec::new();
+            enum_deps_in_ty(&element, &mut edeps);
+            let enums_ready = edeps.iter().all(|e| emitted_enums.contains(e) || !enum_by_name.contains_key(e.as_str()));
+            if enums_ready && deps.iter().all(|d| emitted_structs.contains(d) || !by_name.contains_key(d.as_str())) {
                 // Typedef already landed in the eager pass above;
                 // only the sizeof-dependent helper functions wait
                 // on the element's struct body here.
@@ -1724,7 +1734,6 @@ pub fn emit_c(program: &TypedProgram) -> String {
             "typedef struct { int64_t* data; size_t len; size_t capacity; } intent_region;\nstatic void intent_region_drop(intent_region* p);\n",
         );
     }
-    emit_enum_clone_fns(program, true, &mut body);
     for element in &element_types {
         // Skip Vec bundles already emitted in the pre-struct
         // pass for fields like `struct Bag { contents: Vec<i64> }`.
@@ -1902,6 +1911,11 @@ pub fn emit_c(program: &TypedProgram) -> String {
         for p in &pairs {
             // Skip the legacy pair — already emitted above.
             if matches!(p.key, Type::I64) && matches!(p.value, Type::I64) {
+                continue;
+            }
+            // 2027-01-01: generic value types for i64 / OwnedStr keys.
+            if matches!(p.key, Type::I64 | Type::OwnedStr) && hashmap_value_is_generic(&p.value) {
+                emit_hashmap_generic_v_c(&mut body, &p.key, &p.value);
                 continue;
             }
             let v_tag = match &p.value {
@@ -2129,6 +2143,7 @@ pub fn emit_c(program: &TypedProgram) -> String {
     body.push('\n');
 
     emit_enum_clone_fns(program, false, &mut body);
+    body.push_str(&GENERIC_MAP_FNS.with(|g| std::mem::take(&mut *g.borrow_mut())));
     emit_dyn_iface_vtables(&mut body, &used_dyn_ifaces);
 
     // Splice outlines between prototypes and function bodies.
@@ -3895,6 +3910,131 @@ fn stmt_uses_i64_i64_hashmap(stmt: &crate::ir::TypedStmt) -> bool {
 ///   `has_option_v`  — whether the program registers Option<V>;
 ///                     gates emission of get / insert / remove
 ///                     (which return Option<V>)
+/// 2027-01-01: HashMap<i64 | OwnedStr, V> for any value type V that fits in an
+/// Option (Vec, Box, Copy structs, tuples, f64, ..). insert takes ownership of
+/// the value (the checker moves it) and returns the replaced one; get returns a deep copy; remove moves the
+/// value out; clear and drop free every stored value (and, for OwnedStr
+/// keys, every key).
+/// Value types served by the generic-V bundle (everything but the
+/// integer / bool / OwnedStr values the older bundles handle).
+pub(crate) fn hashmap_value_is_generic(v: &Type) -> bool {
+    !matches!(v, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool | Type::OwnedStr
+        | Type::Vec128(_) | Type::Vec256(_) | Type::Vec512(_))
+}
+
+pub(crate) fn emit_hashmap_generic_v_c(out: &mut String, k: &Type, v: &Type) {
+    let prefix = hashmap_prefix_from_kv(k, v);
+    let ct = c_element_storage(v);
+    let str_key = matches!(k, Type::OwnedStr);
+    let kt = if str_key { "char*" } else { "int64_t" };
+    let kparam = if str_key { "const char* k" } else { "int64_t k" };
+    let eq = if str_key { "strcmp(m->keys[i], k) == 0" } else { "m->keys[i] == k" };
+    let hash = if str_key {
+        "uint64_t h = 1469598103934665603ULL; for (const unsigned char* p = (const unsigned char*)k; *p; p++) { h ^= *p; h *= 1099511628211ULL; } return h;"
+    } else {
+        "uint64_t x = (uint64_t)k; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL; x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL; return x ^ (x >> 31);"
+    };
+    let own_key = if str_key { "({ size_t __n = strlen(k); char* __c = (char*)malloc(__n + 1); if (!__c) intent_oom(); memcpy(__c, k, __n + 1); __c; })" } else { "k" };
+    let free_key = if str_key { "free(m->keys[i]);" } else { "" };
+    let drop_v = c_element_drop_old("m->values[i]", v);
+    let clone_v = |e: &str| c_element_deep_clone(e, v);
+    // The typedef goes out now (a pointer to a not-yet-complete value type
+    // is fine); the functions, which need sizeof(V), are deferred until all
+    // type definitions are emitted (GENERIC_MAP_FNS, flushed before vtables).
+    out.push_str(&format!(
+        "typedef struct {{ {kt}* keys; {ct}* values; uint8_t* occ; uint64_t len; uint64_t capacity; uint64_t tombstones; }} {p};\n",
+        kt = kt, ct = ct, p = prefix
+    ));
+    let mut deferred = String::new();
+    let out = &mut deferred;
+    out.push_str(&format!(
+        "static INTENT_UNUSED {p} {p}_new(void) {{ {p} m; m.keys = 0; m.values = 0; m.occ = 0; m.len = 0; m.capacity = 0; m.tombstones = 0; return m; }}\n\
+static INTENT_UNUSED uint64_t {p}__hash_key({kparam}) {{ {hash} }}\n\
+static INTENT_UNUSED int64_t {p}_clear({p}* m) {{\n\
+  int64_t prior = (int64_t)m->len;\n\
+  for (uint64_t i = 0; i < m->capacity; i++) {{ if (m->occ[i] == 1) {{ {drop_v} {free_key} }} }}\n\
+  free(m->keys); free(m->values); free(m->occ);\n\
+  m->keys = 0; m->values = 0; m->occ = 0; m->len = 0; m->capacity = 0; m->tombstones = 0;\n\
+  return prior;\n\
+}}\n\
+static INTENT_UNUSED void {p}_drop({p}* m) {{ (void){p}_clear(m); }}\n\
+static INTENT_UNUSED void {p}__grow({p}* m) {{\n\
+  uint64_t old_cap = m->capacity; {kt}* old_keys = m->keys; {ct}* old_values = m->values; uint8_t* old_occ = m->occ;\n\
+  uint64_t new_cap = old_cap == 0 ? 8 : old_cap * 2;\n\
+  m->keys = ({kt}*)malloc(new_cap * sizeof({kt})); m->values = ({ct}*)malloc(new_cap * sizeof({ct})); m->occ = (uint8_t*)calloc(new_cap, 1);\n\
+  if (!m->keys || !m->values || !m->occ) intent_oom();\n\
+  m->len = 0; m->capacity = new_cap; m->tombstones = 0;\n\
+  for (uint64_t j = 0; j < old_cap; j++) {{\n\
+    if (old_occ[j] != 1) continue;\n\
+    uint64_t mask = new_cap - 1; uint64_t i = {p}__hash_key(old_keys[j]) & mask;\n\
+    while (m->occ[i] == 1) i = (i + 1) & mask;\n\
+    m->keys[i] = old_keys[j]; memcpy(&m->values[i], &old_values[j], sizeof({ct})); m->occ[i] = 1; m->len++;\n\
+  }}\n\
+  free(old_keys); free(old_values); free(old_occ);\n\
+}}\n\
+static INTENT_UNUSED bool {p}_contains_key(const {p}* m, {kparam}) {{\n\
+  if (m->capacity == 0) return false;\n\
+  uint64_t mask = m->capacity - 1; uint64_t i = {p}__hash_key(k) & mask;\n\
+  while (m->occ[i] != 0) {{ if (m->occ[i] == 1 && {eq}) return true; i = (i + 1) & mask; }}\n\
+  return false;\n\
+}}\n\
+static INTENT_UNUSED int64_t {p}_len(const {p}* m) {{ return (int64_t)m->len; }}\n",
+        kt = kt, ct = ct, p = prefix, kparam = kparam, hash = hash, drop_v = drop_v.trim(), free_key = free_key, eq = eq,
+    ));
+    // Option<V>: the Option instantiation whose payload is V.
+    let opt = ENUM_PAYLOAD_REGISTRY.with(|r| {
+        r.borrow().iter().find(|(n, t)| n.starts_with("Option__") && t == &v).map(|(n, _)| n.clone())
+    });
+    let Some(opt) = opt else {
+        GENERIC_MAP_FNS.with(|g| g.borrow_mut().push_str(&deferred));
+        return;
+    };
+    let ov = enum_c_name(&opt);
+    let (some_tag, none_tag) = (0, 1);
+    out.push_str(&format!(
+        "static INTENT_UNUSED {ov} {p}_get(const {p}* m, {kparam}) {{\n\
+  {ov} r; memset(&r, 0, sizeof r); r.tag = {none};\n\
+  if (m->capacity == 0) return r;\n\
+  uint64_t mask = m->capacity - 1; uint64_t i = {p}__hash_key(k) & mask;\n\
+  while (m->occ[i] != 0) {{ if (m->occ[i] == 1 && {eq}) {{ r.tag = {some}; r.payload = {clone_get}; return r; }} i = (i + 1) & mask; }}\n\
+  return r;\n\
+}}\n\
+static INTENT_UNUSED {ov} {p}_insert({p}* m, {kparam}, {ct} v) {{\n\
+  if (m->capacity == 0 || ((m->len + m->tombstones) * 4) >= (m->capacity * 3)) {p}__grow(m);\n\
+  {ov} r; memset(&r, 0, sizeof r); r.tag = {none};\n\
+  uint64_t mask = m->capacity - 1; uint64_t i = {p}__hash_key(k) & mask; int64_t first_tomb = -1;\n\
+  while (m->occ[i] != 0) {{\n\
+    if (m->occ[i] == 1 && {eq}) {{ r.tag = {some}; r.payload = m->values[i]; m->values[i] = v; return r; }}\n\
+    if (m->occ[i] == 2 && first_tomb == -1) first_tomb = (int64_t)i;\n\
+    i = (i + 1) & mask;\n\
+  }}\n\
+  uint64_t slot = first_tomb != -1 ? (uint64_t)first_tomb : i;\n\
+  if (first_tomb != -1) m->tombstones--;\n\
+  m->keys[slot] = {own_key}; m->values[slot] = v; m->occ[slot] = 1; m->len++;\n\
+  return r;\n\
+}}\n\
+static INTENT_UNUSED {ov} {p}_remove({p}* m, {kparam}) {{\n\
+  {ov} r; memset(&r, 0, sizeof r); r.tag = {none};\n\
+  if (m->capacity == 0) return r;\n\
+  uint64_t mask = m->capacity - 1; uint64_t i = {p}__hash_key(k) & mask;\n\
+  while (m->occ[i] != 0) {{\n\
+    if (m->occ[i] == 1 && {eq}) {{ r.tag = {some}; r.payload = m->values[i]; {free_key} m->occ[i] = 2; m->len--; m->tombstones++; return r; }}\n\
+    i = (i + 1) & mask;\n\
+  }}\n\
+  return r;\n\
+}}\n\n",
+        ov = ov, p = prefix, kparam = kparam, ct = ct, eq = eq, some = some_tag, none = none_tag,
+        clone_get = clone_v("m->values[i]"), own_key = own_key, free_key = free_key,
+    ));
+    GENERIC_MAP_FNS.with(|g| g.borrow_mut().push_str(&deferred));
+}
+
+thread_local! {
+    /// Function bodies of generic-V hashmap bundles, emitted after every
+    /// type definition (they take sizeof(V)).
+    static GENERIC_MAP_FNS: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+}
+
 fn emit_intent_hashmap_pair_c_body(
     out: &mut String,
     v_tag: &str,
@@ -11434,6 +11574,9 @@ pub(crate) fn element_tag(element: &Type) -> String {
         // calls), so a single per-element-tag typedef is
         // correct regardless of parameter/return types.
         Type::FnPtr(_, _) => "fnptr".to_string(),
+        // 2027-01-01: a closure's C struct is per signature (typed call
+        // pointer); `Vec<Closure(..)>` emitted a `/* closure */` name.
+        Type::Closure(args, ret) => closure_c_struct_name(args, ret),
         // Phase 1.2 (2026-06-07): `dyn Iface` must include the
         // Iface name so two struct fields holding `Vec<dyn A>`
         // and `Vec<dyn B>` get DISTINCT bundle typedefs.
@@ -13667,6 +13810,12 @@ pub(crate) fn c_element_drop_old(slot: &str, ty: &Type) -> String {
         //     heap-owning (Vec<U>, OwnedStr, ...), recursive
         //     drop on the deref'd value first, then free the
         //     pointer.
+        // 2027-01-01: Box<Struct> / Box<Enum>: free what the boxed value
+        // owns, then the box (the plain `free(slot)` leaked a struct's
+        // OwnedStr / Vec fields).
+        Type::Box(inner) if matches!(**inner, Type::Struct(_) | Type::Enum(_)) => {
+            format!("\n        {};", box_payload_free_expr(slot, inner))
+        }
         Type::Box(inner) => match &**inner {
             Type::Object(_iface) => {
                 format!("\n        free((void*){slot}.data);", slot = slot)
@@ -15528,6 +15677,34 @@ return __intent_ret; }}\n",
             } else {
                 out.push_str("  continue;\n");
             }
+        }
+        // 2027-01-01: `v[i] = S { .. }` on a Vec<dyn I>: the element must
+        // own a heap copy (the store kept a pointer into a block-scoped
+        // temporary) and the old element's copy must be freed. The Vec's
+        // `__set_mut` helper does both, bounds-checked.
+        TypedStmt::IndexAssign { name, base_ty, index, field_path, value, .. }
+            if field_path.is_empty()
+                && matches!(value.ty, Type::Object(_))
+                && matches!(base_ty.deref(), Type::Vec(e) if matches!(**e, Type::Object(_))) =>
+        {
+            let Type::Vec(elem) = base_ty.deref() else { unreachable!() };
+            let mut v = value.clone();
+            if is_dyn_src_block(&v) {
+                if let TypedExprKind::Block { stmts, tail } = &value.kind {
+                    for st in stmts {
+                        emit_stmt(st, out);
+                    }
+                    v = (**tail).clone();
+                }
+            }
+            let target = if base_ty.is_any_ref() { local_name(name) } else { format!("&{}", local_name(name)) };
+            out.push_str(&format!(
+                "  (void){}({}, (int64_t)({}), {});\n",
+                vec_helper(elem, "set_mut"),
+                target,
+                emit_expr(index),
+                emit_expr(&v)
+            ));
         }
         TypedStmt::IndexAssign {
             name,
@@ -18602,6 +18779,9 @@ fn hashmap_type_tag_c_owned(ty: &Type) -> String {
         Type::Vec(inner) if matches!(inner.as_ref(), Type::I64) => {
             "vec_int64_t".to_string()
         }
+        // 2027-01-01: any other value type (generic-V maps) by its element
+        // tag, so distinct V types never share a bundle name.
+        Type::Vec(_) | Type::Enum(_) | Type::Tuple(_) | Type::Box(_) | Type::Object(_) => format!("g_{}", element_tag(ty)),
         _ => "i64".to_string(),
     }
 }

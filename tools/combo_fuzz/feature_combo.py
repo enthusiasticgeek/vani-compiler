@@ -167,7 +167,7 @@ def t_try(r, k):
 }}
 fn all{k}(xs: ref Vec<i64>) -> Result<i64, Str> {{
   let t: i64 = 0;
-  for x in xs {{ let v = try chk{k}(x); t = t + v; }}
+  for x in ref xs {{ let v = try chk{k}(x); t = t + v; }}
   return Result.Ok(t);
 }}
 fn run{k}() -> i64 {{
@@ -239,7 +239,160 @@ def t_arith(r, k):
     return src, f"run{k}()"
 
 
-TEMPLATES = [t_mixed_enum, t_box_list, t_grid, t_dyn, t_map, t_try, t_tuple_struct, t_whilelet, t_arith]
+def t_closures(r, k):
+    n = r.randint(1, 5)
+    adds = [r.randint(0, 9) for _ in range(n)]
+    src = f"""fn mk{k}(a: i64) -> Closure(i64) -> i64 {{ return fn(x: i64) -> i64 {{ return x * 2 + a; }}; }}
+fn run{k}() -> i64 {{
+  let fs: Vec<Closure(i64) -> i64> = vec_with_capacity(0);
+{chr(10).join(f"  push(mut ref fs, mk{k}({a}));" for a in adds)}
+  let acc: i64 = {r.randint(0, 5)};
+  for f in ref fs {{ acc = f(acc) % 100003; }}
+  let pick: i64 = {r.randrange(n)};
+  let g = fs[pick];
+  return acc + g(1);
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_option_box(r, k):
+    vals = [r.randint(0, 20) for _ in range(r.randint(1, 5))]
+    chain = "Option.None"
+    for v in reversed(vals):
+        chain = f"Option.Some(box(N{k} {{ v: {v}, name: \"n{v}\" + \"\", next: {chain} }}))"
+    src = f"""struct N{k} {{ v: i64, name: OwnedStr, next: Option<Box<N{k}>> }}
+fn total{k}(o: ref Option<Box<N{k}>>) -> i64 {{
+  match o {{ Option.Some(b) then {{ return b.v + (len(b.name) as i64) + total{k}(ref b.next); }} Option.None then {{ return 0; }} }}
+}}
+fn run{k}() -> i64 {{
+  let head: Option<Box<N{k}>> = {chain};
+  let t: i64 = total{k}(ref head);
+  {"head = Option.None;" if r.random() < 0.5 else ""}
+  return t * 10 + total{k}(ref head);
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_map_vec_enum(r, k):
+    ops = []
+    for i in range(r.randint(1, 5)):
+        key = r.randint(0, 3)
+        ops.append(f"  add{k}(mut ref m, {key}, {r.randint(0, 9)});")
+    src = f"""enum G{k} {{ One(i64), Many(Vec<i64>) }}
+fn add{k}(m: mut ref HashMap<i64, Vec<G{k}>>, key: i64, v: i64) {{
+  let cur: Vec<G{k}> = vec_with_capacity(0);
+  if hashmap_contains_key(m, key) {{
+    match hashmap_remove(m, key) {{ Option.Some(old) then {{ cur = clone(old); }} Option.None then {{ }} }}
+  }}
+  if v % 2 == 0 {{ push(mut ref cur, G{k}.One(v)); }} else {{ push(mut ref cur, G{k}.Many(vec(v, v))); }}
+  let _ = hashmap_insert(m, key, cur);
+}}
+fn run{k}() -> i64 {{
+  let m: HashMap<i64, Vec<G{k}>> = hashmap_new();
+{chr(10).join(ops)}
+  let t: i64 = 0;
+  for key from 0 to 4 {{
+    match hashmap_get(ref m, key) {{
+      Option.Some(gs) then {{ for g in ref gs {{ match g {{ G{k}.One(x) then {{ t = t + x; }} G{k}.Many(xs) then {{ t = t + vec_sum(ref xs) * 3; }} }} }} }}
+      Option.None then {{ t = t + 100; }}
+    }}
+  }}
+  return t;
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_vec_ops_enum(r, k):
+    n = r.randint(2, 6)
+    src = f"""enum C{k} {{ A(OwnedStr), B(i64) }}
+fn run{k}() -> i64 {{
+  let v: Vec<C{k}> = vec_with_capacity(0);
+  for i from 0 to {n} {{ if i % 2 == 0 {{ push(mut ref v, C{k}.A("a" + i64_to_str(i))); }} else {{ push(mut ref v, C{k}.B(i)); }} }}
+  insert(mut ref v, {r.randint(0, n)}, C{k}.A("ins" + ""));
+  let gone = swap_remove(mut ref v, {r.randrange(n)});
+  let t: i64 = match gone {{ C{k}.A(s) then len(s) as i64, C{k}.B(x) then x }};
+  let p = pop(mut ref v);
+  t = t + match p {{ C{k}.A(s) then (len(s) as i64) * 10, C{k}.B(x) then x * 10 }};
+  for c in ref v {{ match c {{ C{k}.A(s) then {{ t = t + (len(s) as i64) * 100; }} C{k}.B(x) then {{ t = t + x * 100; }} }} }}
+  return t + (len(v) as i64);
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_generic(r, k):
+    a, b = r.randint(0, 50), r.randint(0, 50)
+    src = f"""interface Cmp{k} {{ fn cmp(self: Self, other: Self) -> i64; }}
+struct S{k} {{ v: i64 }}
+implement Cmp{k} for S{k} {{ fn cmp(self: S{k}, other: S{k}) -> i64 {{ return self.v - other.v; }} }}
+fn best{k}<T>(a: T, b: T) -> T where T is Cmp{k} {{ if a.cmp(b) >= 0 {{ return a; }} return b; }}
+struct Pair{k}<T> {{ first: T, second: T }}
+fn run{k}() -> i64 {{
+  let x: S{k} = best{k}(S{k} {{ v: {a} }}, S{k} {{ v: {b} }});
+  let p: Pair{k}<i64> = Pair{k} {{ first: {a}, second: {b} }};
+  return x.v * 1000 + p.first + p.second;
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_tuple_sort(r, k):
+    items = [(f"k{r.randint(0, 9)}", r.randint(-9, 9)) for _ in range(r.randint(1, 6))]
+    lit = ", ".join(f"(\"{a}\" + \"\", {b})" for a, b in items)
+    src = f"""fn by{k}(a: (OwnedStr, i64), b: (OwnedStr, i64)) -> bool {{ return a.1 < b.1; }}
+fn run{k}() -> i64 {{
+  let v: Vec<(i64, i64)> = vec({", ".join(f"({b}, {len(a)})" for a, b in items)});
+  sort_by(mut ref v, fn(a: (i64, i64), b: (i64, i64)) -> bool {{ return a.0 < b.0; }});
+  let t: i64 = 0;
+  let i: i64 = 1;
+  for p in ref v {{ t = t + p.0 * i + p.1; i = i + 1; }}
+  return t;
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_rec_acc(r, k):
+    depth = r.randint(0, 8)
+    src = f"""fn walk{k}(n: i64, acc: mut ref Vec<OwnedStr>) -> i64 {{
+  if n <= 0 {{ return 0; }}
+  push(acc, "d" + i64_to_str(n));
+  if n % 3 == 0 {{ return n + walk{k}(n - 2, acc); }}
+  return n + walk{k}(n - 1, acc);
+}}
+fn run{k}() -> i64 {{
+  let acc: Vec<OwnedStr> = vec_with_capacity(0);
+  let s = walk{k}({depth}, mut ref acc);
+  let t: i64 = 0;
+  for a in ref acc {{ t = t + (len(a) as i64); }}
+  return s * 100 + t;
+}}
+"""
+    return src, f"run{k}()"
+
+
+def t_field_path(r, k):
+    n = r.randint(1, 4)
+    i = r.randrange(n)
+    src = f"""enum T{k} {{ Nil, Txt(OwnedStr) }}
+struct R{k} {{ id: i64, tag: T{k}, s: OwnedStr }}
+fn run{k}() -> i64 {{
+  let v: Vec<R{k}> = vec_with_capacity(0);
+  for j from 0 to {n} {{ push(mut ref v, R{k} {{ id: j, tag: T{k}.Txt("t" + i64_to_str(j)), s: "s" + "" }}); }}
+  v[{i}].id = {r.randint(10, 99)};
+  let t: i64 = 0;
+  for x in ref v {{ t = t + x.id + (len(x.s) as i64); match x.tag {{ T{k}.Nil then {{ }} T{k}.Txt(q) then {{ t = t + (len(q) as i64) * 10; }} }} }}
+  return t;
+}}
+"""
+    return src, f"run{k}()"
+
+
+TEMPLATES = [t_mixed_enum, t_box_list, t_grid, t_dyn, t_map, t_try, t_tuple_struct, t_whilelet, t_arith,
+             t_closures, t_option_box, t_map_vec_enum, t_vec_ops_enum, t_generic, t_tuple_sort, t_rec_acc, t_field_path]
 
 
 def program(seed):
