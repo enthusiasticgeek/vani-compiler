@@ -6,7 +6,14 @@
 
 ## System
 ```
-OS       : Linux 6.12.118+deb13-rt-amd64 x86_64
+CPU      : Intel(R) Xeon(R) CPU E3-1220 v3 @ 3.10GHz (4 logical CPUs)
+Memory   : 11.6 GiB
+Governor : performance
+OS       : Debian GNU/Linux 13 (trixie), Linux 6.12.118+deb13-rt-amd64 x86_64
+CC ver   : gcc (Debian 14.2.0-19) 14.2.0
+CXX ver  : g++ (Debian 14.2.0-19) 14.2.0
+rustc ver: rustc 1.97.1 (8bab26f4f 2026-07-14)
+LLVM ver : Debian LLVM version 19.1.7
 Python   : 3.13.5
 vanic    : /home/virgo/source/vani-compiler/target/release/vanic
 CC       : /usr/bin/gcc

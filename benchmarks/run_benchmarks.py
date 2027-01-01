@@ -223,6 +223,47 @@ BENCHMARKS: List[Dict] = [
 # Compiler detection
 # ---------------------------------------------------------------------------
 
+def _sysinfo(compilers):
+    """Hardware/OS/toolchain facts for the results header (best effort)."""
+    def sh(cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+        except Exception:
+            return ""
+    out = []
+    cpu = ""
+    try:
+        for l in open("/proc/cpuinfo"):
+            if l.startswith("model name"):
+                cpu = l.split(":", 1)[1].strip(); break
+    except OSError:
+        cpu = platform.processor()
+    out.append(f"CPU      : {cpu or '?'} ({os.cpu_count()} logical CPUs)")
+    try:
+        kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
+        out.append(f"Memory   : {kb / 1048576:.1f} GiB")
+    except Exception:
+        pass
+    try:
+        gov = open("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor").read().strip()
+        out.append(f"Governor : {gov}")
+    except OSError:
+        pass
+    distro = ""
+    try:
+        distro = next(l for l in open("/etc/os-release") if l.startswith("PRETTY_NAME")).split("=", 1)[1].strip().strip('"')
+    except Exception:
+        pass
+    out.append(f"OS       : {distro + ', ' if distro else ''}{platform.system()} {platform.release()} {platform.machine()}")
+    for name, cmd in (("CC", [compilers.get("cc") or "cc", "--version"]),
+                      ("CXX", [compilers.get("cxx") or "c++", "--version"]),
+                      ("rustc", [compilers.get("rustc") or "rustc", "--version"]),
+                      ("LLVM", ["llc", "--version"])):
+        v = sh(cmd)
+        line = next((l.strip() for l in v.splitlines() if "version" in l.lower() or name != "LLVM"), "")
+        out.append(f"{name + ' ver':9}: {line or '(not found)'}")
+    return out
+
 def _which(names: List[str]) -> Optional[str]:
     for n in names:
         found = shutil.which(n)
@@ -502,7 +543,7 @@ def generate_report(all_results: Dict[str, List[Result]], benchmarks: List[Dict]
     # System info
     lines.append("## System")
     lines.append("```")
-    lines.append(f"OS       : {platform.system()} {platform.release()} {platform.machine()}")
+    lines.extend(_sysinfo(compilers))
     lines.append(f"Python   : {sys.version.split()[0]}")
     lines.append(f"vanic    : {compilers['vanic'] or '(not found)'}")
     lines.append(f"CC       : {compilers['cc'] or '(not found)'}")
