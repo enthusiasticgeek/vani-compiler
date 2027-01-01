@@ -22,11 +22,11 @@ import run_benchmarks as rb  # noqa: E402
 # (dir, files per language, pattern of the size literal, base n, expected, note)
 CASES = [
     ("02_sieve", {"vani": "sieve.vani", "c": "sieve.c", "cpp": "sieve.cpp", "rs": "sieve.rs"},
-     r"\b2_?000_?000\b", 2_000_000, "n log log n", "prime sieve up to n"),
+     r"\b2_?000_?000(?![0-9_])", 2_000_000, "n log log n", "prime sieve up to n"),
     ("03_matrix_mul", {"vani": "matmul.vani", "c": "matmul.c", "cpp": "matmul.cpp", "rs": "matmul.rs"},
      r"(?<=[=\s])256\b(?!\s*[x×])", 256, "n^3", "n x n matrices"),
     ("04_sorting", {"vani": "sort.vani", "c": "sort.c", "cpp": "sort.cpp", "rs": "sort.rs"},
-     r"\b1_?000_?000\b", 1_000_000, "n log n", "sort n integers"),
+     r"\b1_?000_?000(?![0-9_])", 1_000_000, "n log n", "sort n integers"),
     ("07_hashmap", {"vani": "hash.vani", "c": "hash.c", "cpp": "hash.cpp", "rs": "hash.rs"},
      r"\b500_?000(LL)?\b", 500_000, "n", "n inserts + n lookups"),
 ]
